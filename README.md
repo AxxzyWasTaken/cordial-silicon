@@ -16,6 +16,11 @@ GPL-3.0-or-later, like upstream.
 - **HiDPI on Wayland.** The game renders at the output's scale (every pixel of
   a Retina panel) instead of being stretched from half size, with the
   interface kept at its normal size. `CORDIAL_BUFFER_SCALE=1` turns it off.
+- **Hyprland 0.57+ native pointer lock.** Constrains the canvas subsurface on
+  Hyprland (instead of the old Hyprland <= 0.56 toplevel workaround) so
+  shift-lock and right-click camera drags stay locked and never slam into
+  screen edges. `CORDIAL_POINTER_LOCK_SURFACE=toplevel` restores the old
+  behaviour on Hyprland <= 0.56.
 - **vkBasalt and MangoHud built in.** Flathub only ships those Vulkan layers
   for x86_64, so on an Apple Silicon Mac Cordial's vkBasalt and MangoHUD
   switches had nothing to load. Both are built into the Flatpak here.
