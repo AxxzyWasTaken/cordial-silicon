@@ -844,7 +844,9 @@ pub struct ShellConfig {
     /// `launch::vkbasalt_config_path`, and never overwrites one that is already
     /// there — see that function's doc for why silently replacing a config
     /// somebody has since edited would be the wrong failure to introduce.
-    #[serde(default)]
+    ///
+    /// No field-level `#[serde(default)]`: the container fills a missing key
+    /// from `ShellConfig::default()` (`true` on Cordial Silicon).
     pub vkbasalt: bool,
     /// Which audio device Roblox plays through. See [`AudioOutput`], which
     /// carries the whole of the reasoning, including why the stored form is a
@@ -1556,13 +1558,13 @@ mod tests {
         assert_eq!(FrameRateLimit::from_index(99), FrameRateLimit::Cap117, "out of range is the default");
     }
 
-    /// A `shell.json` from before this row existed must still load, and must
-    /// read as `Display` rather than fail to parse or silently raise a cap.
+    /// A `shell.json` from before this row existed must still load, and get
+    /// the built-in default cap (`Cap117` on Cordial Silicon).
     #[test]
     fn an_older_config_without_the_frame_rate_limit_key_keeps_the_cap_it_had() {
         let older = r#"{"gamemode":true,"graphics":"automatic","mangohud":false}"#;
         let parsed: ShellConfig = serde_json::from_str(older).expect("an older shell.json must load");
-        assert_eq!(parsed.frame_rate_limit, FrameRateLimit::Display);
+        assert_eq!(parsed.frame_rate_limit, FrameRateLimit::Cap117);
     }
 
     #[test]

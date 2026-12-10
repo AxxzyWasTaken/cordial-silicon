@@ -852,11 +852,11 @@ mod tests {
         let before = live_updates(&a);
         assert!(changed(&before, &live_updates(&a)).is_empty());
         a.pointer_acceleration = shell_config::PointerAcceleration::UnlockedCursor;
-        a.close_on_leave = true;
+        a.close_on_leave = !a.close_on_leave;
         let moved = changed(&before, &live_updates(&a));
         assert_eq!(
             moved,
-            vec![Update::PointerAcceleration(Accel::Unlocked), Update::CloseOnLeave(true)]
+            vec![Update::PointerAcceleration(Accel::Unlocked), Update::CloseOnLeave(a.close_on_leave)]
         );
     }
 
@@ -975,7 +975,11 @@ mod tests {
         s.note_changes(&serde_json::to_value(&config).unwrap());
         assert!(s.notices.is_empty(), "the first config is a baseline and reports nothing");
 
-        config.present_mode = shell_config::PresentMode::Fifo;
+        config.present_mode = if config.present_mode == shell_config::PresentMode::Fifo {
+            shell_config::PresentMode::Mailbox
+        } else {
+            shell_config::PresentMode::Fifo
+        };
         s.note_changes(&serde_json::to_value(&config).unwrap());
         let n = s.notices.back().expect("a next-launch change is reported");
         assert_eq!((n.pid, n.key.as_str()), (3, "present_mode"));
