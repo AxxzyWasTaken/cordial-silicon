@@ -644,6 +644,17 @@ pub fn spawn(
                 // switch turns on is a known overlay rather than whatever
                 // happens to be in a config file somewhere.
                 command.env("MANGOHUD_CONFIG", "fps,frametime,frame_timing=1,cpu_stats,gpu_stats");
+                // The client's window is GTK 4, in the same process as the
+                // engine. GTK's Vulkan renderer creates its instance first with
+                // engine name "GTK", which MangoHud 0.8.4 blacklists
+                // (`blacklist_engine` in its blacklist.cpp), and the verdict is
+                // cached for the process -- so the layer loaded and never drew.
+                // Measured on an M4 Max: libMangoHud.so mapped, zero samples in
+                // it and no /proc/stat reads in a 3 s perf/strace window, with
+                // the client's Gdk-WARNING showing GTK's own device creation.
+                // Keeping GTK off Vulkan in the client leaves Roblox's Vulkan
+                // path untouched; a value the user already set is extended.
+                command.env("GDK_DISABLE", gdk_disable_with_vulkan(std::env::var("GDK_DISABLE").ok()));
                 println!("  shell: MangoHUD on, via {}", layer.display());
             }
             // Reported rather than silently dropped. A switch that is on in the
@@ -928,6 +939,16 @@ pub fn mangohud_install_hint() -> String {
     mangohud_install_hint_for(in_flatpak())
 }
 
+/// `GDK_DISABLE` for a client running MangoHud: whatever was already there,
+/// plus `vulkan` once. See the MangoHud block in the launch for why.
+fn gdk_disable_with_vulkan(existing: Option<String>) -> String {
+    match existing.as_deref().map(str::trim) {
+        None | Some("") => "vulkan".to_owned(),
+        Some(v) if v.split(',').any(|k| k.trim() == "vulkan") => v.to_owned(),
+        Some(v) => format!("{v},vulkan"),
+    }
+}
+
 fn mangohud_install_hint_for(flatpak: bool) -> String {
     if flatpak {
         return format!(
@@ -1192,6 +1213,16 @@ fn describe(loader: &Path, lib_dir: &Path, apk: &Path, run: &str, join_url: Opti
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gdk_disable_gains_vulkan_once_and_keeps_the_users_value() {
+        use super::gdk_disable_with_vulkan as f;
+        assert_eq!(f(None), "vulkan");
+        assert_eq!(f(Some(String::new())), "vulkan");
+        assert_eq!(f(Some("gl".into())), "gl,vulkan");
+        assert_eq!(f(Some("vulkan".into())), "vulkan");
+        assert_eq!(f(Some("gl, vulkan".into())), "gl, vulkan");
+    }
+
 
     /// The layer branch in the install hints has to follow the Flatpak runtime.
     /// GNOME 50 loads VulkanLayer 25.08; a runtime bump must revisit both.

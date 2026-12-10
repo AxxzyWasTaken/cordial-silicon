@@ -41,12 +41,15 @@ Settings checks for the layer each time it opens, so a host package is picked up
 
 ## What it shows
 
-Cordial sets two variables on the client and nothing else:
+Cordial sets three variables on the client:
 
 ```text
 MANGOHUD=1
 MANGOHUD_CONFIG=fps,frametime,frame_timing=1,cpu_stats,gpu_stats
+GDK_DISABLE=vulkan
 ```
+
+`GDK_DISABLE=vulkan` keeps the client's GTK window off Vulkan, so GTK draws it with OpenGL; Roblox itself still renders with Vulkan. Without it, GTK creates its Vulkan instance first, MangoHud treats the whole process as a GTK app and disables itself, and no overlay appears. If you already export `GDK_DISABLE`, Cordial adds `vulkan` to it.
 
 That is the frame rate, the frame-time graph, and CPU and GPU load. Cordial sets the value itself so the switch turns on a known overlay and not whatever config file is lying around. At launch the shell prints `shell: MangoHUD on, via <layer path>`, or says the layer is missing if the switch is on and MangoHud has since been removed.
 
