@@ -386,7 +386,9 @@ pub fn gpu(env: &Env, inputs: &Inputs) -> Vec<Check> {
             Some(answer) => answer.clone(),
             None => Err(Failure::NoLoader),
         };
-        if let gtk_renderer::Decision::Cairo(why) = gtk_renderer::decide(std::env::var(gtk_renderer::ENV).ok().as_deref(), &answer) {
+        if let gtk_renderer::Decision::Cairo(why) =
+            gtk_renderer::decide(std::env::var(gtk_renderer::ENV).ok().as_deref(), None, || answer)
+        {
             out.push(check(
                 Level::Info,
                 format!("Cordial will draw its window with GTK's cairo renderer, because {why}"),
