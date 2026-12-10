@@ -4571,15 +4571,22 @@ fn release_hint(toplevel: bool, canvas_pointer: (f32, f32), offset: (i32, i32)) 
 /// Whether releasing the lock sends an extra `wl_surface.commit` on the parent
 /// to deliver the cursor hint now.
 ///
+/// `set_cursor_position_hint` is double-buffered state and only takes effect
+/// when the locked surface is committed *before* `zwp_locked_pointer_v1.destroy`,
+/// so every toplevel lock (engine-owned shift/first-person locks and camera
+/// drags alike) commits the parent between the hint and the destroy. Canvas
+/// subsurface locks (`toplevel == false`: Mutter, sway, Hyprland 0.57+) never
+/// commit the engine's surface from this thread, as a commit here could land
+/// between the Vulkan swapchain's attach and commit.
+///
 /// Never while the stacking gate is waiting for GTK's frame
 /// ([ADR-047](../../../../docs/adr/ADR-047-the-canvas-is-lowered-only-under-a-presented-frame.md)):
 /// a commit of ours resolves GDK's pending presentation feedback, and the gate
 /// would take that as GTK having attached a buffer. Focusing the chat box
 /// while in shift lock releases the lock and arms the gate in the same tick,
-/// which is exactly the overlap. The hint then rides on GTK's own next commit,
-/// which the gate is already waiting for; `INFERRED`, not observed.
-fn release_commits_parent(owned: bool, gate_arming: bool) -> bool {
-    owned && !gate_arming
+/// which is exactly the overlap.
+fn release_commits_parent(toplevel: bool, gate_arming: bool) -> bool {
+    toplevel && !gate_arming
 }
 
 
@@ -5495,7 +5502,7 @@ fn constrain_toplevel() -> bool {
         // `set_cursor_position_hint`'s "ff" and `destroy`'s empty signature,
         // the latter sent with the destroy flag its `type="destructor"`
         // declaration requires.
-        unsafe {
+        let committed = unsafe {
             (self.wl.marshal_flags)(
                 *slot,
                 LOCKED_POINTER_SET_CURSOR_POSITION_HINT,
@@ -5506,7 +5513,8 @@ fn constrain_toplevel() -> bool {
                 f32_to_fixed(y),
             );
             let gate_arming = self.stacking_gate.lock().unwrap_or_else(|e| e.into_inner()).is_arming();
-            if release_commits_parent(centre, gate_arming) {
+            let committed = release_commits_parent(toplevel, gate_arming);
+            if committed {
                 (self.wl.marshal_flags)(self.parent_surface, WL_SURFACE_COMMIT, std::ptr::null(), 1, 0);
             }
             (self.wl.marshal_flags)(
@@ -5517,7 +5525,8 @@ fn constrain_toplevel() -> bool {
                 WL_MARSHAL_FLAG_DESTROY,
             );
             (self.wl.flush)(self.display);
-        }
+            committed
+        };
         *slot = std::ptr::null_mut();
         POINTER_LOCK_ACTIVE.store(false, Ordering::Release);
         *self.lock_requested_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -5530,7 +5539,12 @@ fn constrain_toplevel() -> bool {
         super::input::reset_mouse_delta();
         super::input::forget_pending_unlocked_delta();
         if super::input::trace_mouse() {
-            let how = if centre { " (canvas centre, committed)" } else { "" };
+            let how = match (centre, committed) {
+                (true, true) => " (canvas centre, committed)",
+                (true, false) => " (canvas centre)",
+                (false, true) => " (committed)",
+                (false, false) => "",
+            };
             eprintln!("[cordial] pointer lock: released, cursor hinted to ({x}, {y}){how}");
         }
     }
