@@ -273,10 +273,27 @@ fn already_stamped(line: &str) -> bool {
         && b[5] == b':'
 }
 
-fn pump(reader: impl std::io::Read + Send + 'static, tail: Tail, to_stderr: bool) {
+fn pump(reader: impl std::io::Read + Send + 'static, tail: Tail, to_stderr: bool) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        for line in BufReader::new(reader).lines() {
-            let Ok(line) = line else { break };
+        // Bytes, decoded lossily, rather than `lines()`. `lines()` fails on
+        // the first line that is not UTF-8 -- `liblog` truncates at 4 KiB and
+        // can cut a codepoint in half -- and stopping here drops the only read
+        // end of the client's pipe. The client's next `println!` then gets
+        // EPIPE and panics, inside an `extern "C"` callback, which aborts it.
+        let mut reader = BufReader::new(reader);
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            match reader.read_until(b'\n', &mut raw) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+            while matches!(raw.last(), Some(b'\n' | b'\r')) {
+                raw.pop();
+            }
+            let line = String::from_utf8_lossy(&raw).into_owned();
             // **A clock on every line the runtime prints.**
             //
             // `native/liblog.cpp` stamps the Android log, but Cordial's own
@@ -300,7 +317,11 @@ fn pump(reader: impl std::io::Read + Send + 'static, tail: Tail, to_stderr: bool
                 let mut out = std::io::stderr().lock();
                 let _ = writeln!(out, "{line}");
             } else {
-                println!("{line}");
+                // Not `println!`: a closed stdout (`cordial --play | head`) would
+                // panic this thread and stop the drain, with the same effect on
+                // the client as above.
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{line}");
             }
             let kept = redact(&line).map(str::to_string).unwrap_or(line);
             // The log export keeps the last few of these; they scroll out of
@@ -312,7 +333,7 @@ fn pump(reader: impl std::io::Read + Send + 'static, tail: Tail, to_stderr: bool
             }
             tail.push_back(kept);
         }
-    });
+    })
 }
 
 /// Start the client on `build`, holding `claim`'s profile.
@@ -1185,6 +1206,20 @@ mod tests {
         assert_eq!(VULKAN_LAYER_BRANCH, "25.08");
         assert!(vkbasalt_install_hint_for(true).ends_with(&format!("//{VULKAN_LAYER_BRANCH}")));
         assert!(mangohud_install_hint_for(true).ends_with(&format!("//{VULKAN_LAYER_BRANCH}")));
+    }
+
+    /// The drain must survive a line that is not UTF-8. It used to stop at the
+    /// first one, dropping the read end of the client's pipe, after which the
+    /// client's next print got EPIPE and panicked.
+    #[test]
+    fn the_output_drain_keeps_reading_past_a_line_that_is_not_utf8() {
+        use super::*;
+        let input: &[u8] = b"before\ncut \xe2\x82 mid-codepoint\nafter\n";
+        let tail: Tail = Arc::new(Mutex::new(VecDeque::new()));
+        pump(std::io::Cursor::new(input.to_vec()), tail.clone(), true).join().unwrap();
+        let kept: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        assert!(kept[2].ends_with("after"), "{kept:?}");
     }
 
     #[test]
