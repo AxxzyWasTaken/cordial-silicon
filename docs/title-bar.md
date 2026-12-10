@@ -7,8 +7,8 @@
 
 | Choice | What you get |
 |---|---|
-| Default | The normal header bar |
-| Compact | A shorter header bar |
+| Default | A slim 32 px header bar with hover-only window controls |
+| Compact | A shorter 26 px header bar |
 | Hidden | No title bar and no window controls. A tiled window keeps its tile, because hiding does not request fullscreen. |
 
 - Entering and leaving fullscreen does not bring a hidden bar back.

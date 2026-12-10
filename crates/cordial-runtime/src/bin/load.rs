@@ -1979,6 +1979,15 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // Startup splash on Wayland, from here until the game window maps.
+    // The dmabuf check runs first so `gtk_renderer::settle` inside `show`
+    // sees a withheld Vulkan decision before GTK creates its first surface.
+    if cordial_runtime::android::backend() == cordial_runtime::android::Backend::Wayland {
+        cordial_runtime::android::wl_dmabuf::withhold_vulkan();
+        cordial_shell::splash::show();
+    }
+    cordial_shell::splash::step(0.1, "Reading what the engine needs");
+
     if let Some(name) = &opt.read_asset {
         match cordial_runtime::android::asset::probe(name) {
             Ok(len) => println!("asset {name}: {len} bytes"),
@@ -2077,6 +2086,7 @@ fn main() -> ExitCode {
         opt.lib_dir
     );
 
+    cordial_shell::splash::step(0.2, "Resolving the engine's symbols");
     let mut table = symtab::build(opt.host_libc, &imports);
 
     // An import another library in the same directory exports is the linker's
@@ -2263,6 +2273,7 @@ fn main() -> ExitCode {
         linker::defer_next_ctors(true);
     }
 
+    cordial_shell::splash::step(0.35, "Loading the Roblox engine");
     let start = Instant::now();
     let result = linker::dlopen(&opt.library, linker::RTLD_NOW);
     let elapsed = start.elapsed();
@@ -2468,6 +2479,7 @@ fn main() -> ExitCode {
             // exists" rather than failing. `linker::jni::call_on_load` reaches
             // for the global VM itself and does not need this pointer, so
             // reusing it changes nothing about what JNI_OnLoad is called with.
+            cordial_shell::splash::step(0.55, "Starting the Java runtime");
             let vm = match linker::jni::create_vm() {
                 Some(vm) => vm,
                 None if defer_ctors => std::ptr::null_mut(),
@@ -2905,6 +2917,7 @@ fn main() -> ExitCode {
                         let bootstrap_installed =
                             std::env::var_os("CORDIAL_NO_BOOTSTRAP").is_none() && !late;
                         if bootstrap_installed {
+                            cordial_shell::splash::step(0.7, "Fetching client settings");
                             const FLAG_NAMES: &str = include_str!("../native-flag-names.txt");
                             // Read once, ahead of the struct literal, because
                             // both `settings` and `settings_source` below come
@@ -2981,6 +2994,8 @@ fn main() -> ExitCode {
                         // and the flags arrive from Java before
                         // `nativeAppBridgeAppStart`. The handle is 0, which every
                         // AGDK call below either refuses or is skipped for.
+                        cordial_shell::splash::step(0.85, "Starting the engine");
+                        cordial_shell::splash::apply_deferred_locale();
                         let initialized = match f {
                             Some(f) if !opt.app_bridge => {
                                 println!("\ncalling GameActivity.initializeNativeCode");

@@ -301,7 +301,7 @@ pub struct HostWindow {
     /// it each time the window enters or leaves fullscreen and must see the
     /// current choice, not the one the window was built with.
     title_bar: std::rc::Rc<std::cell::Cell<crate::title_bar::TitleBar>>,
-    /// Holds [`COMPACT_SHEET`] when the bar is compact and nothing otherwise.
+    /// Holds [`bar_sheet`] for the current title-bar preference.
     compact_css: gtk::CssProvider,
     /// Where the editor is in surface coordinates, so the input-region punch
     /// can hand that one rectangle back to GTK. `None` when nothing is focused.
@@ -712,36 +712,79 @@ fn canvas_cursor() -> Option<&'static str> {
     }
 }
 
-/// The sheet that makes the header bar compact, loaded into its own provider so
-/// the preference can change while the window is up (ADR-044): clearing a
-/// provider is one call, where removing rules from the middle of the main sheet
-/// would mean parsing all of it again.
+/// The header bar's size and cleaner chrome, loaded into its own provider so
+/// the preference can change while the window is up (ADR-044).
 ///
-/// The close button's right margin is one pixel short of its
-/// other three, and that asymmetry is deliberate. Reported as
-/// the x sitting too far left, with the gap to the right edge
-/// visibly larger than the gap above and below it -- which it
-/// was, by exactly one pixel. The two gaps are computed
-/// differently: the horizontal one is a sum of paddings
-/// (`windowhandle` insets its `GtkCenterBox` child equally on
-/// both sides, and the button's own margin adds to that), while
-/// the vertical one is whatever centring leaves over once the
-/// bar's height is settled by something else entirely -- the
-/// title label, not this sheet, which is also why the
-/// `min-height` below does not bind. Measured with
-/// `examples/compact_bar_offsets.rs`: 8/8/9 before, 8/8/8
-/// after, against the unmodified sheet in the same session.
-///
-/// A pixel off one margin is the smallest change that squares
-/// them. Equalising them properly would mean driving the bar's
-/// height from this sheet rather than the label's, which is the
-/// aggressive compaction 3d67e59 already tried and got reverted
-/// for.
-const COMPACT_SHEET: &str = " .cordial-engine-host headerbar { min-height: 30px; padding: 0 6px; } \
-                 .cordial-engine-host headerbar windowcontrols button { \
-                     min-width: 24px; min-height: 24px; padding: 0; \
-                     margin: 2px 1px 2px 2px; \
-                 }";
+/// **The bar's height is set here by construction, not left to centring.**
+/// libadwaita's own rule is `headerbar { min-height: 47px }` with the
+/// `GtkCenterBox` inside the window handle padded 6/7/7/7, and the old compact
+/// sheet only lowered `min-height`, leaving the bar at 40 px with an asymmetric
+/// close button. Zeroing `min-height` and giving the inner box one uniform
+/// padding makes the bar exactly the controls plus twice the padding, and every
+/// gap round the close button equal: 32 px with 4/4/4 for Default, 26 px with
+/// 2/2/2 for Compact. Window controls keep a clean borderless look until
+/// hovered, using libadwaita's semantic colour tokens so both light and dark
+/// desktop themes work.
+fn bar_sheet(title_bar: crate::title_bar::TitleBar) -> &'static str {
+    match title_bar {
+        crate::title_bar::TitleBar::Compact => {
+            " .cordial-engine-host headerbar { \
+                 min-height: 0; \
+                 box-shadow: inset 0 -1px alpha(@window_fg_color, 0.12); \
+             } \
+             .cordial-engine-host headerbar > windowhandle > box { padding: 2px; } \
+             .cordial-engine-host headerbar .cordial-title { font-size: 12px; font-weight: 600; } \
+             .cordial-engine-host headerbar .cordial-title-detail { \
+                 font-size: 11px; \
+                 color: alpha(@window_fg_color, 0.65); \
+             } \
+             .cordial-engine-host headerbar windowcontrols { border-spacing: 2px; } \
+             .cordial-engine-host headerbar windowcontrols button { \
+                 min-width: 22px; min-height: 22px; padding: 0; margin: 0; \
+                 background-color: transparent; \
+                 color: alpha(@window_fg_color, 0.72); \
+                 border-radius: 6px; \
+             } \
+             .cordial-engine-host headerbar windowcontrols button > image { background: none; } \
+             .cordial-engine-host headerbar windowcontrols button:hover { \
+                 background-color: alpha(@window_fg_color, 0.12); \
+                 color: @window_fg_color; \
+             } \
+             .cordial-engine-host headerbar windowcontrols button.close:hover { \
+                 background-color: @destructive_bg_color; \
+                 color: @destructive_fg_color; \
+             }"
+        }
+        _ => {
+            " .cordial-engine-host headerbar { \
+                 min-height: 0; \
+                 box-shadow: inset 0 -1px alpha(@window_fg_color, 0.12); \
+             } \
+             .cordial-engine-host headerbar > windowhandle > box { padding: 4px; } \
+             .cordial-engine-host headerbar .cordial-title { font-size: 13px; font-weight: 600; } \
+             .cordial-engine-host headerbar .cordial-title-detail { \
+                 font-size: 12px; \
+                 color: alpha(@window_fg_color, 0.65); \
+             } \
+             .cordial-engine-host headerbar windowcontrols { border-spacing: 4px; } \
+             .cordial-engine-host headerbar windowcontrols button { \
+                 min-width: 24px; min-height: 24px; padding: 0; margin: 0; \
+                 background-color: transparent; \
+                 color: alpha(@window_fg_color, 0.72); \
+                 border-radius: 6px; \
+             } \
+             .cordial-engine-host headerbar windowcontrols button > image { background: none; } \
+             .cordial-engine-host headerbar windowcontrols button:hover { \
+                 background-color: alpha(@window_fg_color, 0.12); \
+                 color: @window_fg_color; \
+             } \
+             .cordial-engine-host headerbar windowcontrols button.close:hover { \
+                 background-color: @destructive_bg_color; \
+                 color: @destructive_fg_color; \
+             }"
+        }
+    }
+}
 
 impl HostWindow {
     /// Build the window with an empty canvas in the content slot.
@@ -754,7 +797,7 @@ impl HostWindow {
         // With no header bar the window carries the visibility anchor instead,
         // so the content still comes out the size the caller asked for.
         let chrome_height = if title_bar.revealed(false) {
-            header_height_hint()
+            header_height_hint(title_bar)
         } else {
             anchor_height(false)
         };
@@ -905,8 +948,7 @@ impl HostWindow {
         );
         // After the main sheet at the same priority, so where both name the same
         // property this one wins, as it did when it was appended to it.
-        host.compact_css
-            .load_from_string(if title_bar == crate::title_bar::TitleBar::Compact { COMPACT_SHEET } else { "" });
+        host.compact_css.load_from_string(bar_sheet(title_bar));
         gtk::style_context_add_provider_for_display(
             &WidgetExt::display(&host.window),
             &host.compact_css,
@@ -1100,6 +1142,7 @@ impl HostWindow {
             .default_height(h)
             .content(&toolbar)
             .build();
+        install_title(&window, &header);
         // Tells the launcher's startup watchdog that there is nothing to
         // report. Harmless in `cordial-run`, which never arms it.
         window.connect_map(|_| crate::startup_watch::mapped());
@@ -2404,9 +2447,7 @@ impl HostWindow {
     pub fn set_title_bar(&self, choice: crate::title_bar::TitleBar) {
         self.title_bar.set(choice);
         self.toolbar.set_reveal_top_bars(choice.revealed(self.window.is_fullscreen()));
-        self.compact_css.load_from_string(
-            if choice == crate::title_bar::TitleBar::Compact { COMPACT_SHEET } else { "" },
-        );
+        self.compact_css.load_from_string(bar_sheet(choice));
         // See the fullscreen handler: a reveal alone need not reach the
         // compositor, so ask for a frame once this call has returned.
         let w = self.window.clone();
@@ -2594,13 +2635,78 @@ fn install_visibility_anchor(toolbar: &adw::ToolbarView) {
 /// real height is read back from the widget tree once there is a layout — see
 /// [`HostWindow::content_rect`] — so being a few pixels out here costs a
 /// resize at startup, not a wrong canvas forever.
-fn header_height_hint() -> i32 {
-    47
+fn header_height_hint(title_bar: crate::title_bar::TitleBar) -> i32 {
+    match title_bar {
+        crate::title_bar::TitleBar::Compact => 26,
+        _ => 32,
+    }
+}
+
+/// The bar's title as two labels -- the product name, and the version or status
+/// after it in a quieter weight.
+///
+/// Built from the window's own title and kept in step with it, because the
+/// title is what the task switcher shows and what other code changes: the
+/// recording marker (ADR-059) is appended to it, not to this widget.
+fn install_title(window: &adw::Window, header: &adw::HeaderBar) {
+    let name = gtk::Label::new(None);
+    name.add_css_class("cordial-title");
+    let detail = gtk::Label::new(None);
+    detail.add_css_class("cordial-title-detail");
+    detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.set_valign(gtk::Align::Center);
+    row.append(&name);
+    row.append(&detail);
+    header.set_title_widget(Some(&row));
+    let apply = move |w: &adw::Window| {
+        let title = w.title().map(|t| t.to_string()).unwrap_or_default();
+        let (head, rest) = split_title(&title);
+        name.set_label(head);
+        detail.set_label(rest);
+        detail.set_visible(!rest.is_empty());
+    };
+    apply(window);
+    window.connect_title_notify(apply);
+}
+
+/// The product name and whatever follows it. A title that does not start
+/// with the name -- a test fixture, a web-view dialog -- is all name.
+fn split_title(title: &str) -> (&str, &str) {
+    split_title_for(title, crate::branding::current().name())
+}
+
+fn split_title_for<'a>(title: &'a str, name: &'a str) -> (&'a str, &'a str) {
+    match title.strip_prefix(name) {
+        Some(rest) if rest.starts_with(' ') => (name, rest.trim_start()),
+        _ => (title, ""),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_title_splits_after_the_name_and_nowhere_else() {
+        assert_eq!(
+            split_title_for("Cordial Silicon 0.34.2 (abc123)", "Cordial Silicon"),
+            ("Cordial Silicon", "0.34.2 (abc123)")
+        );
+        assert_eq!(
+            split_title_for("Cordial Silicon 0.34.2 \u{25cf} REC", "Cordial Silicon"),
+            ("Cordial Silicon", "0.34.2 \u{25cf} REC")
+        );
+        assert_eq!(split_title_for("Cordial Silicon", "Cordial Silicon"), ("Cordial Silicon", ""));
+        assert_eq!(
+            split_title_for("Cordial Siliconness", "Cordial Silicon"),
+            ("Cordial Siliconness", "")
+        );
+        assert_eq!(
+            split_title_for("Cordial game fixture", "Cordial Silicon"),
+            ("Cordial game fixture", "")
+        );
+    }
 
     /// The header bar is what makes the two coordinate spaces differ, so the
     /// numbers here are a real layout: a 1280x720 surface whose content starts
