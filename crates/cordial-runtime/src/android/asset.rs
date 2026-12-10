@@ -971,12 +971,16 @@ pub struct Stale {
 pub fn apk_asset_names() -> Result<BTreeSet<String>, String> {
     let manager = MANAGER.get().ok_or("no APK is set")?;
     let zip = manager.archive().ok_or_else(|| format!("cannot read {}", manager.apk.display()))?;
-    Ok(zip
-        .file_names()
-        .filter_map(|n| n.strip_prefix("assets/"))
-        .filter(|n| !n.is_empty() && !n.ends_with('/'))
-        .map(str::to_string)
-        .collect())
+    let mut names = BTreeSet::new();
+    for name in zip.file_names() {
+        let name = name.map_err(|e| format!("{}: {e}", manager.apk.display()))?;
+        if let Some(rel) = name.strip_prefix("assets/") {
+            if !rel.is_empty() && !rel.ends_with('/') {
+                names.insert(rel.to_string());
+            }
+        }
+    }
+    Ok(names)
 }
 
 /// The Roblox client version this APK is, as `2.734.917`, or `None`.
@@ -1367,7 +1371,7 @@ impl AssetDir {
 /// `dir` is taken with or without surrounding slashes, and the empty string is
 /// the root of `assets/`. Overlays are not consulted: they replace files the APK
 /// already has and are not known to add any, so the APK's index is the listing.
-fn list_dir<'a>(entries: impl Iterator<Item = &'a str>, dir: &str) -> Vec<String> {
+fn list_dir<S: AsRef<str>>(entries: impl Iterator<Item = S>, dir: &str) -> Vec<String> {
     let dir = dir.trim_matches('/');
     let prefix = if dir.is_empty() {
         "assets/".to_string()
@@ -1375,9 +1379,8 @@ fn list_dir<'a>(entries: impl Iterator<Item = &'a str>, dir: &str) -> Vec<String
         format!("assets/{dir}/")
     };
     let mut names: Vec<String> = entries
-        .filter_map(|e| e.strip_prefix(&prefix))
+        .filter_map(|e| e.as_ref().strip_prefix(&prefix).map(str::to_string))
         .filter(|rest| !rest.is_empty() && !rest.contains('/'))
-        .map(str::to_string)
         .collect();
     names.sort();
     names.dedup();
@@ -1403,7 +1406,7 @@ extern "C" fn asset_manager_open_dir(_mgr: *mut c_void, dir_name: *const c_char)
 /// merging whatever it finds across asset paths, not measured on a device).
 fn open_dir(manager: &Manager, dir: &str) -> Option<AssetDir> {
     let zip = manager.archive()?;
-    let names: Vec<std::ffi::CString> = list_dir(zip.file_names(), dir)
+    let names: Vec<std::ffi::CString> = list_dir(zip.file_names().flatten(), dir)
         .into_iter()
         .filter_map(|n| std::ffi::CString::new(n).ok())
         .collect();
@@ -1514,8 +1517,8 @@ mod overlay_tests {
         use std::io::Write;
         let mut out = std::io::Cursor::new(Vec::new());
         let mut w = zip::ZipWriter::new(&mut out);
-        let opts: zip::write::FileOptions<'_, ()> =
-            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
         for (name, bytes) in entries {
             w.start_file(*name, opts).unwrap();
             w.write_all(bytes).unwrap();
@@ -1546,13 +1549,13 @@ mod overlay_tests {
             ("lib/arm64-v8a/libroblox.so", b"not an asset"),
         ]);
         let zip = archive_of(&apk);
-        assert_eq!(list_dir(zip.file_names(), "openxr/1"), ["manifest.json"]);
+        assert_eq!(list_dir(zip.file_names().flatten(), "openxr/1"), ["manifest.json"]);
         // Surrounding slashes are the caller's business, not a different dir.
-        assert_eq!(list_dir(zip.file_names(), "/openxr/1/"), ["manifest.json"]);
+        assert_eq!(list_dir(zip.file_names().flatten(), "/openxr/1/"), ["manifest.json"]);
         // `deeper/` is a subdirectory and `1/` is one too; neither is a file.
-        assert_eq!(list_dir(zip.file_names(), "openxr"), ["other.json"]);
-        assert_eq!(list_dir(zip.file_names(), ""), ["root.txt"]);
-        assert!(list_dir(zip.file_names(), "absent").is_empty());
+        assert_eq!(list_dir(zip.file_names().flatten(), "openxr"), ["other.json"]);
+        assert_eq!(list_dir(zip.file_names().flatten(), ""), ["root.txt"]);
+        assert!(list_dir(zip.file_names().flatten(), "absent").is_empty());
     }
 
     // ------------------------------------------------- the C entry points

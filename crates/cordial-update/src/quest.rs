@@ -232,14 +232,17 @@ fn libraries_in(apk_path: &Path) -> Result<Vec<String>, Refused> {
             why: e.to_string(),
         })?;
     let prefix = format!("lib/{ABI}/");
-    Ok(archive
-        .file_names()
-        .filter(|n| {
-            n.strip_prefix(&prefix)
-                .is_some_and(|leaf| leaf.ends_with(".so") && !leaf.contains('/'))
-        })
-        .map(str::to_string)
-        .collect())
+    let mut libs = Vec::new();
+    for name in archive.file_names() {
+        let name = name.map_err(|e| apk::Refusal::NotAZip {
+            path: apk_path.display().to_string(),
+            why: e.to_string(),
+        })?;
+        if name.strip_prefix(&prefix).is_some_and(|leaf| leaf.ends_with(".so") && !leaf.contains('/')) {
+            libs.push(name.into_owned());
+        }
+    }
+    Ok(libs)
 }
 
 #[cfg(test)]
