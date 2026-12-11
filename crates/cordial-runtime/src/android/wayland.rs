@@ -210,6 +210,7 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
+use cordial_shell::host_window::{EditorKey, EditorMove};
 
 use libadwaita as adw;
 use gtk4::prelude::GtkWindowExt;
@@ -5806,12 +5807,24 @@ unsafe extern "C" fn keyboard_enter(
     // not widen the gate to a dialog, a cursor surface or another client.
     // Found and fixed by the reporter of #31; this is their one-line change.
     let live = w.host.0.wl_surface();
-    let ours = std::ptr::eq(surface, w.parent_surface)
-        || std::ptr::eq(surface, w.surface)
-        || live.is_some_and(|s| std::ptr::eq(surface, s));
+    let target = classify_keyboard_enter(
+        surface as usize,
+        w.parent_surface as usize,
+        w.surface as usize,
+        live.map(|s| s as usize),
+    );
+    let ours = target != EnterTarget::NotOurs;
     if ours {
         KEYBOARD_FOCUSED.store(true, Ordering::Release);
     }
+    // **And whether GDK can see the keys.** GDK's `wl_keyboard.enter` handler
+    // returns early unless the surface's user data is a `GdkSurface`, so an
+    // enter naming the canvas leaves GDK with no keyboard focus and it drops
+    // every key -- including the ones the editor widget on a focused TextBox
+    // is waiting for. `dispatch_key` reads this to hand those keys to the
+    // editor itself. Reported on Hyprland 0.57 after toggling fullscreen:
+    // game keys worked, chat took no text until an enter named the toplevel.
+    CANVAS_HOLDS_KEYBOARD.store(target == EnterTarget::Canvas, Ordering::Release);
     // **Say which surface, and whether it matched.**
     //
     // This gate is the difference between every key reaching the engine and
@@ -5839,8 +5852,13 @@ unsafe extern "C" fn keyboard_enter(
         };
         println!(
             "[android] wayland: keyboard enter named {which} {surface:p}, not the toplevel \
-             captured at start-up ({:p}); accepted",
-            w.parent_surface
+             captured at start-up ({:p}); accepted{}",
+            w.parent_surface,
+            if target == EnterTarget::Canvas {
+                "; GDK ignores this enter, so a focused text box's editor gets its keys from here"
+            } else {
+                ""
+            }
         );
     }
     println!(
@@ -5849,6 +5867,40 @@ unsafe extern "C" fn keyboard_enter(
         w.parent_surface
     );
 }
+
+/// Which of the game window's surfaces a `wl_keyboard.enter` named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnterTarget {
+    /// Not the game window: a dialog, a cursor surface, or null.
+    NotOurs,
+    /// GTK's toplevel, captured or current. GDK accepts this enter too.
+    Gdk,
+    /// The engine's canvas subsurface. GDK ignores this enter.
+    Canvas,
+}
+
+/// The one rule for "is this our surface", shared by [`keyboard_enter`] and
+/// [`reconcile_keyboard_focus`]. GTK's surfaces are checked first: the canvas
+/// is never one of them, but if it were, GDK would be the one seeing keys.
+fn classify_keyboard_enter(surface: usize, parent: usize, canvas: usize, live: Option<usize>) -> EnterTarget {
+    if surface == 0 {
+        EnterTarget::NotOurs
+    } else if surface == parent || live == Some(surface) {
+        EnterTarget::Gdk
+    } else if surface == canvas {
+        EnterTarget::Canvas
+    } else {
+        EnterTarget::NotOurs
+    }
+}
+
+/// Whether the last `wl_keyboard.enter` named the canvas and no `leave` has
+/// followed: GDK has no keyboard focus, so the editor widget hears nothing
+/// unless [`WaylandWindow::dispatch_key`] gives it the key. Never true while
+/// GDK has focus, because GDK and this file see the same enter/leave sequence
+/// and this is set only by an enter GDK ignores; so a key is never given to
+/// the editor twice.
+static CANVAS_HOLDS_KEYBOARD: AtomicBool = AtomicBool::new(false);
 
 /// The surface `wl_keyboard.enter` last named, whether or not there was a window
 /// to match it against at the time. Reconciled by [`reconcile_keyboard_focus`].
@@ -5882,11 +5934,15 @@ fn reconcile_keyboard_focus() {
         // not reproduced, but there is no reason for the two checks to
         // disagree about what "ours" means.
         let live = w.host.0.wl_surface();
-        if entered == w.parent_surface as usize
-            || entered == w.surface as usize
-            || live.is_some_and(|s| entered == s as usize)
-        {
+        let target = classify_keyboard_enter(
+            entered,
+            w.parent_surface as usize,
+            w.surface as usize,
+            live.map(|s| s as usize),
+        );
+        if target != EnterTarget::NotOurs {
             KEYBOARD_FOCUSED.store(true, Ordering::Release);
+            CANVAS_HOLDS_KEYBOARD.store(target == EnterTarget::Canvas, Ordering::Release);
         }
     }
 }
@@ -5974,6 +6030,7 @@ unsafe extern "C" fn keyboard_leave(_data: *mut c_void, _kb: *mut c_void, _seria
         }
     }
     KEYBOARD_FOCUSED.store(false, Ordering::Release);
+    CANVAS_HOLDS_KEYBOARD.store(false, Ordering::Release);
     println!("[android] wayland: keyboard leave; keys are gated until the next enter");
     // **And forget the surface `enter` named, or the gate above undoes
     // itself.** `reconcile_keyboard_focus` re-asserts focus from
@@ -6377,7 +6434,24 @@ impl WaylandWindow {
         // Android they pick the IME action button and say whether the game,
         // not the `EditText`, releases focus on it -- meaningless without a
         // soft keyboard to draw a button on, and Cordial supplies neither.
+        //
+        // **Unless GDK cannot hear the keys.** When Hyprland's enter named the
+        // canvas, GDK has no keyboard focus and drops them, and the widget
+        // relying on it gets nothing: the box takes focus and no character
+        // ever appears. Then this side is the only one with the key, so it
+        // hands it to the widget through GTK's own binding signals, and the
+        // widget still owns the text. Not twice: see `CANVAS_HOLDS_KEYBOARD`.
+        //
+        // INFERRED: from the log and GDK's source, not yet run on Hyprland.
+        // Known gap: this side has no key repeat (see `keyboard_repeat_info`),
+        // so a held Backspace deletes once while the canvas holds focus.
         if self.editor_owns_text() {
+            if CANVAS_HOLDS_KEYBOARD.load(Ordering::Acquire) {
+                let typed = std::str::from_utf8(&text_buf[..text_len]).unwrap_or("");
+                if let Some(key) = editor_key_for(keysym, typed, meta) {
+                    self.host.0.editor_key(key);
+                }
+            }
             return;
         }
 
@@ -6450,6 +6524,43 @@ impl WaylandWindow {
             }
         }
     }
+}
+
+/// What a key does to the editor widget when [`CANVAS_HOLDS_KEYBOARD`] says
+/// GDK will not deliver it. The keys are the ones GTK's own bindings on
+/// `GtkText`/`GtkTextView` handle that a typist expects; anything else
+/// (Tab, Ctrl+A, function keys) is `None` and only reaches the engine, as it
+/// already has through `pass_key_event`.
+fn editor_key_for(keysym: std::ffi::c_ulong, typed: &str, meta: i32) -> Option<EditorKey<'_>> {
+    use super::input::{META_ALT_ON, META_CTRL_ON, META_SHIFT_ON};
+    let shift = meta & META_SHIFT_ON != 0;
+    if meta & (META_CTRL_ON | META_ALT_ON) != 0 {
+        // Clipboard shortcuts only, on Ctrl alone. `is_paste_shortcut`'s rule.
+        if meta & META_CTRL_ON == 0 || meta & META_ALT_ON != 0 || shift {
+            return None;
+        }
+        return match char::from_u32(keysym as u32).map(|c| c.to_ascii_lowercase()) {
+            Some('v') => Some(EditorKey::Paste),
+            Some('c') => Some(EditorKey::Copy),
+            Some('x') => Some(EditorKey::Cut),
+            _ => None,
+        };
+    }
+    Some(match keysym {
+        0xff08 => EditorKey::Backspace,                       // XK_BackSpace
+        0xffff => EditorKey::Delete,                          // XK_Delete
+        0xff51 => EditorKey::Move(EditorMove::Char, -1, shift), // XK_Left
+        0xff53 => EditorKey::Move(EditorMove::Char, 1, shift),  // XK_Right
+        0xff52 => EditorKey::Move(EditorMove::Line, -1, shift), // XK_Up
+        0xff54 => EditorKey::Move(EditorMove::Line, 1, shift),  // XK_Down
+        0xff50 => EditorKey::Move(EditorMove::LineEnd, -1, shift), // XK_Home
+        0xff57 => EditorKey::Move(EditorMove::LineEnd, 1, shift),  // XK_End
+        0xff0d | 0xff8d => EditorKey::Enter,                  // XK_Return, XK_KP_Enter
+        // xkb gives Tab, Escape and the like a control character; GTK does not
+        // insert those either.
+        _ if !typed.is_empty() && !typed.chars().any(char::is_control) => EditorKey::Insert(typed),
+        _ => return None,
+    })
 }
 
 // -------------------------------------------------------------------- IME
@@ -7993,5 +8104,70 @@ mod tests {
         let (text, caret) = splice_preedit("héllo", 2, Some(&("X".to_string(), 0, 0)));
         assert_eq!(text, "héXllo");
         assert_eq!(caret, 2);
+    }
+
+    // The Hyprland case: after a refocus the enter names the canvas, GTK's live
+    // surface still equal to the captured one. Ours for the gate, but GDK's
+    // handler ignores it, so the editor must be fed from this side.
+    const PARENT: usize = 0x1000;
+    const CANVAS: usize = 0x2000;
+
+    #[test]
+    fn an_enter_on_the_canvas_is_ours_but_not_gdks() {
+        assert_eq!(classify_keyboard_enter(CANVAS, PARENT, CANVAS, Some(PARENT)), EnterTarget::Canvas);
+    }
+
+    #[test]
+    fn an_enter_on_gtks_toplevel_is_gdks() {
+        assert_eq!(classify_keyboard_enter(PARENT, PARENT, CANVAS, Some(PARENT)), EnterTarget::Gdk);
+        // A recreated toplevel: GTK's current surface, not the captured one.
+        assert_eq!(classify_keyboard_enter(0x3000, PARENT, CANVAS, Some(0x3000)), EnterTarget::Gdk);
+        assert_eq!(classify_keyboard_enter(PARENT, PARENT, CANVAS, None), EnterTarget::Gdk);
+    }
+
+    // The gate's safety property: keys aimed at any other surface stay out.
+    #[test]
+    fn an_enter_anywhere_else_is_not_ours() {
+        assert_eq!(classify_keyboard_enter(0x4000, PARENT, CANVAS, Some(PARENT)), EnterTarget::NotOurs);
+        assert_eq!(classify_keyboard_enter(0, PARENT, CANVAS, Some(PARENT)), EnterTarget::NotOurs);
+        // No canvas yet must not make a null surface ours.
+        assert_eq!(classify_keyboard_enter(0, PARENT, 0, None), EnterTarget::NotOurs);
+    }
+
+    #[test]
+    fn typed_characters_go_to_the_editor_as_inserts() {
+        use super::super::input::META_SHIFT_ON;
+        assert_eq!(editor_key_for('a' as _, "a", 0), Some(EditorKey::Insert("a")));
+        assert_eq!(editor_key_for('A' as _, "A", META_SHIFT_ON), Some(EditorKey::Insert("A")));
+        assert_eq!(editor_key_for(' ' as _, " ", 0), Some(EditorKey::Insert(" ")));
+        assert_eq!(editor_key_for(0xe9, "é", 0), Some(EditorKey::Insert("é")));
+    }
+
+    #[test]
+    fn editing_keys_map_to_gtks_own_bindings() {
+        use super::super::input::META_SHIFT_ON;
+        assert_eq!(editor_key_for(0xff08, "\u{8}", 0), Some(EditorKey::Backspace));
+        assert_eq!(editor_key_for(0xffff, "\u{7f}", 0), Some(EditorKey::Delete));
+        assert_eq!(editor_key_for(0xff51, "", 0), Some(EditorKey::Move(EditorMove::Char, -1, false)));
+        assert_eq!(editor_key_for(0xff53, "", META_SHIFT_ON), Some(EditorKey::Move(EditorMove::Char, 1, true)));
+        assert_eq!(editor_key_for(0xff50, "", 0), Some(EditorKey::Move(EditorMove::LineEnd, -1, false)));
+        assert_eq!(editor_key_for(0xff57, "", 0), Some(EditorKey::Move(EditorMove::LineEnd, 1, false)));
+        assert_eq!(editor_key_for(0xff0d, "\r", 0), Some(EditorKey::Enter));
+        assert_eq!(editor_key_for(0xff8d, "\r", 0), Some(EditorKey::Enter));
+    }
+
+    #[test]
+    fn control_characters_and_chords_are_not_typed() {
+        use super::super::input::{META_ALT_ON, META_CTRL_ON, META_SHIFT_ON};
+        assert_eq!(editor_key_for(0xff09, "\t", 0), None); // Tab
+        assert_eq!(editor_key_for(0xff1b, "\u{1b}", 0), None); // Escape
+        assert_eq!(editor_key_for(0xffc2, "", 0), None); // F5
+        assert_eq!(editor_key_for('a' as _, "\u{1}", META_CTRL_ON), None);
+        assert_eq!(editor_key_for('w' as _, "w", META_ALT_ON), None);
+        assert_eq!(editor_key_for('v' as _, "\u{16}", META_CTRL_ON), Some(EditorKey::Paste));
+        assert_eq!(editor_key_for('V' as _, "\u{16}", META_CTRL_ON), Some(EditorKey::Paste));
+        assert_eq!(editor_key_for('c' as _, "\u{3}", META_CTRL_ON), Some(EditorKey::Copy));
+        assert_eq!(editor_key_for('x' as _, "\u{18}", META_CTRL_ON), Some(EditorKey::Cut));
+        assert_eq!(editor_key_for('v' as _, "", META_CTRL_ON | META_SHIFT_ON), None);
     }
 }

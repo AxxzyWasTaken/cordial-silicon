@@ -395,6 +395,30 @@ struct PresentProbe {
     handler: glib::SignalHandlerId,
 }
 
+/// One keystroke for [`HostWindow::editor_key`], already decided by the caller
+/// from the keysym and modifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorKey<'a> {
+    Insert(&'a str),
+    Backspace,
+    Delete,
+    /// A caret move: what, which way (-1 back, 1 forward), and whether it
+    /// extends the selection (Shift held).
+    Move(EditorMove, i32, bool),
+    Enter,
+    Paste,
+    Copy,
+    Cut,
+}
+
+/// The caret moves [`EditorKey::Move`] can ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorMove {
+    Char,
+    LineEnd,
+    Line,
+}
+
 /// The Android editor rectangle Roblox asks the platform to paint over its
 /// surface while a TextBox has focus.
 pub struct TextOverlay<'a> {
@@ -1310,6 +1334,50 @@ impl HostWindow {
     /// decide which of the two pairs of methods above to call.
     pub fn editor_multiline_active(&self) -> bool {
         self.editor_active_multiline.get()
+    }
+
+    /// Apply one keystroke to whichever editor is showing, for when GDK cannot
+    /// deliver it: Hyprland can put keyboard focus on the engine's canvas
+    /// subsurface, which GDK does not own, and GDK then drops every key (see
+    /// the runtime's `keyboard_enter`).
+    ///
+    /// Each arm emits the action signal GTK's own key binding for that key
+    /// emits, so the widget edits, fires `changed` and syncs to the engine
+    /// exactly as if GDK had delivered the key.
+    pub fn editor_key(&self, key: EditorKey<'_>) {
+        use gtk::{DeleteType, MovementStep};
+        let multiline = self.editor_active_multiline.get();
+        let target: &gtk::Widget = if multiline {
+            self.editor_multiline.upcast_ref()
+        } else {
+            self.editor.upcast_ref()
+        };
+        match key {
+            EditorKey::Insert(text) => {
+                let text = if multiline { text.to_owned() } else { text.replace('\n', " ") };
+                target.emit_by_name::<()>("insert-at-cursor", &[&text]);
+            }
+            EditorKey::Backspace => target.emit_by_name::<()>("backspace", &[]),
+            EditorKey::Delete => target.emit_by_name::<()>("delete-from-cursor", &[&DeleteType::Chars, &1i32]),
+            EditorKey::Move(step, count, extend) => {
+                let step = match step {
+                    EditorMove::Char => MovementStep::VisualPositions,
+                    EditorMove::LineEnd => MovementStep::DisplayLineEnds,
+                    // `gtk::Text` has one line; GTK's own Up/Down there do nothing.
+                    EditorMove::Line if !multiline => return,
+                    EditorMove::Line => MovementStep::DisplayLines,
+                };
+                target.emit_by_name::<()>("move-cursor", &[&step, &count, &extend]);
+            }
+            // Enter: `gtk::Text`'s binding is its `activate` signal, which
+            // `connect_editor_activate` already answers; `gtk::TextView`'s
+            // inserts a newline.
+            EditorKey::Enter if multiline => target.emit_by_name::<()>("insert-at-cursor", &[&"\n"]),
+            EditorKey::Enter => self.editor.emit_by_name::<()>("activate", &[]),
+            EditorKey::Paste => target.emit_by_name::<()>("paste-clipboard", &[]),
+            EditorKey::Copy => target.emit_by_name::<()>("copy-clipboard", &[]),
+            EditorKey::Cut => target.emit_by_name::<()>("cut-clipboard", &[]),
+        }
     }
 
     /// Place (or hide) the desktop equivalent of Android's transparent
