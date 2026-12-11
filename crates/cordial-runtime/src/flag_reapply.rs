@@ -64,6 +64,16 @@ pub const MIN_GAP: Duration = Duration::from_secs(2);
 /// logs, so 150 s is past it with room to spare.
 pub const FALLBACK_AFTER: Duration = Duration::from_secs(150);
 
+/// How long after a refresh-triggered re-apply to hand the document over once
+/// more. Measured 2026-12-11 on a 2.742 client: one refresh in a few dozen
+/// (18:56:00, the window not focused) took the `nativeInitClientSettings` call
+/// 255 ms after the refresh line, answered `0`, and the engine still sat at
+/// exactly 60 fps until the next refresh two minutes later, while every other
+/// refresh with the same timing kept 120. The engine evidently finished applying
+/// its own document after ours that time. A second pass a few seconds on puts
+/// the override back over a late apply; it costs one more call per refresh.
+pub const FOLLOW_UP: Duration = Duration::from_secs(3);
+
 /// Whether the resolved flags include anything worth keeping in force.
 ///
 /// "Worth keeping" is any Roblox flag a layer above Cordial's own built-in
@@ -92,6 +102,8 @@ pub enum Reason {
     Requested,
     /// No refresh line has ever been seen and the interval ran out.
     Fallback,
+    /// The second pass [`FOLLOW_UP`] after a refresh-triggered re-apply.
+    FollowUp,
 }
 
 impl Reason {
@@ -100,6 +112,7 @@ impl Reason {
             Reason::Refresh => "engine settings refresh seen",
             Reason::Requested => "live change",
             Reason::Fallback => "no refresh line seen, timer",
+            Reason::FollowUp => "second pass after the engine settings refresh",
         }
     }
 }
@@ -116,6 +129,8 @@ pub struct Trigger {
     requested: bool,
     refreshes_seen: u64,
     last_applied: Option<Instant>,
+    follow_up: Duration,
+    follow_up_at: Option<Instant>,
 }
 
 impl Trigger {
@@ -133,7 +148,15 @@ impl Trigger {
             requested: false,
             refreshes_seen: 0,
             last_applied: None,
+            follow_up: FOLLOW_UP,
+            follow_up_at: None,
         }
+    }
+
+    /// The same trigger with another [`FOLLOW_UP`], for tests.
+    pub fn with_follow_up(mut self, follow_up: Duration) -> Self {
+        self.follow_up = follow_up;
+        self
     }
 
     /// The engine's log reported a finished refresh.
@@ -160,6 +183,9 @@ impl Trigger {
         if let Some(seen) = self.refresh_pending {
             return (now.saturating_duration_since(seen) >= self.debounce).then_some(Reason::Refresh);
         }
+        if let Some(at) = self.follow_up_at {
+            return (now >= at).then_some(Reason::FollowUp);
+        }
         if self.refreshes_seen == 0 {
             let since = self.last_applied.unwrap_or(self.started);
             if now.saturating_duration_since(since) >= self.fallback {
@@ -174,7 +200,17 @@ impl Trigger {
     pub fn begin(&mut self, now: Instant) {
         self.requested = false;
         self.refresh_pending = None;
+        self.follow_up_at = None;
         self.last_applied = Some(now);
+    }
+
+    /// [`Trigger::begin`] for a re-apply of the given kind: one that answers a
+    /// refresh also schedules its [`Reason::FollowUp`].
+    pub fn begin_for(&mut self, reason: Reason, now: Instant) {
+        self.begin(now);
+        if reason == Reason::Refresh {
+            self.follow_up_at = Some(now + self.follow_up);
+        }
     }
 
     /// The next moment [`Trigger::due`] could change its answer, or `None` if
@@ -187,6 +223,9 @@ impl Trigger {
         }
         if let Some(seen) = self.refresh_pending {
             return Some(later(seen + self.debounce));
+        }
+        if let Some(at) = self.follow_up_at {
+            return Some(later(at));
         }
         if self.refreshes_seen == 0 {
             return Some(later(self.last_applied.unwrap_or(self.started) + self.fallback));
@@ -262,7 +301,7 @@ fn worker(s: &'static Shared, hooks: Hooks) {
             loop {
                 let now = Instant::now();
                 if let Some(reason) = t.due(now) {
-                    t.begin(now);
+                    t.begin_for(reason, now);
                     break reason;
                 }
                 t = match t.next_deadline() {
@@ -402,6 +441,43 @@ mod tests {
         t.refresh_seen(at(t0, 120_500));
         assert_eq!(t.due(at(t0, 120_600)), None);
         assert_eq!(t.due(at(t0, 120_750)), Some(Reason::Refresh));
+    }
+
+    #[test]
+    fn a_refresh_apply_is_followed_by_one_second_pass() {
+        let t0 = Instant::now();
+        let mut t = trigger(t0);
+        t.refresh_seen(at(t0, 120_500));
+        let due = t.due(at(t0, 120_750)).unwrap();
+        t.begin_for(due, at(t0, 120_750));
+        assert_eq!(t.next_deadline(), Some(at(t0, 123_750)));
+        assert_eq!(t.due(at(t0, 123_000)), None, "not before the follow-up time");
+        assert_eq!(t.due(at(t0, 123_750)), Some(Reason::FollowUp));
+        t.begin_for(Reason::FollowUp, at(t0, 123_750));
+        assert_eq!(t.due(at(t0, 200_000)), None, "the second pass does not schedule a third");
+        assert_eq!(t.next_deadline(), None);
+    }
+
+    #[test]
+    fn requests_and_fallbacks_have_no_second_pass() {
+        let t0 = Instant::now();
+        let mut t = trigger(t0);
+        t.request();
+        t.begin_for(Reason::Requested, at(t0, 10_000));
+        assert_eq!(t.due(at(t0, 20_000)), None);
+        let mut t = trigger(t0);
+        t.begin_for(Reason::Fallback, at(t0, 150_000));
+        assert_eq!(t.due(at(t0, 160_000)), None);
+    }
+
+    #[test]
+    fn a_refresh_before_the_follow_up_replaces_it() {
+        let t0 = Instant::now();
+        let mut t = trigger(t0);
+        t.refresh_seen(at(t0, 1_000));
+        t.begin_for(Reason::Refresh, at(t0, 1_250));
+        t.refresh_seen(at(t0, 3_500));
+        assert_eq!(t.due(at(t0, 3_750)), Some(Reason::Refresh), "the new refresh comes first");
     }
 
     #[test]
