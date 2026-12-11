@@ -232,6 +232,63 @@ impl FrameRateLimit {
     }
 }
 
+/// The Graphics quality row: a FastFlag preset for the engine's render quality.
+///
+/// High sets nothing, which is the engine's own behaviour and the default. Low,
+/// Medium and Max pin `DFIntDebugFRMQualityLevelOverride`, so Roblox's frame-rate
+/// manager stops lowering the quality level when a game misses its frame-rate
+/// target; Max also asks for 4x MSAA, full textures and no dynamic resolution.
+/// The tables and what is measured about them are in
+/// `cordial_runtime::graphics_quality`. The row is live (ADR-044), with the
+/// caveats that module's `change_note` reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GraphicsQuality {
+    Low,
+    Medium,
+    #[default]
+    High,
+    Max,
+}
+
+impl GraphicsQuality {
+    pub const ALL: [GraphicsQuality; 4] =
+        [GraphicsQuality::Low, GraphicsQuality::Medium, GraphicsQuality::High, GraphicsQuality::Max];
+
+    /// Order matches the `AdwComboRow` model in `settings.rs`.
+    pub fn index(self) -> u32 {
+        Self::ALL.iter().position(|c| *c == self).unwrap_or(0) as u32
+    }
+
+    pub fn from_index(index: u32) -> Self {
+        Self::ALL.get(index as usize).copied().unwrap_or_default()
+    }
+
+    /// The word `cordial_runtime::graphics_quality::Quality::parse` takes, out
+    /// of `CORDIAL_QUALITY` at launch and as `settings.set` afterwards.
+    pub fn as_env(self) -> &'static str {
+        match self {
+            GraphicsQuality::Low => "low",
+            GraphicsQuality::Medium => "medium",
+            GraphicsQuality::High => "high",
+            GraphicsQuality::Max => "max",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|c| c.as_env() == word)
+    }
+
+    pub fn row_label(self) -> &'static str {
+        match self {
+            GraphicsQuality::Low => "Low",
+            GraphicsQuality::Medium => "Medium",
+            GraphicsQuality::High => "High (Roblox decides)",
+            GraphicsQuality::Max => "Max",
+        }
+    }
+}
+
 /// One setting a running client can change. Adding a variant here is the whole
 /// of "making a setting live" on the wire; the client must also read it from a
 /// place that can change (see `cordial_runtime::live_settings`).
@@ -261,6 +318,9 @@ pub enum Update {
     /// engine, through the same re-apply that keeps a flag in force after the
     /// engine's own settings refresh (ADR-051).
     FrameRateLimit(FrameRateLimit),
+    /// The graphics-quality preset, in the words `CORDIAL_QUALITY` uses. Stored
+    /// and handed to the engine through the same re-apply as the frame rate.
+    GraphicsQuality(GraphicsQuality),
 }
 
 /// A title-bar choice in the words `CORDIAL_TITLE_BAR` and `shell.json` use.
@@ -284,7 +344,7 @@ pub fn parse_title_bar(word: &str) -> Option<TitleBar> {
 }
 
 /// The keys [`Update`] can carry, which are also the `shell.json` field names.
-pub const KEYS: [&str; 10] = [
+pub const KEYS: [&str; 11] = [
     "pointer_acceleration",
     "throttle",
     "close_on_leave",
@@ -295,6 +355,7 @@ pub const KEYS: [&str; 10] = [
     "gamepad",
     "title_bar",
     "frame_rate_limit",
+    "graphics_quality",
 ];
 
 /// Longest sink name accepted. PipeWire node names are short; the bound is
@@ -321,6 +382,7 @@ impl Update {
             Update::Gamepad(_) => "gamepad",
             Update::TitleBar(_) => "title_bar",
             Update::FrameRateLimit(_) => "frame_rate_limit",
+            Update::GraphicsQuality(_) => "graphics_quality",
         }
     }
 
@@ -334,6 +396,7 @@ impl Update {
             Update::AudioOutput(name) | Update::AudioInput(name) => Value::from(name.as_str()),
             Update::TitleBar(t) => Value::from(title_bar_word(*t)),
             Update::FrameRateLimit(l) => Value::from(l.as_env()),
+            Update::GraphicsQuality(q) => Value::from(q.as_env()),
         }
     }
 
@@ -361,6 +424,11 @@ impl Update {
                 .as_str()
                 .and_then(FrameRateLimit::parse)
                 .map(Update::FrameRateLimit)
+                .ok_or_else(bad),
+            "graphics_quality" => value
+                .as_str()
+                .and_then(GraphicsQuality::parse)
+                .map(Update::GraphicsQuality)
                 .ok_or_else(bad),
             "audio_output" => value
                 .as_str()
@@ -442,6 +510,7 @@ mod tests {
             Update::Gamepad(false),
             Update::TitleBar(TitleBar::Hidden),
             Update::FrameRateLimit(FrameRateLimit::Cap144),
+            Update::GraphicsQuality(GraphicsQuality::Max),
         ]
     }
 
@@ -455,6 +524,19 @@ mod tests {
         updates.sort_by_key(|u| u.key());
         want.sort_by_key(|u| u.key());
         assert_eq!(updates, want);
+    }
+
+    #[test]
+    fn graphics_quality_has_one_spelling_and_high_is_the_default() {
+        for q in GraphicsQuality::ALL {
+            assert_eq!(GraphicsQuality::parse(q.as_env()), Some(q));
+            assert_eq!(GraphicsQuality::from_index(q.index()), q);
+            assert_eq!(serde_json::to_value(q).unwrap(), Value::from(q.as_env()));
+        }
+        assert_eq!(GraphicsQuality::default(), GraphicsQuality::High);
+        assert_eq!(GraphicsQuality::from_index(99), GraphicsQuality::High, "out of range is the default");
+        assert_eq!(GraphicsQuality::parse("ultra"), None);
+        assert_eq!(GraphicsQuality::parse(""), None);
     }
 
     #[test]

@@ -92,6 +92,7 @@ Flags come from several sources and each owns its own file. From lowest preceden
 | Cordial's default | Built in | Only `FFlagUserLaunchedWithBloxstrap`, see the table below. |
 | Graphics optimisation | **Settings → General → Graphics** | The "more cores" and "fewer cores" choices set thread-count flags. Balanced sets none. |
 | Plugins | `<plugin>/flags.json`, alphabetical | A plugin switched off contributes nothing. |
+| Graphics quality | **Settings → General → Graphics** | Low, Medium and Max set a preset of render-quality flags. High sets none. |
 | Frame rate limit | **Settings → General → Graphics** | Sets `DFIntTaskSchedulerTargetFps`. Beats a plugin that sets the same flag. |
 | Your flags | `<profile>/flags.json` | Always wins. |
 
@@ -161,6 +162,14 @@ For a number the row does not offer, set `DFIntTaskSchedulerTargetFps` in the Fa
 > [!WARNING]
 > Do not pick a cap above your display's refresh. On a 60 Hz output a cap of 90 presented about 31 frames a second and 240 about 36, against 57 to 60 with nothing set. That is one headless environment, and on a fast monitor the opposite holds: on a 240 Hz output with an NVIDIA GPU, `DFIntTaskSchedulerTargetFps=240` presented 216-232 frames a second against a flat 59.9 with the engine's own target (measured 2026-10-03). A contributor reported that the engine stopped at 240 when asked for 1000; that was not reproduced, and 360 and 480 are offered so it can be checked.
 
+## Graphics quality
+
+**Settings → General → Graphics → Graphics quality** offers Low, Medium, High and Max. High, the default, sets nothing and leaves Roblox to choose. The other three pin `DFIntDebugFRMQualityLevelOverride` (1, 8 and 21), which stops Roblox lowering its render quality when a game misses the frame-rate target. Max also asks for 4x MSAA, the top texture quality and no dynamic resolution scaling; Low turns MSAA and grass off. `CORDIAL_QUALITY=low|medium|high|max` does the same for a client started by hand. Every flag is listed in `crates/cordial-runtime/src/graphics_quality.rs`.
+
+A change applies to a running game, with two exceptions: MSAA and grass are startup flags and take the next launch, and going back to High keeps the last level until the game restarts, because Roblox's own settings never reset these flags. Your own `flags.json` beats the row.
+
+Whether any level visibly changes a game is `INFERRED`. What is known: the flag is delivered to a running game here, and in the Stacked fork, with `FLogFRM=7` on the signed-out page, the engine stepped its quality level down without it and held it with it set. The dynamic-resolution half of Max is not seen in any log and may lose to a per-account Roblox experiment.
+
 ## Import a list from another launcher
 
 **Settings → FastFlags → Import…** reads a Bloxstrap or Fishstrap `ClientAppSettings.json`, or Sober's `config.json` (only its `fflags` object), and merges the flags into this profile's. From a terminal:
@@ -193,4 +202,4 @@ cordial-run --lib-dir /path/to/lib/x86_64 --apk /path/to/base.apk \
   --host-libc --game-activity --run 30
 ```
 
-Roblox's graphics-quality flags (`DebugFRMQualityLevelOverride` and the MSAA overrides) change nothing here, because they govern 3D scenes and the signed-out landing page is a 2D interface.
+Roblox's graphics-quality flags do not help here: they govern the 3D scene, not how the interface is laid out. They are not inert, though; see [Graphics quality](#graphics-quality).

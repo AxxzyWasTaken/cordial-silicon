@@ -97,6 +97,11 @@ pub enum Source {
     /// "you chose a frame rate cap" is a different answer from "you chose a
     /// worker-pool mode".
     FrameRateLimit,
+    /// The Settings → Graphics quality choice, or `CORDIAL_QUALITY`. See
+    /// [`crate::graphics_quality`]. Its own variant for the reason the two
+    /// above are: "you chose a quality preset" is a different answer to why a
+    /// flag has its value than "you chose a frame rate cap".
+    GraphicsQuality,
 }
 
 impl Source {
@@ -107,6 +112,7 @@ impl Source {
             Source::Builtin => "built-in".into(),
             Source::Performance => "performance mode".into(),
             Source::FrameRateLimit => "frame rate limit".into(),
+            Source::GraphicsQuality => "graphics quality".into(),
         }
     }
 }
@@ -800,7 +806,9 @@ fn frame_rate_limit_layer() -> Layer {
 /// [`collect`] without the frame-rate-limit layer itself, so [`frame_rate_limit`]
 /// can read the plugin/user layers for [`FRAME_RATE_LIMIT_KEY`] without calling
 /// itself -- `collect` calls [`frame_rate_limit_layer`], which calls
-/// [`frame_rate_limit`], and a plain `collect()` call here would recurse.
+/// [`frame_rate_limit`], and a plain `collect()` call here would recurse. The
+/// graphics-quality layer is left out too: it never carries that key, and it
+/// would print its launch line a second time.
 fn collect_without_frame_rate_limit() -> Vec<Layer> {
     let mut layers = vec![builtin_layer(), performance_layer()];
     let profile = crate::profile::active();
@@ -874,8 +882,9 @@ fn builtin_layer() -> Layer {
 }
 
 /// Every layer, in precedence order: Cordial's own defaults first so anything
-/// can overrule them, then plugins (alphabetically, so the outcome does not
-/// depend on directory iteration order), then the user.
+/// can overrule them, then the performance mode, then plugins (alphabetically,
+/// so the outcome does not depend on directory iteration order), then the
+/// graphics-quality and frame-rate rows, then the user.
 pub fn collect() -> Vec<Layer> {
     // The move happens here because this is the one path every reader of the
     // user's overrides goes through, and the runtime has no single startup hook
@@ -940,6 +949,13 @@ pub fn collect() -> Vec<Layer> {
             layers.push(layer);
         }
     }
+
+    // The Graphics quality row, for the same reason as the frame rate row below:
+    // the user speaking in the launcher beats a plugin's default, and their own
+    // file beats the row. High asks for nothing, which leaves a plugin alone.
+    // Below the frame rate row as in the Stacked fork it came from; the two set
+    // no flag in common, so the order between them decides nothing today.
+    layers.push(crate::graphics_quality::layer());
 
     // The Settings row sits above the plugins and below the user's own file. The
     // row is the user speaking in the launcher, so it beats a plugin that
@@ -1811,6 +1827,45 @@ mod frame_rate_limit_tests {
         assert_eq!(resolved["DFIntTaskSchedulerTargetFps"].source, Source::User);
 
         std::env::remove_var(FRAME_RATE_LIMIT_ENV);
+        std::env::remove_var("CORDIAL_PROFILE_ROOT");
+    }
+
+    #[test]
+    fn the_quality_row_beats_a_plugin_and_the_user_still_wins() {
+        use crate::graphics_quality::{set_live_quality, QUALITY_ENV};
+        const KEY: &str = "DFIntDebugFRMQualityLevelOverride";
+        let (root, _g) = super::tests::scratch("graphics-quality-collect");
+        std::env::set_var("CORDIAL_PROFILE_ROOT", &root);
+        set_live_quality(None);
+        let plugins = root.join("plugins");
+        std::fs::create_dir_all(plugins.join("q-plugin")).unwrap();
+        std::fs::write(plugins.join("q-plugin/flags.json"), format!(r#"{{"{KEY}": 5}}"#)).unwrap();
+        std::env::set_var("CORDIAL_PLUGIN_DIR", &plugins);
+
+        // Control: High sets nothing, so the plugin's value stands.
+        std::env::set_var(QUALITY_ENV, "high");
+        let resolved = resolve(collect());
+        assert_eq!(resolved[KEY].source, Source::Plugin("q-plugin".into()));
+
+        std::env::set_var(QUALITY_ENV, "max");
+        let resolved = resolve(collect());
+        assert_eq!(resolved[KEY].value, "21");
+        assert_eq!(resolved[KEY].source, Source::GraphicsQuality);
+        assert_eq!(resolved[KEY].overridden, vec![(Source::Plugin("q-plugin".into()), "5".to_string())]);
+        assert!(
+            crate::flag_reapply::needs_reapply(&resolved),
+            "a pinned level is an override the re-apply keeps"
+        );
+
+        let profile = crate::profile::active();
+        std::fs::create_dir_all(&profile).unwrap();
+        write_user_layer(&profile, &[(KEY.to_string(), "12".to_string())].into_iter().collect()).unwrap();
+        let resolved = resolve(collect());
+        assert_eq!(resolved[KEY].value, "12", "the user's own flag beats the row");
+        assert_eq!(resolved[KEY].source, Source::User);
+
+        std::env::remove_var(QUALITY_ENV);
+        std::env::remove_var("CORDIAL_PLUGIN_DIR");
         std::env::remove_var("CORDIAL_PROFILE_ROOT");
     }
 }

@@ -1538,6 +1538,42 @@ fn build_general_page(
     }
     group.add(&frame_rate);
 
+    // Order has to match GraphicsQuality::index/from_index, so the model is
+    // built from `ALL`. High is the default because it sets nothing, and whether
+    // a pinned level changes what a game looks like is still `INFERRED`
+    // (cordial_runtime::graphics_quality).
+    let quality_labels: Vec<&str> =
+        crate::shell_config::GraphicsQuality::ALL.iter().map(|c| c.row_label()).collect();
+    let quality_model = gtk::StringList::new(&quality_labels);
+    let quality = adw::ComboRow::builder()
+        .title("Graphics quality")
+        .subtitle(
+            "Low, Medium and Max hold Roblox's render quality at one level, so it stops lowering \
+             it when a game misses the frame rate target. High lets Roblox decide.",
+        )
+        .model(&quality_model)
+        .selected(config.borrow().graphics_quality.index())
+        .build();
+    quality.set_subtitle_lines(3);
+    quality.add_suffix(&detail(
+        "Max also asks for 4x anti-aliasing, the top texture quality and no dynamic \
+         resolution scaling; Low turns anti-aliasing and grass off. Whether a level visibly \
+         changes a game is not yet confirmed.\n\n\
+         Changing the row applies to a game that is already running, except anti-aliasing and \
+         grass, which take the next launch. Going back to High keeps the last level until the \
+         game is restarted. A flag of the same name in your FastFlags beats the row.",
+    ));
+    {
+        let config = config.clone();
+        let config_path = config_path.clone();
+        quality.connect_selected_notify(move |row| {
+            config.borrow_mut().graphics_quality =
+                crate::shell_config::GraphicsQuality::from_index(row.selected());
+            persist(&config, &config_path);
+        });
+    }
+    group.add(&quality);
+
     // A switch rather than a combo, because it is one question with two
     // answers, and it lives beside Frame pacing rather than under Performance
     // because it decides what Cordial tells the engine about the machine --

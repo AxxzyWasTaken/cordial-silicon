@@ -43,7 +43,7 @@ Decision 2's socket, `<profile>/live/settings.sock` with its connect-per-request
 serves at `<profile>/runtime/<session>/ctl.sock`, in a `0700` directory the
 launcher makes (ADR-055, `docs/runtime-spec.md`). What did not change:
 
-- **The closed key set** is `cordial_protocol::settings::KEYS`, ten keys, and
+- **The closed key set** is `cordial_protocol::settings::KEYS`, eleven keys, and
   nothing runs, reads a file, or reaches the engine. An unknown key is named in
   the reply's `ignored` and the rest apply; a known key with a bad value refuses
   the whole message. The code that applies a key is `live_settings::apply`,

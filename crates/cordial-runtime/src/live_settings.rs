@@ -86,6 +86,8 @@ pub fn apply(update: &Update) -> Option<String> {
         // the one thread the settings document is built and handed over on. A
         // choice that is already in force asks for nothing.
         Update::FrameRateLimit(l) => set_frame_rate_limit(*l),
+        // The same path: stored here, handed over by the re-apply worker.
+        Update::GraphicsQuality(q) => set_graphics_quality(*q),
     };
     // Narrated because this project debugs by reading the client's output, and
     // "the setting reached the process" is the fact worth being able to see.
@@ -109,6 +111,7 @@ fn value_word(update: &Update) -> String {
         }
         Update::TitleBar(t) => cordial_protocol::settings::title_bar_word(*t).to_string(),
         Update::FrameRateLimit(l) => l.as_env().to_string(),
+        Update::GraphicsQuality(q) => q.as_env().to_string(),
         Update::AudioOutput(name) if name.is_empty() => "the system default".to_string(),
         Update::AudioOutput(name) => name.clone(),
         Update::AudioInput(name) if name.is_empty() => "the system default".to_string(),
@@ -145,6 +148,28 @@ fn set_frame_rate_limit(choice: cordial_protocol::FrameRateLimit) -> Option<Stri
         "the engine keeps the previous cap until its next settings refresh, within about two minutes"
             .to_string()
     })
+}
+
+/// The graphics-quality choice, stored and handed on. The `Some` is what of the
+/// change the running game does not get now, from
+/// [`crate::graphics_quality::change_note`].
+///
+/// Unlike the frame rate, going back to High is not undone by the engine's next
+/// settings refresh: none of these flags is in Roblox's document, so the engine
+/// keeps the last pinned values until the client restarts. That is the note's
+/// job to say, because "applied" would otherwise be read as "now".
+fn set_graphics_quality(choice: cordial_protocol::GraphicsQuality) -> Option<String> {
+    use crate::graphics_quality::{self as gq, Quality};
+    let parsed = Quality::parse(choice.as_env()).unwrap_or_default();
+    let before = gq::quality();
+    if !gq::set_live_quality(Some(parsed)) {
+        return None;
+    }
+    if !crate::flag_reapply::enabled() {
+        return Some("CORDIAL_NO_FLAG_REDELIVERY is set, so the engine was not told".to_string());
+    }
+    crate::flag_reapply::request_apply();
+    gq::change_note(before, parsed)
 }
 
 /// The audio backend's end of `audio_output`. Declared rather than wrapped in a
@@ -262,6 +287,7 @@ pub fn current() -> BTreeMap<String, Value> {
         Value::from(cordial_protocol::settings::title_bar_word(crate::android::wayland::current_title_bar())),
     );
     m.insert("frame_rate_limit".into(), Value::from(frame_rate_limit_word()));
+    m.insert("graphics_quality".into(), Value::from(crate::graphics_quality::quality().label()));
     m
 }
 
@@ -332,6 +358,7 @@ mod tests {
             serde_json::json!({"title_bar": "tiny"}),
             serde_json::json!({"frame_rate_limit": "unlimited"}),
             serde_json::json!({"frame_rate_limit": "9999"}),
+            serde_json::json!({"graphics_quality": "ultra"}),
             serde_json::json!({"audio_output": "a\u{0}b"}),
             // One bad value refuses the whole message, so the good key beside it
             // is not applied either.
@@ -484,6 +511,38 @@ mod tests {
 
         crate::flags::set_live_frame_rate_limit(None);
         std::env::remove_var(crate::flags::FRAME_RATE_LIMIT_ENV);
+    }
+
+    #[test]
+    fn a_quality_change_is_stored_for_the_flag_layer_and_get_reports_it() {
+        use cordial_protocol::GraphicsQuality as Q;
+        let _g = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = crate::flags::tests::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var(crate::graphics_quality::QUALITY_ENV);
+        crate::graphics_quality::set_live_quality(None);
+        let set = |q: Q| set(&[Update::GraphicsQuality(q)]);
+
+        let r = set(Q::Max);
+        assert_eq!(r.applied, vec!["graphics_quality".to_string()]);
+        assert_eq!(r.values["graphics_quality"], "max");
+        assert_eq!(
+            crate::graphics_quality::layer().values["DFIntDebugFRMQualityLevelOverride"],
+            "21",
+            "the flag layer must now ask for the pinned level"
+        );
+        // MSAA is an FInt, read once at startup, and the reply says so.
+        assert!(r.notes["graphics_quality"].contains("FIntDebugForceMSAASamples"), "{:?}", r.notes);
+
+        // Control: back to High asks for nothing, and the reply says the engine
+        // keeps the pinned level, which nothing in-session resets.
+        let back = set(Q::High);
+        assert_eq!(back.values["graphics_quality"], "high");
+        assert!(crate::graphics_quality::layer().values.is_empty());
+        assert!(back.notes["graphics_quality"].contains("DFIntDebugFRMQualityLevelOverride"), "{:?}", back.notes);
+        // Control: the same message again is not a change, so it says nothing.
+        assert!(!set(Q::High).notes.contains_key("graphics_quality"));
+
+        crate::graphics_quality::set_live_quality(None);
     }
 
     #[test]

@@ -531,6 +531,11 @@ pub fn spawn(
     // client's job, not something to ask for here (ADR-051).
     command.env("CORDIAL_FRAME_RATE_LIMIT", config.frame_rate_limit.as_env());
 
+    // The Graphics quality row, sent unconditionally for the frame rate's
+    // reason: there is no flag-layer key a plugin could set it through, so an
+    // absent variable would leave no plugin room. `high` sets nothing.
+    command.env("CORDIAL_QUALITY", config.graphics_quality.as_env());
+
     // The Controllers switch, and **only when it is off**. `CORDIAL_GAMEPAD`
     // is an off switch on the client side -- absent means on, and only the
     // exact string "0" disables it -- so sending nothing is how "leave it on"

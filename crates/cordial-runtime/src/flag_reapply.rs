@@ -78,8 +78,9 @@ pub const FOLLOW_UP: Duration = Duration::from_secs(3);
 ///
 /// "Worth keeping" is any Roblox flag a layer above Cordial's own built-in
 /// default asked for: the user's file, a plugin, the performance mode, the frame
-/// rate limit. The built-in default is an `FFlag`, the family the reloader does
-/// not revert, and a client that carries nothing else has no override to defend.
+/// rate limit, the graphics quality. The built-in default is an `FFlag`, the
+/// family the reloader does not revert, and a client that carries nothing else
+/// has no override to defend.
 /// Cordial's own keys (`Cordial...`) are never sent to the engine, so they are
 /// not overrides either.
 ///
@@ -396,6 +397,7 @@ mod tests {
             Source::Plugin("hide-gui".into()),
             Source::Performance,
             Source::FrameRateLimit,
+            Source::GraphicsQuality,
         ] {
             let r = resolve(vec![layer(source.clone(), &[("DFIntTaskSchedulerTargetFps", "144")])]);
             assert!(needs_reapply(&r), "{source:?}");

@@ -257,6 +257,10 @@ Delete Profile…, which removes the shown one, its keyring sign-in included, af
 game; Display refresh (the default) follows your monitor's rate above 60 Hz. Any FastFlag you set now also stays set across Roblox's
 two-minute settings refresh. Details: [`docs/fastflags.md`](docs/fastflags.md).
 
+**Graphics quality**, beside it, holds Roblox's render quality at Low, Medium or Max instead of letting it drop when a game
+misses its frame rate target; High (the default) changes nothing. Whether it visibly changes a game is `INFERRED`:
+[`docs/fastflags.md`](docs/fastflags.md#graphics-quality).
+
 **Separate data roots** per instance come from `XDG_DATA_HOME`, which moves both
 the profile root and the client's data directory. `CORDIAL_PROFILE_ROOT` moves
 only the profile root and not the client.

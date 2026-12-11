@@ -17,6 +17,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub use cordial_protocol::GraphicsQuality;
 pub use cordial_shell::frame_rate_limit::FrameRateLimit;
 pub use cordial_shell::title_bar::TitleBar;
 
@@ -747,6 +748,12 @@ pub struct ShellConfig {
     /// did -- rather than fail to parse.
     #[serde(default)]
     pub frame_rate_limit: FrameRateLimit,
+    /// The graphics-quality preset, passed as `CORDIAL_QUALITY` and live after
+    /// that. See `cordial_runtime::graphics_quality` for the flags and what is
+    /// measured about them. `#[serde(default)]` so an older `shell.json` loads
+    /// as High, which sets nothing: what every build before this row did.
+    #[serde(default)]
+    pub graphics_quality: GraphicsQuality,
     /// Whether Cordial reads `/dev/input/js*` and tells Roblox about pads.
     ///
     /// On by default. Off is a real setting rather than a debugging knob:
@@ -947,6 +954,7 @@ impl Default for ShellConfig {
             graphics_optimization_mode: GraphicsOptimization::default(),
             present_mode: PresentMode::default(),
             frame_rate_limit: FrameRateLimit::default(),
+            graphics_quality: GraphicsQuality::default(),
             gamepad: true,
             record_session: false,
             record_audio: false,
@@ -1582,6 +1590,21 @@ mod tests {
         assert!(text.contains(r#""frame_rate_limit":"cap240""#), "{text}");
         let back: ShellConfig = serde_json::from_str(&text).unwrap();
         assert_eq!(back.frame_rate_limit, FrameRateLimit::Cap240);
+    }
+
+    /// An older `shell.json` has no quality key and must load as High, which
+    /// sets nothing; a chosen level is saved under its own word, the same word
+    /// `CORDIAL_QUALITY` and the wire use.
+    #[test]
+    fn graphics_quality_defaults_to_high_and_saves_its_word() {
+        let older = r#"{"gamemode":true,"graphics":"automatic","mangohud":false}"#;
+        let parsed: ShellConfig = serde_json::from_str(older).expect("an older shell.json must load");
+        assert_eq!(parsed.graphics_quality, GraphicsQuality::High);
+        let mut config = ShellConfig::default();
+        config.graphics_quality = GraphicsQuality::Max;
+        let text = serde_json::to_string(&config).unwrap();
+        assert!(text.contains(r#""graphics_quality":"max""#), "{text}");
+        assert_eq!(serde_json::from_str::<ShellConfig>(&text).unwrap().graphics_quality, GraphicsQuality::Max);
     }
 
     /// Everybody's `shell.json` predates the multi-instance warning, and a

@@ -44,6 +44,7 @@ pub mod flag_reapply;
 mod flog_shape;
 pub mod flags;
 pub mod graphics;
+pub mod graphics_quality;
 // The arm64 guest's half of the runtime, behind the `vr` feature (Cargo.toml
 // says why it is off by default) and x86-64 only, as the translator is.
 // `guest_dex` is plain Rust and keeps its tests on aarch64.

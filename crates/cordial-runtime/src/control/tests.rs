@@ -123,11 +123,12 @@ fn the_launchers_own_client_opens_asks_and_sets() {
     // assets or diagnostics, so none is live whatever the launcher offered.
     let live: Vec<_> = est.caps.keys().map(String::as_str).collect();
     assert_eq!(live, vec!["events.core", "events.presence", "lifecycle", "settings", "state"]);
-    // The declaration travels with `settings.get`: ten live keys and the launch
-    // environment's next-launch ones.
+    // The declaration travels with `settings.get`: eleven live keys and the
+    // launch environment's next-launch ones.
     assert_eq!(est.declared.get("throttle"), Some(&Applies::Live));
     assert_eq!(est.declared.get("present_mode"), Some(&Applies::NextLaunch));
     assert_eq!(est.declared.get("frame_rate_limit"), Some(&Applies::Live));
+    assert_eq!(est.declared.get("graphics_quality"), Some(&Applies::Live));
     assert_eq!(est.values["throttle"], "visible");
 
     let reply = link
