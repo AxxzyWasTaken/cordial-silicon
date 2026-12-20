@@ -1258,8 +1258,14 @@ pub struct WaylandWindow {
     /// Logical `(width, height)` last declared opaque on `self.surface` via
     /// `wl_surface.set_opaque_region`. Updated whenever the canvas dimensions
     /// change so compositors recognize the RGBA Vulkan/EGL subsurface as opaque
-    /// for solitary-surface direct scanout.
+    /// for solitary-surface direct scanout, and cleared to `(0, 0)` while the
+    /// stacking gate is arming or lowered so the parent GTK surface is never
+    /// occluded without resizing the canvas.
     opaque_size: Mutex<(i32, i32)>,
+    /// True while the stacking gate is arming or the canvas is lowered below
+    /// GTK; suppresses `sync_canvas_geometry` from re-declaring the canvas
+    /// subsurface opaque until it is raised back above GTK.
+    canvas_opaque_suppressed: AtomicBool,
     egl_window: Mutex<*mut c_void>,
 
     xkb: Mutex<Option<XkbState>>,
@@ -1666,6 +1672,28 @@ fn set_surface_opaque_rect(
         );
     }
     true
+}
+
+/// Clear `surface`'s opaque region (`wl_surface.set_opaque_region(NULL)`).
+/// Double-buffered: latched on `surface`'s next `wl_surface.commit`. Used while
+/// the stacking gate is arming or lowered so fullscreen compositors un-occlude
+/// the parent GTK surface without shrinking the canvas by 1 px (which would
+/// recreate the Vulkan swapchain and stall gameplay).
+fn clear_surface_opaque_region(wl: &WlClient, surface: *mut c_void) {
+    if surface.is_null() {
+        return;
+    }
+    // SAFETY: `surface` is a live `wl_surface` (`set_opaque_region` is "?o").
+    unsafe {
+        (wl.marshal_flags)(
+            surface,
+            WL_SURFACE_SET_OPAQUE_REGION,
+            std::ptr::null(),
+            1,
+            0,
+            std::ptr::null_mut::<c_void>(),
+        );
+    }
 }
 
 /// Attach a `wp_content_type_v1` object to `surface` and tag it as
@@ -2250,6 +2278,7 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
         input_scale: scale as f32 / reported_density(scale),
         placed_at: Mutex::new((cx, cy)),
         opaque_size: Mutex::new(initial_opaque),
+        canvas_opaque_suppressed: AtomicBool::new(false),
         egl_window: Mutex::new(std::ptr::null_mut()),
         xkb: Mutex::new(None),
         pointer_pos: AtomicU64::new(pack_pointer_position(0.0, 0.0)),
@@ -2658,7 +2687,7 @@ impl WaylandWindow {
         // dimensions so compositors know the RGBA Vulkan/EGL swapchain is
         // opaque and eligible for solitary-surface direct scanout. Latched on
         // the engine's next commit of `self.surface`.
-        {
+        if !self.canvas_opaque_suppressed.load(Ordering::Acquire) {
             let mut opaque = self.opaque_size.lock().unwrap_or_else(|e| e.into_inner());
             if *opaque != (w, h)
                 && set_surface_opaque_rect(&self.wl, self.compositor, self.surface, w, h)
@@ -3326,6 +3355,7 @@ impl WaylandWindow {
         match step {
             Step::Idle => {}
             Step::Arm => {
+                self.set_canvas_opaque_suppressed(true);
                 self.host.0.arm_present_probe();
                 if super::input::trace_text() {
                     println!("[android] wayland: canvas lowering armed, waiting for a GTK frame");
@@ -3347,6 +3377,7 @@ impl WaylandWindow {
             Step::GiveUp { attempt } => {
                 let report = self.host.0.present_probe_report();
                 self.host.0.disarm_present_probe(true);
+                self.set_canvas_opaque_suppressed(false);
                 // The first, then every tenth: a GTK that is not presenting is
                 // retried once a second for as long as the box has focus, and a
                 // line each time would bury everything else in the log.
@@ -3357,8 +3388,40 @@ impl WaylandWindow {
                     );
                 }
             }
-            Step::Cancel => self.host.0.disarm_present_probe(true),
+            Step::Cancel => {
+                self.host.0.disarm_present_probe(true);
+                self.set_canvas_opaque_suppressed(false);
+            }
             Step::Raise => self.set_engine_stacking(true, false),
+        }
+    }
+
+    /// Suppress or restore the canvas subsurface's opaque region.
+    ///
+    /// Clearing `self.surface`'s opaque region while arming/lowered tells
+    /// compositors the RGBA Vulkan/EGL swapchain is no longer occluding the
+    /// parent GTK surface, so GTK keeps receiving frame callbacks in fullscreen
+    /// without toggling a 1 px bottom bar and forcing a swapchain recreation.
+    fn set_canvas_opaque_suppressed(&self, suppressed: bool) {
+        self.canvas_opaque_suppressed.store(suppressed, Ordering::Release);
+        let mut opaque = self.opaque_size.lock().unwrap_or_else(|e| e.into_inner());
+        if suppressed {
+            if *opaque != (0, 0) {
+                clear_surface_opaque_region(&self.wl, self.surface);
+                *opaque = (0, 0);
+            }
+        } else {
+            let (w, h) = self.host.0.content_rect().map(|(_, _, w, h)| (w, h)).unwrap_or_else(|| {
+                let (bw, bh, _) = self.geometry();
+                (bw / self.scale.max(1), bh / self.scale.max(1))
+            });
+            if w > 0
+                && h > 0
+                && *opaque != (w, h)
+                && set_surface_opaque_rect(&self.wl, self.compositor, self.surface, w, h)
+            {
+                *opaque = (w, h);
+            }
         }
     }
 
@@ -3405,6 +3468,9 @@ impl WaylandWindow {
         // Going *up* the same reasoning runs backwards: restack first, and the
         // canvas is opaque and covering before the background stops being
         // transparent, so there is no frame where the desktop shows through.
+        if !above {
+            self.set_canvas_opaque_suppressed(true);
+        }
         if !above && !prepared {
             // `CORDIAL_STACKING_GATE=off`: the ordering as it was before #53,
             // kept as the control for a before-and-after on one binary.
@@ -3551,6 +3617,7 @@ impl WaylandWindow {
         // frame of desktop showing through behind it.
         if above {
             self.host.0.set_canvas_see_through(false);
+            self.set_canvas_opaque_suppressed(false);
         }
         println!(
             "[android] wayland: engine subsurface placed {} the host window (web-view dialogs open: {})",
