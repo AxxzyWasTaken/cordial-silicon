@@ -368,6 +368,17 @@ struct Stream {
     aaudio_format_t format = AAUDIO_FORMAT_UNSPECIFIED;
     std::atomic<aaudio_stream_state_t> state{AAUDIO_STREAM_STATE_OPEN};
 
+    /// Set for callback-less OUTPUT capability probes satisfied from the cached
+    /// negotiated PipeWire spec without spinning up and tearing down a live
+    /// PipeWire stream on every 90-second FMOD poll.
+    bool probe_cached = false;
+    uint32_t cached_rate_hz = 0;
+    uint32_t cached_channels = 0;
+    uint32_t cached_burst_frames = 0;
+    uint32_t requested_bits = 0;
+    bool requested_float = false;
+    std::string requested_device;
+
     /// The thread that last ran an AAudio callback, recorded so that output
     /// `close` reaching this file from inside its callback can be refused
     /// instead of deadlocking on the loop lock. AAudio's own documentation
@@ -396,6 +407,20 @@ struct Stream {
     int64_t trace_slowest_ns = 0;
     std::chrono::steady_clock::time_point trace_last{};
 };
+
+struct CachedOutputSpec {
+    bool valid = false;
+    std::string device;
+    uint32_t requested_bits = 0;
+    bool requested_float = false;
+    uint32_t rate_hz = 0;
+    uint32_t channels = 0;
+    uint32_t burst_frames = 0;
+    aaudio_format_t format = AAUDIO_FORMAT_INVALID;
+};
+
+std::mutex g_cached_output_mu;
+CachedOutputSpec g_cached_output;
 
 /// Translates one `aaudio_format_t` into the bits/float pair
 /// `CallbackStream::open` speaks. Returns false for anything this bridge
@@ -898,13 +923,42 @@ static aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder* build
     s->error_callback = b->error_callback;
     s->error_user = b->error_user;
 
+    const std::string target_device = cordial::audio::configured_output_device();
+    s->requested_bits = bits;
+    s->requested_float = is_float;
+    s->requested_device = target_device;
+
+    // FMOD periodically re-probes output capabilities (bufferCapacity=0,
+    // dataCallback=no, errorCallback=no) roughly every 90 seconds during
+    // gameplay, opening and immediately closing a stream just to read
+    // getSampleRate/getChannelCount/getFormat/getFramesPerBurst. Spinning up
+    // and tearing down a real PipeWire node for each probe reconfigures the
+    // audio graph and drops ~12-13 display frames (~100 ms). Once a real output
+    // stream has negotiated PipeWire's native format for the same target
+    // device, answer subsequent callback-less probes from that cached spec and
+    // open PipeWire lazily only if `requestStart` is ever called.
+    if (!b->data_callback) {
+        std::lock_guard<std::mutex> lock(g_cached_output_mu);
+        if (g_cached_output.valid && g_cached_output.device == target_device &&
+            g_cached_output.requested_bits == bits &&
+            g_cached_output.requested_float == is_float) {
+            s->probe_cached = true;
+            s->cached_rate_hz = g_cached_output.rate_hz;
+            s->cached_channels = g_cached_output.channels;
+            s->cached_burst_frames = g_cached_output.burst_frames;
+            s->format = g_cached_output.format;
+            *streamOut = reinterpret_cast<AAudioStream*>(s);
+            return AAUDIO_OK;
+        }
+    }
+
     // The user's sink, or empty for the session default. Not something the
     // engine can express: `AAudioStreamBuilder_setDeviceId` is absent from the
     // 25 symbols this build dlsyms, so nothing on this path will ever be asked
     // for a particular output and the choice has to arrive from outside the
     // engine entirely. See `docs/analysis/aaudio-contract.md`.
     if (!s->pw->open(bits, is_float, "Cordial (Roblox via AAudio)",
-                    cordial::audio::configured_output_device().c_str(), &fill_from_engine, s)) {
+                    target_device.c_str(), &fill_from_engine, s)) {
         delete s;
         return AAUDIO_ERROR_UNAVAILABLE;
     }
@@ -918,6 +972,18 @@ static aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder* build
             s->pw->sample_bits(), s->pw->sample_is_float() ? "float" : "integer");
         delete s;
         return AAUDIO_ERROR_UNAVAILABLE;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_cached_output_mu);
+        g_cached_output.valid = true;
+        g_cached_output.device = target_device;
+        g_cached_output.requested_bits = bits;
+        g_cached_output.requested_float = is_float;
+        g_cached_output.rate_hz = s->pw->rate_hz();
+        g_cached_output.channels = s->pw->channels();
+        g_cached_output.burst_frames = s->pw->burst_frames();
+        g_cached_output.format = s->format;
     }
 
     std::fprintf(stderr,
@@ -957,6 +1023,11 @@ static aaudio_result_t AAudioStream_close(AAudioStream* stream) {
             "open across Cordial (must be 0 unless something else is recording).\n",
             cordial::audio::active_capture_streams());
         // The lifecycle guard must be gone before this destroys its mutex.
+        delete s;
+        return AAUDIO_OK;
+    }
+    if (s->probe_cached && !s->pw->is_open()) {
+        s->state.store(AAUDIO_STREAM_STATE_CLOSED, std::memory_order_relaxed);
         delete s;
         return AAUDIO_OK;
     }
@@ -1051,6 +1122,13 @@ static aaudio_result_t AAudioStream_requestStart(AAudioStream* stream) {
         return AAUDIO_OK;
     }
 
+    if (s->probe_cached && !s->pw->is_open()) {
+        if (!s->pw->open(s->requested_bits, s->requested_float, "Cordial (Roblox via AAudio)",
+                         s->requested_device.c_str(), &fill_from_engine, s)) {
+            return AAUDIO_ERROR_UNAVAILABLE;
+        }
+        s->probe_cached = false;
+    }
     if (!s->pw->is_open()) return AAUDIO_ERROR_INVALID_STATE;
     s->pw->set_running(true);
     s->state.store(AAUDIO_STREAM_STATE_STARTED, std::memory_order_relaxed);
@@ -1105,7 +1183,9 @@ static aaudio_result_t AAudioStream_requestPause(AAudioStream* stream) {
         stop_capture(s, AAUDIO_STREAM_STATE_PAUSED);
         return AAUDIO_OK;
     }
-    s->pw->set_running(false);
+    if (!s->probe_cached || s->pw->is_open()) {
+        s->pw->set_running(false);
+    }
     s->state.store(AAUDIO_STREAM_STATE_PAUSED, std::memory_order_relaxed);
     return AAUDIO_OK;
 }
@@ -1122,7 +1202,9 @@ static aaudio_result_t AAudioStream_requestStop(AAudioStream* stream) {
         stop_capture(s, AAUDIO_STREAM_STATE_STOPPED);
         return AAUDIO_OK;
     }
-    s->pw->set_running(false);
+    if (!s->probe_cached || s->pw->is_open()) {
+        s->pw->set_running(false);
+    }
     s->state.store(AAUDIO_STREAM_STATE_STOPPED, std::memory_order_relaxed);
     return AAUDIO_OK;
 }
@@ -1136,6 +1218,7 @@ static int32_t AAudioStream_getSampleRate(AAudioStream* stream) {
     if (!stream) return 0;
     auto* s = reinterpret_cast<Stream*>(stream);
     if (s->direction == AAUDIO_DIRECTION_INPUT) return static_cast<int32_t>(kCaptureRate);
+    if (s->probe_cached) return static_cast<int32_t>(s->cached_rate_hz);
     return static_cast<int32_t>(s->pw->rate_hz());
 }
 
@@ -1143,6 +1226,7 @@ static int32_t AAudioStream_getChannelCount(AAudioStream* stream) {
     if (!stream) return 0;
     auto* s = reinterpret_cast<Stream*>(stream);
     if (s->direction == AAUDIO_DIRECTION_INPUT) return static_cast<int32_t>(kCaptureChannels);
+    if (s->probe_cached) return static_cast<int32_t>(s->cached_channels);
     return static_cast<int32_t>(s->pw->channels());
 }
 
@@ -1159,6 +1243,7 @@ static int32_t AAudioStream_getFramesPerBurst(AAudioStream* stream) {
     if (!stream) return 0;
     auto* s = reinterpret_cast<Stream*>(stream);
     if (s->direction == AAUDIO_DIRECTION_INPUT) return static_cast<int32_t>(kCaptureBurstFrames);
+    if (s->probe_cached) return static_cast<int32_t>(s->cached_burst_frames);
     return static_cast<int32_t>(s->pw->burst_frames());
 }
 
@@ -1230,7 +1315,7 @@ static int32_t AAudioStream_getXRunCount(AAudioStream* stream) {
     auto* s = reinterpret_cast<Stream*>(stream);
     uint64_t count = s->direction == AAUDIO_DIRECTION_INPUT
                           ? s->capture.dropped_bytes() / kCaptureBytesPerFrame
-                          : s->pw->silence_cycles();
+                          : (s->probe_cached ? 0 : s->pw->silence_cycles());
     return static_cast<int32_t>(count > INT32_MAX ? INT32_MAX : count);
 }
 

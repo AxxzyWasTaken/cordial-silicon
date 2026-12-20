@@ -81,7 +81,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use crate::secrets::{self, Kind, Store};
 
@@ -362,7 +362,7 @@ pub fn save(dir: &Path, records: &[(String, Jar)]) -> std::io::Result<()> {
     save_to(secrets::active(), dir, records)
 }
 
-fn save_to(store: Store, dir: &Path, records: &[(String, Jar)]) -> std::io::Result<()> {
+fn format_body(records: &[(String, Jar)]) -> String {
     let mut body = String::new();
     writeln!(body, "{HEADER}").expect("writing to a String cannot fail");
     for (host, jar) in records {
@@ -376,7 +376,133 @@ fn save_to(store: Store, dir: &Path, records: &[(String, Jar)]) -> std::io::Resu
         }
         writeln!(body, "{host}\t{}", escape(jar.expose())).expect("writing to a String cannot fail");
     }
+    body
+}
+
+fn save_to(store: Store, dir: &Path, records: &[(String, Jar)]) -> std::io::Result<()> {
+    let body = format_body(records);
     secrets::save(store, dir, KIND, &body)
+}
+
+struct PendingSave {
+    store: Store,
+    dir: PathBuf,
+    body: String,
+    domains: usize,
+    bytes: usize,
+    reason: String,
+}
+
+struct AsyncSaverState {
+    pending: Option<PendingSave>,
+    in_flight: bool,
+    last_saved: Option<(PathBuf, String)>,
+}
+
+struct AsyncSaver {
+    mu: Mutex<AsyncSaverState>,
+    cv: Condvar,
+}
+
+fn async_saver() -> &'static AsyncSaver {
+    static SAVER: OnceLock<&'static AsyncSaver> = OnceLock::new();
+    SAVER.get_or_init(|| {
+        let saver: &'static AsyncSaver = Box::leak(Box::new(AsyncSaver {
+            mu: Mutex::new(AsyncSaverState {
+                pending: None,
+                in_flight: false,
+                last_saved: None,
+            }),
+            cv: Condvar::new(),
+        }));
+        let _ = std::thread::Builder::new()
+            .name("cordial-cookies".into())
+            .spawn(move || loop {
+                let job = {
+                    let mut st = saver.mu.lock().unwrap_or_else(|e| e.into_inner());
+                    while st.pending.is_none() {
+                        st = saver.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    st.in_flight = true;
+                    st.pending.take().unwrap()
+                };
+                let res = secrets::save(job.store, &job.dir, KIND, &job.body);
+                match res {
+                    Ok(()) => {
+                        println!(
+                            "  [cookies] {}: saved {} domain(s), {} bytes to {}",
+                            job.reason,
+                            job.domains,
+                            job.bytes,
+                            where_kept()
+                        );
+                        let mut st = saver.mu.lock().unwrap_or_else(|e| e.into_inner());
+                        st.last_saved = Some((job.dir, job.body));
+                        st.in_flight = false;
+                        saver.cv.notify_all();
+                    }
+                    Err(e) => {
+                        eprintln!("[cookies] the session was not saved: {e}");
+                        let mut st = saver.mu.lock().unwrap_or_else(|e| e.into_inner());
+                        st.in_flight = false;
+                        saver.cv.notify_all();
+                    }
+                }
+            });
+        saver
+    })
+}
+
+/// Queue a cookie save off the looper thread, skipping identical periodic
+/// snapshots so `gnome-keyring-daemon` D-Bus + fsync round trips do not stall
+/// gameplay frames every 30 seconds. Teardown waits for any in-flight save and
+/// persists synchronously if needed.
+fn dispatch_save(store: Store, dir: PathBuf, records: &[(String, Jar)], reason: &str) {
+    let body = format_body(records);
+    let domains = records.len();
+    let bytes: usize = records.iter().map(|(_, j)| j.len()).sum();
+    let saver = async_saver();
+
+    if reason == "teardown" {
+        let mut st = saver.mu.lock().unwrap_or_else(|e| e.into_inner());
+        while st.in_flight || st.pending.is_some() {
+            st = saver.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        let unchanged = st.last_saved.as_ref().is_some_and(|(d, b)| d == &dir && b == &body);
+        drop(st);
+        if unchanged {
+            return;
+        }
+        match secrets::save(store, &dir, KIND, &body) {
+            Ok(()) => {
+                println!(
+                    "  [cookies] {reason}: saved {domains} domain(s), {bytes} bytes to {}",
+                    where_kept()
+                );
+                let mut st = saver.mu.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_saved = Some((dir, body));
+            }
+            Err(e) => eprintln!("[cookies] the session was not saved: {e}"),
+        }
+        return;
+    }
+
+    let mut st = saver.mu.lock().unwrap_or_else(|e| e.into_inner());
+    if st.last_saved.as_ref().is_some_and(|(d, b)| d == &dir && b == &body) {
+        return;
+    }
+    if st.pending.as_ref().is_some_and(|p| p.dir == dir && p.body == body) {
+        return;
+    }
+    st.pending = Some(PendingSave {
+        store,
+        dir,
+        body,
+        domains,
+        bytes,
+        reason: reason.to_string(),
+    });
+    saver.cv.notify_one();
 }
 
 /// How often the jar is written out even if nothing has announced a change.
@@ -501,21 +627,7 @@ pub fn flush(reason: &str) {
     }
 
     let dir = crate::profile::active();
-    match save(&dir, &records) {
-        Ok(()) => {
-            let bytes: usize = records.iter().map(|(_, j)| j.len()).sum();
-            println!(
-                "  [cookies] {reason}: saved {} domain(s), {bytes} bytes to {}",
-                records.len(),
-                where_kept()
-            );
-        }
-        // Said out loud, every time, rather than counted and reported at exit.
-        // A session that was not stored is something the user has to hear about
-        // while they can still do something about it; the alternative is them
-        // assuming they are signed in and finding out at the next launch.
-        Err(e) => eprintln!("[cookies] the session was not saved: {e}"),
-    }
+    dispatch_save(secrets::active(), dir, &records, reason);
 }
 
 /// A jar's punctuation, and never its content.
