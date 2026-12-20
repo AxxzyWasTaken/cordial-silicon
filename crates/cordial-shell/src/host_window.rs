@@ -358,8 +358,7 @@ pub struct HostWindow {
     /// Which of `editor`/`editor_multiline` [`Self::set_text_overlay`] last
     /// showed. `false` (and no editor visible) once a box has blurred.
     editor_active_multiline: std::cell::Cell<bool>,
-    /// Whether the canvas is currently lowered. Remembered for the CSS class;
-    /// the input region no longer depends on it, see [`HostWindow::set_canvas_cutout`].
+    /// Whether the canvas is currently lowered or armed for lowering.
     canvas_see_through: std::cell::Cell<bool>,
     /// So the "no window size" line is printed once per episode rather than
     /// every pump. See [`HostWindow::refresh_opaque_region`].
@@ -823,7 +822,7 @@ impl HostWindow {
         let chrome_height = if title_bar.revealed(false) {
             header_height_hint(title_bar)
         } else {
-            anchor_height(false)
+            anchor_height(false, false)
         };
         // A `GtkDrawingArea` with no draw function paints nothing at all, so
         // what shows through is the themed window background — which is
@@ -995,7 +994,6 @@ impl HostWindow {
         let header = adw::HeaderBar::new();
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
-        install_visibility_anchor(&toolbar);
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(content));
         let text_layer = gtk::Fixed::new();
@@ -1166,6 +1164,7 @@ impl HostWindow {
             .default_height(h)
             .content(&toolbar)
             .build();
+        install_visibility_anchor(&toolbar, &window);
         install_title(&window, &header);
         // Tells the launcher's startup watchdog that there is nothing to
         // report. Harmless in `cordial-run`, which never arms it.
@@ -1210,6 +1209,10 @@ impl HostWindow {
 
     pub fn toolbar(&self) -> &adw::ToolbarView {
         &self.toolbar
+    }
+
+    pub fn realize(&self) {
+        WidgetExt::realize(&self.window);
     }
 
     pub fn present(&self) {
@@ -2644,22 +2647,33 @@ fn clickable_bounds(surface: (i32, i32), window: (i32, i32), dx: f64, dy: f64) -
 }
 
 /// How tall the strip of window that keeps the host surface visible is, given
-/// whether the header bar is showing.
+/// Height in logical pixels of the bottom visibility anchor, given whether the
+/// header bar is showing and whether the window is fullscreen.
 ///
-/// **Zero while the header bar is up, one pixel when it is not.** The engine's
-/// subsurface is opaque and, with no header bar, exactly as large as the window,
-/// so the compositor sees the GTK surface behind it as fully covered. A
-/// compositor sends no frame callbacks and no presentation feedback to a surface
-/// nobody can see (wlroots: `wl_surface.leave`, then silence), GDK's frame clock
-/// waits on a callback before it paints again, and the gate in
-/// [`crate::stacking_gate`] -- which lowers the canvas only once GTK has
+/// **Zero while the header bar is up or in fullscreen; one pixel otherwise.**
+/// The engine's subsurface is opaque and, with no header bar, exactly as large
+/// as the window, so the compositor sees the GTK surface behind it as fully
+/// covered. A compositor sends no frame callbacks and no presentation feedback
+/// to a surface nobody can see (wlroots: `wl_surface.leave`, then silence),
+/// GDK's frame clock waits on a callback before it paints again, and the gate
+/// in [`crate::stacking_gate`] -- which lowers the canvas only once GTK has
 /// presented a frame -- waits for ever. Measured in a nested sway: the same
 /// binary lowers the canvas in 20 ms with a header bar and never does in
 /// fullscreen, or tiled with the title bar set to Hidden. One pixel of the
 /// window left uncovered is all the compositor needs to count it visible.
 /// ADR-056.
-pub const fn visibility_anchor_height(top_bars_revealed: bool) -> i32 {
-    if top_bars_revealed { 0 } else { 1 }
+///
+/// In fullscreen, keeping that 1 px strip visible shrinks the canvas 1 logical
+/// pixel short of the monitor height (e.g. `1728x1116` / `3456x2232` instead of
+/// `1728x1117` / `3456x2234`), preventing solitary-surface direct scanout and
+/// fullscreen VRR. Toggling it back to 1 px whenever the stacking gate arms or
+/// lowers also forces a 2-pixel swapchain resize (`vkCreateSwapchainKHR`) and a
+/// multi-frame stall on every text-box or dialog transition. Instead, fullscreen
+/// always keeps the anchor hidden (`0` px) and the Wayland runtime clears the
+/// canvas subsurface's `wl_surface.set_opaque_region` while arming or lowered
+/// so compositors un-occlude the parent GTK surface without resizing the canvas.
+pub const fn visibility_anchor_height(top_bars_revealed: bool, fullscreen: bool) -> i32 {
+    if top_bars_revealed || fullscreen { 0 } else { 1 }
 }
 
 /// [`visibility_anchor_height`], unless `CORDIAL_VISIBILITY_ANCHOR=off`.
@@ -2667,15 +2681,26 @@ pub const fn visibility_anchor_height(top_bars_revealed: bool) -> i32 {
 /// The switch is the control a before-and-after needs from one binary, the same
 /// role `CORDIAL_STACKING_GATE=off` plays for the gate. It is read each time so
 /// a test can flip it, and nothing but a measurement should set it.
-fn anchor_height(top_bars_revealed: bool) -> i32 {
+fn anchor_height(top_bars_revealed: bool, fullscreen: bool) -> i32 {
     match std::env::var("CORDIAL_VISIBILITY_ANCHOR").as_deref() {
         Ok("off") | Ok("0") => 0,
-        _ => visibility_anchor_height(top_bars_revealed),
+        _ => visibility_anchor_height(top_bars_revealed, fullscreen),
     }
 }
 
-/// Put the one-pixel strip at the foot of the window, shown exactly while the
-/// header bar is not. See [`visibility_anchor_height`].
+fn sync_visibility_anchor(
+    anchor: &gtk::Box,
+    toolbar: &adw::ToolbarView,
+    window: &adw::Window,
+) {
+    let show = anchor_height(toolbar.reveals_top_bars(), window.is_fullscreen()) > 0;
+    if anchor.is_visible() != show {
+        anchor.set_visible(show);
+    }
+}
+
+/// Put the one-pixel strip at the foot of the window, shown when windowed with
+/// the header bar hidden. See [`visibility_anchor_height`].
 ///
 /// A bottom bar rather than a margin on the canvas because the toolbar view
 /// already owns the layout the engine's rectangle is read from
@@ -2683,19 +2708,31 @@ fn anchor_height(top_bars_revealed: bool) -> i32 {
 /// source of truth. It paints black rather than the window's background: the
 /// background is near white under a light theme, and a white line under a game
 /// reads as a defect where a black one reads as the edge of the screen.
-fn install_visibility_anchor(toolbar: &adw::ToolbarView) {
+fn install_visibility_anchor(toolbar: &adw::ToolbarView, window: &adw::Window) {
     let anchor = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     anchor.add_css_class("cordial-visibility-anchor");
-    anchor.set_height_request(visibility_anchor_height(false));
+    anchor.set_height_request(visibility_anchor_height(false, false));
     anchor.set_can_target(false);
-    anchor.set_visible(anchor_height(toolbar.reveals_top_bars()) > 0);
+    sync_visibility_anchor(&anchor, toolbar, window);
     toolbar.add_bottom_bar(&anchor);
     // Every writer of the reveal -- the fullscreen handler, the live
-    // title-bar setting, `with_canvas` -- goes through the property, so one
-    // notify keeps the strip right for all of them.
-    toolbar.connect_reveal_top_bars_notify(move |t| {
-        anchor.set_visible(anchor_height(t.reveals_top_bars()) > 0);
-    });
+    // title-bar setting, `with_canvas` -- goes through the property, and
+    // `fullscreened` covers transitions when TitleBar::Hidden already keeps
+    // `reveals_top_bars` false on both sides of the toggle.
+    {
+        let anchor = anchor.clone();
+        let window = window.clone();
+        toolbar.connect_reveal_top_bars_notify(move |t| {
+            sync_visibility_anchor(&anchor, t, &window);
+        });
+    }
+    {
+        let anchor = anchor.clone();
+        let toolbar = toolbar.clone();
+        window.connect_fullscreened_notify(move |w| {
+            sync_visibility_anchor(&anchor, &toolbar, w);
+        });
+    }
 }
 
 /// A first guess at the header bar's height, used only to pick the window's
@@ -3182,27 +3219,44 @@ mod tests {
         assert!(w > 0 && h > 0, "{w}x{h}");
     }
 
-    /// The rule that keeps the host surface visible to the compositor. With the
-    /// header bar up the window is already partly uncovered by the engine's
-    /// subsurface, so it needs nothing; the moment there is no bar -- fullscreen,
-    /// or Title bar set to Hidden -- one pixel must stay uncovered, or sway sends
-    /// the surface no frame callback at all and the editor never appears.
+    /// The rule that keeps the host surface visible to the compositor while
+    /// allowing fullscreen to stay full-resolution without swapchain resizes.
+    /// With the header bar up the window is already partly uncovered; windowed
+    /// with no bar (`TitleBar::Hidden`) keeps 1 px; fullscreen always hides the
+    /// strip so the canvas fills 100% of the monitor without resizing on text
+    /// boxes or dialogs.
     #[test]
-    fn the_host_surface_keeps_one_pixel_exactly_when_there_is_no_header_bar() {
-        assert_eq!(visibility_anchor_height(true), 0);
-        assert_eq!(visibility_anchor_height(false), 1);
+    fn the_host_surface_keeps_one_pixel_only_when_needed() {
+        // Header bar revealed: never needs the strip.
+        assert_eq!(visibility_anchor_height(true, false), 0);
+        assert_eq!(visibility_anchor_height(true, true), 0);
+        // Windowed with hidden header bar: always keeps 1 px (ADR-056).
+        assert_eq!(visibility_anchor_height(false, false), 1);
+        // Fullscreen: always 0 px so the canvas spans 100% of the monitor.
+        assert_eq!(visibility_anchor_height(false, true), 0);
     }
 
     /// Control for the switch the measurement uses: with it off the window goes
-    /// back to being fully covered, which is the behaviour under test.
+    /// back to being fully covered in every state.
     #[test]
     fn the_control_switch_removes_the_pixel_in_every_state() {
         // `set_var` is process-wide; every other test here leaves this one alone.
         std::env::set_var("CORDIAL_VISIBILITY_ANCHOR", "off");
-        let off = (anchor_height(true), anchor_height(false));
+        let off = (
+            anchor_height(true, false),
+            anchor_height(false, false),
+            anchor_height(false, true),
+        );
+        std::env::set_var("CORDIAL_VISIBILITY_ANCHOR", "0");
+        let zero = anchor_height(false, false);
         std::env::remove_var("CORDIAL_VISIBILITY_ANCHOR");
-        let on = (anchor_height(true), anchor_height(false));
-        assert_eq!(off, (0, 0));
-        assert_eq!(on, (0, 1));
+        let on = (
+            anchor_height(true, false),
+            anchor_height(false, false),
+            anchor_height(false, true),
+        );
+        assert_eq!(off, (0, 0, 0));
+        assert_eq!(zero, 0);
+        assert_eq!(on, (0, 1, 0));
     }
 }
