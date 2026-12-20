@@ -510,6 +510,56 @@ static RELATIVE_POINTER_INTERFACE: WlInterface = WlInterface {
     events: RELATIVE_POINTER_EVENTS.as_ptr(),
 };
 
+// ----------------------------------------------- wp_content_type_manager_v1
+//
+// Tells the compositor this surface is displaying a game
+// (`WP_CONTENT_TYPE_V1_TYPE_GAME = 3`) so fullscreen direct scanout, VRR, and
+// cursor policies that key off game content work out of the box without
+// per-window compositor rules.
+//
+// Generated from `wayland-scanner private-code content-type-v1.xml` and pinned
+// by `content_type_tables_match_wayland_scanner` in the tests. Both interfaces
+// are version 1 with zero events.
+
+static CONTENT_TYPE_MANAGER_METHODS: [WlMessage; 2] = [
+    WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: NO_TYPES.0.as_ptr() },
+    WlMessage {
+        name: c"get_surface_content_type".as_ptr(),
+        signature: c"no".as_ptr(),
+        types: NO_TYPES.0.as_ptr(),
+    },
+];
+static CONTENT_TYPE_MANAGER_INTERFACE: WlInterface = WlInterface {
+    name: c"wp_content_type_manager_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: CONTENT_TYPE_MANAGER_METHODS.as_ptr(),
+    event_count: 0,
+    events: std::ptr::null(),
+};
+
+const CONTENT_TYPE_MANAGER_GET_SURFACE_CONTENT_TYPE: u32 = 1;
+
+static CONTENT_TYPE_METHODS: [WlMessage; 2] = [
+    WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: NO_TYPES.0.as_ptr() },
+    WlMessage {
+        name: c"set_content_type".as_ptr(),
+        signature: c"u".as_ptr(),
+        types: NO_TYPES.0.as_ptr(),
+    },
+];
+static CONTENT_TYPE_INTERFACE: WlInterface = WlInterface {
+    name: c"wp_content_type_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: CONTENT_TYPE_METHODS.as_ptr(),
+    event_count: 0,
+    events: std::ptr::null(),
+};
+
+const CONTENT_TYPE_SET_CONTENT_TYPE: u32 = 1;
+const WP_CONTENT_TYPE_V1_TYPE_GAME: u32 = 3;
+
 // ----------------------------------------------------- subsurface opcodes
 //
 // `wl_subcompositor`/`wl_subsurface` are core protocol, so their
@@ -1134,7 +1184,6 @@ pub struct WaylandWindow {
     /// `open` has returned -- see [`WaylandWindow::bind_touch`], which is what
     /// makes a touchscreen plugged in mid-session work.
     seat: *mut c_void,
-    #[allow(dead_code)]
     pointer: *mut c_void,
     /// GDK's `wl_pointer`, borrowed for pointer constraints and relative
     /// motion. GDK owns and destroys it; Cordial must never attach its core
@@ -1142,6 +1191,16 @@ pub struct WaylandWindow {
     capture_pointer: *mut c_void,
     #[allow(dead_code)]
     keyboard: *mut c_void,
+    /// `wp_content_type_manager_v1` and the `wp_content_type_v1` objects
+    /// tagging the toplevel and canvas subsurface as `GAME`. Kept alive for the
+    /// process's lifetime: destroying a `wp_content_type_v1` resets the
+    /// surface's content type back to `none`.
+    #[allow(dead_code)]
+    content_type_manager: *mut c_void,
+    #[allow(dead_code)]
+    parent_content_type: *mut c_void,
+    #[allow(dead_code)]
+    canvas_content_type: *mut c_void,
     /// The seat's `wl_touch`, or null on a seat with no touchscreen.
     ///
     /// An atomic rather than a plain pointer like `pointer` and `keyboard`
@@ -1196,6 +1255,11 @@ pub struct WaylandWindow {
     /// header-bar height change moves the subsurface exactly once, rather than
     /// re-sending `set_position` on every tick.
     placed_at: Mutex<(i32, i32)>,
+    /// Logical `(width, height)` last declared opaque on `self.surface` via
+    /// `wl_surface.set_opaque_region`. Updated whenever the canvas dimensions
+    /// change so compositors recognize the RGBA Vulkan/EGL subsurface as opaque
+    /// for solitary-surface direct scanout.
+    opaque_size: Mutex<(i32, i32)>,
     egl_window: Mutex<*mut c_void>,
 
     xkb: Mutex<Option<XkbState>>,
@@ -1385,6 +1449,7 @@ struct Globals {
     text_input_manager: Option<(u32, u32)>,
     pointer_constraints: Option<(u32, u32)>,
     relative_pointer_manager: Option<(u32, u32)>,
+    content_type_manager: Option<(u32, u32)>,
     /// Only whether it exists, never bound: GDK binds `wp_presentation` for the
     /// window's own frames, and the question here is whether GDK's frame
     /// timings can report a presentation at all. See
@@ -1427,6 +1492,7 @@ unsafe extern "C" fn registry_global(
         "zwp_text_input_manager_v3" => globals.text_input_manager = Some((name, version)),
         "zwp_pointer_constraints_v1" => globals.pointer_constraints = Some((name, version)),
         "zwp_relative_pointer_manager_v1" => globals.relative_pointer_manager = Some((name, version)),
+        "wp_content_type_manager_v1" => globals.content_type_manager = Some((name, version)),
         "wp_presentation" => globals.presentation = true,
         _ => {}
     }
@@ -1552,6 +1618,97 @@ fn reported_density(scale: i32) -> f32 {
         .unwrap_or(scale as f32)
 }
 
+/// Declare `(0, 0, w, h)` in logical surface coordinates as `surface`'s opaque
+/// region. Double-buffered: latched on `surface`'s next `wl_surface.commit`.
+fn set_surface_opaque_rect(
+    wl: &WlClient,
+    compositor: *mut c_void,
+    surface: *mut c_void,
+    w: i32,
+    h: i32,
+) -> bool {
+    if compositor.is_null() || surface.is_null() || w <= 0 || h <= 0 {
+        return false;
+    }
+    // SAFETY: `compositor` is a live `wl_compositor` proxy and `create_region`'s
+    // signature is "n".
+    let region = unsafe {
+        (wl.marshal_flags)(
+            compositor,
+            WL_COMPOSITOR_CREATE_REGION,
+            wl.region_interface,
+            1,
+            0,
+            std::ptr::null_mut::<c_void>(),
+        )
+    };
+    if region.is_null() {
+        return false;
+    }
+    // SAFETY: `region` was just created above (`add` is "iiii", `destroy` is "")
+    // and `surface` is a live `wl_surface` (`set_opaque_region` is "?o").
+    unsafe {
+        (wl.marshal_flags)(region, WL_REGION_ADD, std::ptr::null(), 1, 0, 0i32, 0i32, w, h);
+        (wl.marshal_flags)(
+            surface,
+            WL_SURFACE_SET_OPAQUE_REGION,
+            std::ptr::null(),
+            1,
+            0,
+            region,
+        );
+        (wl.marshal_flags)(
+            region,
+            WL_REGION_DESTROY,
+            std::ptr::null(),
+            1,
+            WL_MARSHAL_FLAG_DESTROY,
+        );
+    }
+    true
+}
+
+/// Attach a `wp_content_type_v1` object to `surface` and tag it as
+/// `WP_CONTENT_TYPE_V1_TYPE_GAME`. The caller must keep the returned proxy
+/// alive for as long as the hint should remain in force.
+fn set_surface_content_type_game(
+    wl: &WlClient,
+    manager: *mut c_void,
+    surface: *mut c_void,
+) -> *mut c_void {
+    if manager.is_null() || surface.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `manager` is a live `wp_content_type_manager_v1` v1 proxy and
+    // `surface` is a live `wl_surface` on this connection (`no`).
+    let ct = unsafe {
+        (wl.marshal_flags)(
+            manager,
+            CONTENT_TYPE_MANAGER_GET_SURFACE_CONTENT_TYPE,
+            &CONTENT_TYPE_INTERFACE,
+            1,
+            0,
+            std::ptr::null_mut::<c_void>(),
+            surface,
+        )
+    };
+    if ct.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `ct` is a live `wp_content_type_v1` v1 proxy (`u`).
+    unsafe {
+        (wl.marshal_flags)(
+            ct,
+            CONTENT_TYPE_SET_CONTENT_TYPE,
+            std::ptr::null(),
+            1,
+            0,
+            WP_CONTENT_TYPE_V1_TYPE_GAME,
+        );
+    }
+    ct
+}
+
 pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWindow, String> {
     if let Some(w) = WINDOW.get() {
         return Ok(w);
@@ -1596,38 +1753,19 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
     // bringing up its surface; not reproduced here. `pump` applies it.
     FULLSCREEN_AFTER_FIRST_PRESENT.store(saved_fullscreen, Ordering::Relaxed);
 
-    host.present();
-    host.wait_until_mapped(std::time::Duration::from_secs(5))?;
-
     let display = host.wl_display().ok_or_else(|| {
         "GTK's display is not a Wayland display (GDK_BACKEND?)".to_string()
     })?;
-    let parent_surface =
-        host.wl_surface().ok_or_else(|| "GTK's window has no wl_surface".to_string())?;
-    // This must be GDK's pointer, not another `wl_seat.get_pointer` object.
-    // GDK owns the desktop cursor visible over this GTK window; a constraint
-    // on Cordial's separate event pointer can be acknowledged as locked while
-    // leaving that real cursor free, which is the observed escape bug.
-    let capture_pointer = host.wl_pointer().unwrap_or(std::ptr::null_mut());
-    if !capture_pointer.is_null() {
-        // **Not "the KWin workaround", which is what this used to say.** The
-        // branch has no compositor test in it -- it fires wherever GDK exposes
-        // a pointer, which is everywhere -- so a GNOME session's log claimed a
-        // workaround for a compositor it was not running, in a report about
-        // something else entirely. The reason is the one in the comment above,
-        // and it is not specific to any compositor.
-        eprintln!(
-            "[android] wayland: pointer capture uses GDK's own wl_pointer on the GTK \
-             toplevel; locking any other pointer object is acknowledged while leaving the \
-             desktop cursor free"
-        );
-    }
-    let (cx, cy, cw, ch) =
-        host.content_rect().ok_or_else(|| "GTK's window has no content allocation".to_string())?;
 
     // ---- registry: walk every global, remembering the ones this backend
     // needs, then roundtrip so the walk is known to be complete before
     // anything tries to bind from it.
+    //
+    // Done before `host.present()` so `wp_content_type_v1` can be attached to
+    // the realized toplevel surface before the window maps. Hyprland creates
+    // an internal `CContentType` on map when a user has a `content` windowrule
+    // and rejects a later `get_surface_content_type` with `already_constructed`;
+    // attaching pre-map avoids that conflict and sets `GAME` from frame 1.
     //
     // This runs on GDK's connection and its default queue, so the roundtrip
     // also dispatches whatever GTK had waiting. That is fine — it is the same
@@ -1672,6 +1810,67 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
         }
     }
 
+    let bind = |name: u32, want_version: u32, target_ver: u32, interface: &WlInterface, iface_name: &str| unsafe {
+        let version = want_version.min(target_ver);
+        let iface_c = CString::new(iface_name).unwrap();
+        (wl.marshal_flags)(
+            registry,
+            WL_REGISTRY_BIND,
+            interface as *const WlInterface,
+            version,
+            0,
+            name,
+            iface_c.as_ptr(),
+            version,
+            std::ptr::null_mut::<c_void>(),
+        )
+    };
+
+    let content_type_manager = globals
+        .content_type_manager
+        .map(|(name, ver)| bind(name, 1, ver, &CONTENT_TYPE_MANAGER_INTERFACE, "wp_content_type_manager_v1"))
+        .unwrap_or(std::ptr::null_mut());
+
+    // Realize the toplevel before presenting so its `wl_surface` exists for
+    // pre-map `wp_content_type_v1` tagging.
+    host.realize();
+    let pre_map_parent = host.wl_surface();
+    let mut parent_content_type = pre_map_parent
+        .map(|s| set_surface_content_type_game(&wl, content_type_manager, s))
+        .unwrap_or(std::ptr::null_mut());
+
+    host.present();
+    host.wait_until_mapped(std::time::Duration::from_secs(5))?;
+
+    let parent_surface =
+        host.wl_surface().ok_or_else(|| "GTK's window has no wl_surface".to_string())?;
+    if parent_content_type.is_null() || pre_map_parent != Some(parent_surface) {
+        parent_content_type = set_surface_content_type_game(&wl, content_type_manager, parent_surface);
+        if !parent_content_type.is_null() {
+            host.queue_commit();
+        }
+    }
+    // This must be GDK's pointer, not another `wl_seat.get_pointer` object.
+    // GDK owns the desktop cursor visible over this GTK window; a constraint
+    // on Cordial's separate event pointer can be acknowledged as locked while
+    // leaving that real cursor free, which is the observed escape bug.
+    let capture_pointer = host.wl_pointer().unwrap_or(std::ptr::null_mut());
+    if !capture_pointer.is_null() {
+        // **Not "the KWin workaround", which is what this used to say.** The
+        // branch has no compositor test in it -- it fires wherever GDK exposes
+        // a pointer, which is everywhere -- so a GNOME session's log claimed a
+        // workaround for a compositor it was not running, in a report about
+        // something else entirely. The reason is the one in the comment above,
+        // and it is not specific to any compositor.
+        eprintln!(
+            "[android] wayland: pointer capture uses GDK's own wl_pointer on the GTK \
+             toplevel; locking any other pointer object is acknowledged while leaving the \
+             desktop cursor free"
+        );
+    }
+    let (cx, cy, cw, ch) =
+        host.content_rect().ok_or_else(|| "GTK's window has no content allocation".to_string())?;
+
     let Some((compositor_name, compositor_ver)) = globals.compositor else {
         return Err("compositor advertises no wl_compositor".into());
     };
@@ -1699,22 +1898,6 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
              text entry will not have IME composition (see ADR-011)"
         );
     }
-
-    let bind = |name: u32, want_version: u32, target_ver: u32, interface: &WlInterface, iface_name: &str| unsafe {
-        let version = want_version.min(target_ver);
-        let iface_c = CString::new(iface_name).unwrap();
-        (wl.marshal_flags)(
-            registry,
-            WL_REGISTRY_BIND,
-            interface as *const WlInterface,
-            version,
-            0,
-            name,
-            iface_c.as_ptr(),
-            version,
-            std::ptr::null_mut::<c_void>(),
-        )
-    };
 
     // SAFETY (this whole block): every proxy bound below comes from a global
     // this same roundtrip just confirmed exists, at a version clamped to
@@ -1833,6 +2016,12 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
     if subsurface.is_null() {
         return Err("wl_subcompositor.get_subsurface failed".into());
     }
+    let canvas_content_type = set_surface_content_type_game(&wl, content_type_manager, surface);
+    let initial_opaque = if set_surface_opaque_rect(&wl, compositor, surface, cw, ch) {
+        (cw, ch)
+    } else {
+        (0, 0)
+    };
     unsafe {
         // Desync is what makes the engine's own commits take effect when the
         // engine makes them. A subsurface is created *synchronised*, meaning
@@ -2025,6 +2214,7 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
         }
     };
 
+    WINDOW_FULLSCREEN.store(host.window().is_fullscreen(), Ordering::Release);
     let host = WaylandWindow {
         wl,
         egl,
@@ -2040,6 +2230,9 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
         pointer,
         capture_pointer,
         keyboard,
+        content_type_manager,
+        parent_content_type,
+        canvas_content_type,
         touch: std::sync::atomic::AtomicPtr::new(touch),
         text_input: text_input.unwrap_or(std::ptr::null_mut()),
         pointer_constraints,
@@ -2056,6 +2249,7 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
         scale,
         input_scale: scale as f32 / reported_density(scale),
         placed_at: Mutex::new((cx, cy)),
+        opaque_size: Mutex::new(initial_opaque),
         egl_window: Mutex::new(std::ptr::null_mut()),
         xkb: Mutex::new(None),
         pointer_pos: AtomicU64::new(pack_pointer_position(0.0, 0.0)),
@@ -2460,6 +2654,18 @@ impl WaylandWindow {
         //
         // `content_rect` is in surface pixels and the engine renders in buffer
         // pixels; `set_position` above stays in the former.
+        // Keep the canvas subsurface's opaque region in step with its logical
+        // dimensions so compositors know the RGBA Vulkan/EGL swapchain is
+        // opaque and eligible for solitary-surface direct scanout. Latched on
+        // the engine's next commit of `self.surface`.
+        {
+            let mut opaque = self.opaque_size.lock().unwrap_or_else(|e| e.into_inner());
+            if *opaque != (w, h)
+                && set_surface_opaque_rect(&self.wl, self.compositor, self.surface, w, h)
+            {
+                *opaque = (w, h);
+            }
+        }
         self.apply_resize(w * self.scale, h * self.scale);
     }
 
@@ -3756,6 +3962,33 @@ const WHEEL_AXIS_STEP: f32 = 10.0;
 /// `hide_pointer` fired for it.
 static POINTER_ON_CANVAS: AtomicBool = AtomicBool::new(false);
 
+/// Whether the pointer currently holds focus on either our canvas subsurface
+/// or GTK's parent toplevel surface. Together with [`POINTER_ENTER_SERIAL`],
+/// this lets a fullscreen transition hide the host cursor immediately without
+/// waiting for the pointer to leave and re-enter the canvas.
+static POINTER_ON_WINDOW: AtomicBool = AtomicBool::new(false);
+
+/// Serial from the most recent `wl_pointer.enter` on our window (canvas or
+/// parent toplevel), valid for `wl_pointer.set_cursor` for as long as
+/// [`POINTER_ON_WINDOW`] remains true.
+static POINTER_ENTER_SERIAL: AtomicU32 = AtomicU32::new(0);
+
+/// Last observed fullscreen state of the host toplevel, updated each pump.
+static WINDOW_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+fn should_hide_pointer_on_fullscreen_entry(
+    was_fullscreen: bool,
+    now_fullscreen: bool,
+    pointer_on_window: bool,
+    ui_in_front: bool,
+) -> bool {
+    !was_fullscreen && now_fullscreen && pointer_on_window && !ui_in_front
+}
+
+fn should_hide_pointer_on_parent_enter(fullscreen: bool, ui_in_front: bool) -> bool {
+    fullscreen && !ui_in_front
+}
+
 /// Whether a pointer event delivered on Cordial's own `wl_pointer` is the
 /// engine's to receive.
 ///
@@ -3851,9 +4084,27 @@ unsafe extern "C" fn pointer_enter(
     y: i32,
 ) {
     let Some(w) = current() else { return };
-    let ours = std::ptr::eq(surface, w.surface);
-    POINTER_ON_CANVAS.store(ours, Ordering::Release);
-    if !ours {
+    let on_canvas = std::ptr::eq(surface, w.surface);
+    let on_parent = std::ptr::eq(surface, w.parent_surface);
+    let on_window = on_canvas || on_parent;
+    POINTER_ON_CANVAS.store(on_canvas, Ordering::Release);
+    if on_window {
+        POINTER_ENTER_SERIAL.store(serial, Ordering::Release);
+    }
+    POINTER_ON_WINDOW.store(on_window, Ordering::Release);
+    if !on_canvas {
+        // In fullscreen with no dialog or text editor up, there is no header
+        // bar to interact with; hide the host cursor immediately even if focus
+        // landed on the parent surface so the compositor does not keep a SW
+        // cursor active and block direct scanout.
+        if on_parent
+            && should_hide_pointer_on_parent_enter(
+                WINDOW_FULLSCREEN.load(Ordering::Acquire),
+                cordial_ui_in_front(w),
+            )
+        {
+            w.hide_pointer(pointer, serial);
+        }
         return;
     }
     // Arriving somewhere is not moving there. `pass_mouse_move` reports how far
@@ -3901,6 +4152,7 @@ unsafe extern "C" fn pointer_leave(_data: *mut c_void, _pointer: *mut c_void, _s
     // INFERRED as the cause of intermittent shooting loss on Hyprland; the
     // button routing is unit-tested, but this needs an in-experience repeat.
     POINTER_ON_CANVAS.store(false, Ordering::Release);
+    POINTER_ON_WINDOW.store(false, Ordering::Release);
     super::input::reset_mouse_delta();
     super::input::forget_pending_unlocked_delta();
     if let Some(w) = current() {
@@ -7002,6 +7254,24 @@ impl WaylandWindow {
             );
         }
     }
+
+    /// Hide the host cursor immediately on fullscreen entry if pointer focus
+    /// is already inside our window, so a stationary cursor (for example one
+    /// that hovered the header bar or sat over the window when F11 was pressed)
+    /// clears without waiting for pointer re-entry.
+    fn sync_fullscreen_cursor(&self) {
+        let now_fullscreen = self.host.0.window().is_fullscreen();
+        let was_fullscreen = WINDOW_FULLSCREEN.swap(now_fullscreen, Ordering::AcqRel);
+        if should_hide_pointer_on_fullscreen_entry(
+            was_fullscreen,
+            now_fullscreen,
+            POINTER_ON_WINDOW.load(Ordering::Acquire),
+            cordial_ui_in_front(self),
+        ) {
+            let serial = POINTER_ENTER_SERIAL.load(Ordering::Acquire);
+            self.hide_pointer(self.pointer, serial);
+        }
+    }
 }
 
 // -------------------------------------------------------------------- pump
@@ -7175,6 +7445,7 @@ impl WaylandWindow {
         // Every tick, not only on the edges: a lowering waits for GTK to commit
         // a frame and is decided here, and one that timed out is retried here.
         self.reconcile_stacking();
+        self.sync_fullscreen_cursor();
         if !engine {
             self.read_display();
             self.reconcile_pointer_buttons();
@@ -8169,5 +8440,85 @@ mod tests {
         assert_eq!(editor_key_for('c' as _, "\u{3}", META_CTRL_ON), Some(EditorKey::Copy));
         assert_eq!(editor_key_for('x' as _, "\u{18}", META_CTRL_ON), Some(EditorKey::Cut));
         assert_eq!(editor_key_for('v' as _, "", META_CTRL_ON | META_SHIFT_ON), None);
+    }
+
+    #[test]
+    fn content_type_tables_match_wayland_scanner() {
+        fn name(m: &WlMessage) -> &str {
+            // SAFETY: every method name in this file is a `c"..."` literal.
+            unsafe { CStr::from_ptr(m.name) }.to_str().expect("ASCII literal")
+        }
+        fn sig(m: &WlMessage) -> &str {
+            // SAFETY: every signature in this file is a `c"..."` literal.
+            unsafe { CStr::from_ptr(m.signature) }.to_str().expect("ASCII literal")
+        }
+
+        // SAFETY: both interface names are static `c"..."` literals.
+        assert_eq!(
+            unsafe { CStr::from_ptr(CONTENT_TYPE_MANAGER_INTERFACE.name) }.to_str().unwrap(),
+            "wp_content_type_manager_v1"
+        );
+        // SAFETY: both interface names are static `c"..."` literals.
+        assert_eq!(
+            unsafe { CStr::from_ptr(CONTENT_TYPE_INTERFACE.name) }.to_str().unwrap(),
+            "wp_content_type_v1"
+        );
+        assert_eq!(name(&CONTENT_TYPE_MANAGER_METHODS[0]), "destroy");
+        assert_eq!(sig(&CONTENT_TYPE_MANAGER_METHODS[0]), "");
+        assert_eq!(name(&CONTENT_TYPE_MANAGER_METHODS[1]), "get_surface_content_type");
+        assert_eq!(sig(&CONTENT_TYPE_MANAGER_METHODS[1]), "no");
+        assert_eq!(name(&CONTENT_TYPE_METHODS[0]), "destroy");
+        assert_eq!(sig(&CONTENT_TYPE_METHODS[0]), "");
+        assert_eq!(name(&CONTENT_TYPE_METHODS[1]), "set_content_type");
+        assert_eq!(sig(&CONTENT_TYPE_METHODS[1]), "u");
+
+        assert_eq!(CONTENT_TYPE_MANAGER_GET_SURFACE_CONTENT_TYPE, 1);
+        assert_eq!(CONTENT_TYPE_SET_CONTENT_TYPE, 1);
+        assert_eq!(WP_CONTENT_TYPE_V1_TYPE_GAME, 3);
+
+        for (iface, methods) in [
+            (&CONTENT_TYPE_MANAGER_INTERFACE, CONTENT_TYPE_MANAGER_METHODS.len()),
+            (&CONTENT_TYPE_INTERFACE, CONTENT_TYPE_METHODS.len()),
+        ] {
+            assert_eq!(iface.version, 1);
+            assert_eq!(iface.method_count, methods as c_int);
+            assert_eq!(iface.event_count, 0);
+        }
+    }
+
+    #[test]
+    fn registry_records_wp_content_type_manager_v1() {
+        let mut globals = Globals::default();
+        let data = &mut globals as *mut Globals as *mut c_void;
+        // SAFETY: `data` points to a live `Globals` and the interface name is a NUL-terminated literal.
+        unsafe {
+            registry_global(
+                data,
+                std::ptr::null_mut(),
+                77,
+                c"wp_content_type_manager_v1".as_ptr(),
+                1,
+            );
+        }
+        assert_eq!(globals.content_type_manager, Some((77, 1)));
+    }
+
+    #[test]
+    fn fullscreen_entry_hides_pointer_only_when_inside_window_without_ui_in_front() {
+        // Transitioning into fullscreen with pointer already on the window hides it.
+        assert!(should_hide_pointer_on_fullscreen_entry(false, true, true, false));
+        // Already fullscreen or leaving fullscreen does not re-send.
+        assert!(!should_hide_pointer_on_fullscreen_entry(true, true, true, false));
+        assert!(!should_hide_pointer_on_fullscreen_entry(true, false, true, false));
+        assert!(!should_hide_pointer_on_fullscreen_entry(false, false, true, false));
+        // Pointer outside the window or Cordial dialog/editor in front must not hide.
+        assert!(!should_hide_pointer_on_fullscreen_entry(false, true, false, false));
+        assert!(!should_hide_pointer_on_fullscreen_entry(false, true, true, true));
+
+        // Parent enter hides only when fullscreen and no dialog/editor is up.
+        assert!(should_hide_pointer_on_parent_enter(true, false));
+        assert!(!should_hide_pointer_on_parent_enter(true, true));
+        assert!(!should_hide_pointer_on_parent_enter(false, false));
+        assert!(!should_hide_pointer_on_parent_enter(false, true));
     }
 }
