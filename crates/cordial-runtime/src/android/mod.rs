@@ -26,6 +26,7 @@ pub mod glcount;
 pub mod image_reader;
 pub mod input;
 pub mod looper;
+pub mod render_scale;
 pub mod surface_params;
 pub mod system;
 pub mod text_geometry;
@@ -172,12 +173,31 @@ impl WindowHandle {
         }
     }
 
-    /// Engine pixels per window pixel: the Wayland canvas's buffer scale, and
-    /// always 1 on X11, which has no such thing.
+    /// Engine pixels per window pixel: the Wayland canvas's host output scale,
+    /// and always 1 on X11, which has no such thing.
     pub fn buffer_scale(&self) -> i32 {
         match self {
             WindowHandle::X11(_) => 1,
             WindowHandle::Wayland(w) => w.buffer_scale(),
+        }
+    }
+
+    /// Effective engine pixels per logical window pixel (`buffer_scale * render_scale`).
+    pub fn effective_scale(&self) -> f32 {
+        match self {
+            WindowHandle::X11(_) => 1.0,
+            WindowHandle::Wayland(w) => w.effective_scale(),
+        }
+    }
+
+    /// Logical window size in surface pixels (dp at density == effective_scale).
+    pub fn logical_size(&self) -> (i32, i32) {
+        match self {
+            WindowHandle::X11(w) => {
+                let (bw, bh, _) = w.geometry();
+                (bw, bh)
+            }
+            WindowHandle::Wayland(w) => w.logical_size(),
         }
     }
 }

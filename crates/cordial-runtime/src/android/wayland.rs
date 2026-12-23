@@ -560,6 +560,63 @@ static CONTENT_TYPE_INTERFACE: WlInterface = WlInterface {
 const CONTENT_TYPE_SET_CONTENT_TYPE: u32 = 1;
 const WP_CONTENT_TYPE_V1_TYPE_GAME: u32 = 3;
 
+// ------------------------------------------------------------ wp_viewporter
+//
+// Decouples the canvas subsurface's logical size `(cw, ch)` from the attached
+// `wl_buffer` pixel dimensions when native render scaling (`render_scale < 1.0`)
+// is active. Keeping `wl_surface.set_buffer_scale` at default `1` while
+// `wp_viewport.set_destination(cw, ch)` is set avoids Wayland `invalid_size`
+// errors for non-multiple-of-`scale` buffer sizes and lets external Vulkan
+// upscalers (such as MAKO) output exact 1:1 native display buffers without
+// overflowing or shrinking the subsurface.
+//
+// Generated from `wayland-scanner private-code viewporter.xml` and pinned by
+// `viewporter_tables_match_wayland_scanner` in the tests. Both interfaces are
+// version 1 with zero events.
+
+static VIEWPORTER_METHODS: [WlMessage; 2] = [
+    WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: NO_TYPES.0.as_ptr() },
+    WlMessage {
+        name: c"get_viewport".as_ptr(),
+        signature: c"no".as_ptr(),
+        types: NO_TYPES.0.as_ptr(),
+    },
+];
+static VIEWPORTER_INTERFACE: WlInterface = WlInterface {
+    name: c"wp_viewporter".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: VIEWPORTER_METHODS.as_ptr(),
+    event_count: 0,
+    events: std::ptr::null(),
+};
+
+const VIEWPORTER_GET_VIEWPORT: u32 = 1;
+
+static VIEWPORT_METHODS: [WlMessage; 3] = [
+    WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: NO_TYPES.0.as_ptr() },
+    WlMessage {
+        name: c"set_source".as_ptr(),
+        signature: c"ffff".as_ptr(),
+        types: NO_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: c"set_destination".as_ptr(),
+        signature: c"ii".as_ptr(),
+        types: NO_TYPES.0.as_ptr(),
+    },
+];
+static VIEWPORT_INTERFACE: WlInterface = WlInterface {
+    name: c"wp_viewport".as_ptr(),
+    version: 1,
+    method_count: 3,
+    methods: VIEWPORT_METHODS.as_ptr(),
+    event_count: 0,
+    events: std::ptr::null(),
+};
+
+const VIEWPORT_SET_DESTINATION: u32 = 2;
+
 // ----------------------------------------------------- subsurface opcodes
 //
 // `wl_subcompositor`/`wl_subsurface` are core protocol, so their
@@ -1201,6 +1258,14 @@ pub struct WaylandWindow {
     parent_content_type: *mut c_void,
     #[allow(dead_code)]
     canvas_content_type: *mut c_void,
+    /// `wp_viewporter` and the canvas's `wp_viewport`, non-null only when
+    /// `render_scale < 1.0`. Kept alive for the process's lifetime: destroying
+    /// a `wp_viewport` removes the destination size on the next commit.
+    #[allow(dead_code)]
+    viewporter: *mut c_void,
+    viewport: *mut c_void,
+    /// Logical `(width, height)` last sent to `wp_viewport.set_destination`.
+    viewport_size: Mutex<(i32, i32)>,
     /// The seat's `wl_touch`, or null on a seat with no touchscreen.
     ///
     /// An atomic rather than a plain pointer like `pointer` and `keyboard`
@@ -1237,19 +1302,24 @@ pub struct WaylandWindow {
     conn_fd: c_int,
 
     /// The canvas size in buffer pixels -- the engine's pixels. Surface pixels
-    /// times [`Self::scale`].
+    /// times [`Self::scale`] (or even-rounded with [`Self::render_scale`] when
+    /// render scaling is active).
     buffers: Mutex<Geometry>,
-    /// Buffer pixels per surface pixel, fixed at creation; see
-    /// [`canvas_buffer_scale`]. The engine's surface is this many times the
-    /// size Wayland and GTK see.
+    /// Current logical canvas size `(width, height)` in Wayland surface pixels.
+    logical_size: Mutex<(i32, i32)>,
+    /// Host output buffer scale, fixed at creation; see [`canvas_buffer_scale`].
     scale: i32,
-    /// Engine input units per surface pixel: [`Self::scale`] over the density
-    /// the engine was told (see [`reported_density`]). The engine lays its
-    /// interface out in dp and takes pointer, touch and text-box coordinates in
-    /// that same space, not in surface pixels -- measured: input at buffer
-    /// pixels on a density-2 canvas moved its cursor twice as far as the hand.
-    /// 1.0 unless `CORDIAL_DENSITY` says otherwise.
-    input_scale: f32,
+    /// Render scale multiplier (`0.25..=1.0`), fixed at creation. `1.0` keeps
+    /// native rendering with `wl_surface.set_buffer_scale` and no `wp_viewport`.
+    render_scale: f32,
+    /// The `DisplayMetrics.density` reported to the engine for this canvas;
+    /// equals `scale * render_scale` unless `CORDIAL_DENSITY` overrides it.
+    reported_density: f32,
+    /// Packed `(sx, sy)` engine input units per logical surface pixel:
+    /// `(buffer_w / logical_w / reported_density, buffer_h / logical_h / reported_density)`.
+    /// Stored atomically so pointer motion never takes a mutex while staying
+    /// exact across resizes and even-rounded extents.
+    input_scale: AtomicU64,
     /// Where the canvas currently sits inside the parent surface. Compared
     /// against the content widget's allocation every pump so a resize or a
     /// header-bar height change moves the subsurface exactly once, rather than
@@ -1456,6 +1526,7 @@ struct Globals {
     pointer_constraints: Option<(u32, u32)>,
     relative_pointer_manager: Option<(u32, u32)>,
     content_type_manager: Option<(u32, u32)>,
+    viewporter: Option<(u32, u32)>,
     /// Only whether it exists, never bound: GDK binds `wp_presentation` for the
     /// window's own frames, and the question here is whether GDK's frame
     /// timings can report a presentation at all. See
@@ -1499,6 +1570,7 @@ unsafe extern "C" fn registry_global(
         "zwp_pointer_constraints_v1" => globals.pointer_constraints = Some((name, version)),
         "zwp_relative_pointer_manager_v1" => globals.relative_pointer_manager = Some((name, version)),
         "wp_content_type_manager_v1" => globals.content_type_manager = Some((name, version)),
+        "wp_viewporter" => globals.viewporter = Some((name, version)),
         "wp_presentation" => globals.presentation = true,
         _ => {}
     }
@@ -1613,15 +1685,16 @@ fn canvas_buffer_scale(host: &cordial_shell::host_window::HostWindow, compositor
 }
 
 /// The `DisplayMetrics.density` `native/init_params.cpp` reports for a canvas
-/// of this buffer scale: `CORDIAL_DENSITY` when it is a scale between 0 and 8,
-/// otherwise the buffer scale itself. The two files must agree, or input lands
-/// at the wrong multiple of where the engine draws.
-fn reported_density(scale: i32) -> f32 {
+/// with this effective scale (`host_scale * render_scale`): `CORDIAL_DENSITY`
+/// when it is a scale between 0 and 8, otherwise `effective_scale`. The two
+/// files must agree, or input lands at the wrong multiple of where the engine
+/// draws.
+fn reported_density(effective_scale: f32) -> f32 {
     std::env::var("CORDIAL_DENSITY")
         .ok()
         .and_then(|v| v.parse::<f32>().ok())
-        .filter(|d| *d > 0.0 && *d <= 8.0)
-        .unwrap_or(scale as f32)
+        .filter(|d| d.is_finite() && *d > 0.0 && *d <= 8.0)
+        .unwrap_or(effective_scale)
 }
 
 /// Declare `(0, 0, w, h)` in logical surface coordinates as `surface`'s opaque
@@ -1735,6 +1808,21 @@ fn set_surface_content_type_game(
         );
     }
     ct
+}
+
+/// Set `wp_viewport.set_destination(w, h)` on `viewport`. Double-buffered:
+/// latched on the associated `wl_surface`'s next commit. Per `viewporter.xml`,
+/// non-positive dimensions raise `bad_value`, so they are rejected here.
+fn set_viewport_destination(wl: &WlClient, viewport: *mut c_void, w: i32, h: i32) -> bool {
+    if viewport.is_null() || w <= 0 || h <= 0 {
+        return false;
+    }
+    // SAFETY: `viewport` is a live `wp_viewport` v1 proxy and
+    // `set_destination`'s signature is "ii".
+    unsafe {
+        (wl.marshal_flags)(viewport, VIEWPORT_SET_DESTINATION, std::ptr::null(), 1, 0, w, h);
+    }
+    true
 }
 
 pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWindow, String> {
@@ -2017,10 +2105,57 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
     if surface.is_null() {
         return Err("wl_compositor.create_surface failed".into());
     }
-    // Before anything is attached: the scale is double-buffered state, and the
-    // first buffer the engine commits has to arrive already sized for it.
+    // Before anything is attached: buffer scale and `wp_viewport` destination
+    // are double-buffered state, and the first buffer the engine commits has to
+    // arrive already sized for them.
     let scale = canvas_buffer_scale(&host, canvas_version);
-    if scale > 1 {
+    let render_scale_cfg = super::render_scale::resolve();
+    let (viewporter, viewport, render_scale, initial_viewport_size) = if render_scale_cfg.is_active() {
+        let vp_mgr = globals
+            .viewporter
+            .map(|(name, ver)| bind(name, 1, ver, &VIEWPORTER_INTERFACE, "wp_viewporter"))
+            .unwrap_or(std::ptr::null_mut());
+        let vp = if !vp_mgr.is_null() {
+            // SAFETY: `vp_mgr` is a live `wp_viewporter` v1 proxy and `surface`
+            // is the live `wl_surface` just created (`no`).
+            unsafe {
+                (wl.marshal_flags)(
+                    vp_mgr,
+                    VIEWPORTER_GET_VIEWPORT,
+                    &VIEWPORT_INTERFACE,
+                    1,
+                    0,
+                    std::ptr::null_mut::<c_void>(),
+                    surface,
+                )
+            }
+        } else {
+            std::ptr::null_mut()
+        };
+        if !vp.is_null() {
+            // Per `viewporter.xml`, `buffer_scale` runs before `wp_viewport`
+            // and requires every attached buffer to be a multiple of the scale;
+            // leaving `buffer_scale` at default 1 avoids `invalid_size` errors
+            // for any engine or upscaler extent while `set_destination(cw, ch)`
+            // pins the subsurface to exact logical `(cw, ch)`.
+            let initial_vp = if set_viewport_destination(&wl, vp, cw, ch) {
+                (cw, ch)
+            } else {
+                (0, 0)
+            };
+            (vp_mgr, vp, render_scale_cfg.scale, initial_vp)
+        } else {
+            eprintln!(
+                "[android] wayland: compositor advertises no wp_viewporter; \
+                 ignoring render scale {:.3} ({}) and using 1.0",
+                render_scale_cfg.scale, render_scale_cfg.source
+            );
+            (std::ptr::null_mut(), std::ptr::null_mut(), 1.0, (0, 0))
+        }
+    } else {
+        (std::ptr::null_mut(), std::ptr::null_mut(), 1.0, (0, 0))
+    };
+    if viewport.is_null() && scale > 1 {
         // SAFETY: `surface` is the live proxy just created at `canvas_version`,
         // which `canvas_buffer_scale` has checked is at least 3; the request's
         // signature is "i".
@@ -2028,6 +2163,10 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
             (wl.marshal_flags)(surface, WL_SURFACE_SET_BUFFER_SCALE, std::ptr::null(), canvas_version, 0, scale);
         }
     }
+    let (bw, bh) = super::render_scale::scaled_extent(cw, ch, scale, render_scale);
+    let eff_scale = super::render_scale::effective_scale(scale, render_scale);
+    let density = reported_density(eff_scale);
+    let (input_sx, input_sy) = super::render_scale::input_scales(cw, ch, bw, bh, density);
     let touch_stand_in = attach_touch_stand_in(&wl, &host, surface);
     let subsurface = unsafe {
         (wl.marshal_flags)(
@@ -2067,10 +2206,15 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
 
     println!(
         "[android] wayland: canvas {cw}x{ch} at ({cx},{cy}) as a subsurface of the libadwaita window, \
-         buffer scale {scale} ({}x{} pixels)",
-        cw * scale,
-        ch * scale
+         buffer scale {scale} ({bw}x{bh} pixels)"
     );
+    if !viewport.is_null() {
+        println!(
+            "[android] wayland: render scale {render_scale:.3} (source: {}) -> engine {bw}x{bh} pixels, \
+             wp_viewport dest {cw}x{ch}",
+            render_scale_cfg.source
+        );
+    }
 
     // ---- wl_seat: pointer + keyboard. Cordial takes input from the seat
     // directly rather than through GTK, because what the engine wants is
@@ -2261,6 +2405,9 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
         content_type_manager,
         parent_content_type,
         canvas_content_type,
+        viewporter,
+        viewport,
+        viewport_size: Mutex::new(initial_viewport_size),
         touch: std::sync::atomic::AtomicPtr::new(touch),
         text_input: text_input.unwrap_or(std::ptr::null_mut()),
         pointer_constraints,
@@ -2270,12 +2417,15 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
         lock_inactive_since: Mutex::new(None),
         conn_fd,
         buffers: Mutex::new(Geometry {
-            width: cw * scale,
-            height: ch * scale,
+            width: bw,
+            height: bh,
             format: super::window::WINDOW_FORMAT_RGBA_8888,
         }),
+        logical_size: Mutex::new((cw, ch)),
         scale,
-        input_scale: scale as f32 / reported_density(scale),
+        render_scale,
+        reported_density: density,
+        input_scale: AtomicU64::new(pack_pointer_position(input_sx, input_sy)),
         placed_at: Mutex::new((cx, cy)),
         opaque_size: Mutex::new(initial_opaque),
         canvas_opaque_suppressed: AtomicBool::new(false),
@@ -2425,7 +2575,7 @@ impl WaylandWindow {
     /// compositor and GTK have agreed on the new size, so this is the
     /// downstream half only: resize the EGL window if one exists, and tell the
     /// engine. Mirrors `window.rs::dispatch_configure`.
-    fn apply_resize(&self, width: i32, height: i32) {
+    fn apply_resize(&self, logical_w: i32, logical_h: i32, width: i32, height: i32) {
         // TEMPORARY INSTRUMENTATION -- not for commit. `CORDIAL_INSTR=1`.
         //
         // The early return below is the thing issue #7 needs measured, and
@@ -2436,13 +2586,21 @@ impl WaylandWindow {
         if instr_on() {
             eprintln!("[instr] apply_resize(entry) requested {width}x{height}");
         }
-        if width <= 0 || height <= 0 {
+        if logical_w <= 0 || logical_h <= 0 || width <= 0 || height <= 0 {
             if instr_on() {
                 eprintln!("[instr] apply_resize(reject) non-positive {width}x{height}");
             }
             return;
         }
-        let format = {
+        let logical_changed = {
+            let mut logical = self.logical_size.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *logical != (logical_w, logical_h);
+            if changed {
+                *logical = (logical_w, logical_h);
+            }
+            changed
+        };
+        let (buf_changed, format) = {
             let mut g = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
             if g.width == width && g.height == height {
                 if instr_on() {
@@ -2451,30 +2609,39 @@ impl WaylandWindow {
                         g.width, g.height
                     );
                 }
-                return;
+                (false, g.format)
+            } else {
+                if instr_on() {
+                    eprintln!(
+                        "[instr] apply_resize(accept) {}x{} -> {width}x{height}",
+                        g.width, g.height
+                    );
+                }
+                g.width = width;
+                g.height = height;
+                (true, g.format)
             }
-            if instr_on() {
-                eprintln!(
-                    "[instr] apply_resize(accept) {}x{} -> {width}x{height}",
-                    g.width, g.height
-                );
-            }
-            g.width = width;
-            g.height = height;
-            g.format
         };
-        // `config::set_screen` is otherwise only called once, right after the
-        // window first opens (`load.rs`), so `AConfiguration` kept answering
-        // the launch size through every later resize -- fullscreen included --
-        // while the render surface below tracked the real one. Same gap as
-        // `window.rs::dispatch_configure`'s X11 path, closed the same way;
-        // see that function's doc comment for what this does and does not
-        // fix. Deliberately before the EGL resize, matching `load.rs`'s own
-        // ordering of "tell the engine what the screen is" before "hand it
-        // the surface".
-        // In dp, which at the engine's density of 1.0 is surface pixels, not the
-        // buffer pixels this function is given.
-        super::config::set_screen(width / self.scale, height / self.scale);
+        if logical_changed || buf_changed {
+            let (sx, sy) = super::render_scale::input_scales(
+                logical_w,
+                logical_h,
+                width,
+                height,
+                self.reported_density,
+            );
+            self.input_scale.store(pack_pointer_position(sx, sy), Ordering::Release);
+            // `config::set_screen` is otherwise only called once, right after
+            // the window first opens (`load.rs`), so `AConfiguration` kept
+            // answering the launch size through every later resize --
+            // fullscreen included -- while the render surface below tracked the
+            // real one. In dp, which at `density == effective_scale` is logical
+            // surface pixels `(logical_w, logical_h)`.
+            super::config::set_screen(logical_w, logical_h);
+        }
+        if !buf_changed {
+            return;
+        }
         let egl_win = *self.egl_window.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(egl), false) = (&self.egl, egl_win.is_null()) {
             // SAFETY: `egl_win` was created by `wl_egl_window_create` and is
@@ -2695,7 +2862,14 @@ impl WaylandWindow {
                 *opaque = (w, h);
             }
         }
-        self.apply_resize(w * self.scale, h * self.scale);
+        if !self.viewport.is_null() {
+            let mut vp = self.viewport_size.lock().unwrap_or_else(|e| e.into_inner());
+            if *vp != (w, h) && set_viewport_destination(&self.wl, self.viewport, w, h) {
+                *vp = (w, h);
+            }
+        }
+        let (bw, bh) = super::render_scale::scaled_extent(w, h, self.scale, self.render_scale);
+        self.apply_resize(w, h, bw, bh);
     }
 
     /// A web-view dialog just opened; make sure the engine's canvas is not
@@ -2875,15 +3049,15 @@ impl WaylandWindow {
 
         // The engine's box is in its input units and GTK lays the editor out
         // in surface pixels.
-        let s = self.input_scale;
+        let (sx, sy) = self.input_scales();
         self.host.0.set_text_overlay(Some(cordial_shell::host_window::TextOverlay {
             text,
             caret_chars: caret,
-            x: info.x / s,
-            y: info.y / s,
-            width: info.width / s,
-            height: info.height / s,
-            font_size: font_size / s,
+            x: info.x / sx,
+            y: info.y / sy,
+            width: info.width / sx,
+            height: info.height / sy,
+            font_size: font_size / sy,
             text_color: info.text_color as u32,
             font_family: face.as_ref().map(|(_, f)| f.family.as_str()),
             font_weight: face.as_ref().map_or(400, |(_, f)| f.weight),
@@ -2932,13 +3106,13 @@ impl WaylandWindow {
         // Laid out in surface pixels like the window it sits in, then handed
         // over in the engine's input units like every box the engine reports
         // itself; `update_text_overlay` converts back.
-        let s = self.input_scale;
+        let (sx, sy) = self.input_scales();
         cordial_linker_sys::game_activity::RawTextBoxInfo {
-            x: (w - width) / 2.0 * s,
-            y: (h * 0.72).min(h - height - 8.0).max(0.0) * s,
-            width: width * s,
-            height: height * s,
-            font_size: 18.0 * s,
+            x: (w - width) / 2.0 * sx,
+            y: (h * 0.72).min(h - height - 8.0).max(0.0) * sy,
+            width: width * sx,
+            height: height * sy,
+            font_size: 18.0 * sy,
             // White, which is legible against the engine's own dark chrome and
             // against most places a text box appears. The real spec carries the
             // box's colour and is preferred whenever it exists.
@@ -3411,10 +3585,12 @@ impl WaylandWindow {
                 *opaque = (0, 0);
             }
         } else {
-            let (w, h) = self.host.0.content_rect().map(|(_, _, w, h)| (w, h)).unwrap_or_else(|| {
-                let (bw, bh, _) = self.geometry();
-                (bw / self.scale.max(1), bh / self.scale.max(1))
-            });
+            let (w, h) = self
+                .host
+                .0
+                .content_rect()
+                .map(|(_, _, w, h)| (w, h))
+                .unwrap_or_else(|| self.logical_size());
             if w > 0
                 && h > 0
                 && *opaque != (w, h)
@@ -3661,21 +3837,36 @@ impl WaylandWindow {
         (g.width, g.height, g.format)
     }
 
-    /// Buffer pixels per surface pixel; see [`Self::scale`].
+    /// Host output buffer scale; see [`Self::scale`].
     pub fn buffer_scale(&self) -> i32 {
         self.scale
+    }
+
+    /// Effective engine pixels per logical surface pixel (`scale * render_scale`).
+    pub fn effective_scale(&self) -> f32 {
+        super::render_scale::effective_scale(self.scale, self.render_scale)
+    }
+
+    /// Current logical canvas size `(width, height)` in surface pixels.
+    pub fn logical_size(&self) -> (i32, i32) {
+        *self.logical_size.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Per-axis engine input units per logical surface pixel.
+    fn input_scales(&self) -> (f32, f32) {
+        unpack_pointer_position(self.input_scale.load(Ordering::Acquire))
     }
 
     /// A surface-pixel position (a Wayland event's) in the engine's input
     /// units; see [`Self::input_scale`].
     fn to_engine(&self, x: f32, y: f32) -> (f32, f32) {
-        (x * self.input_scale, y * self.input_scale)
+        super::render_scale::surface_to_engine(x, y, self.input_scales())
     }
 
     /// An engine input position back in surface pixels, for the requests that
     /// hand one to the compositor.
     fn to_surface(&self, (x, y): (f32, f32)) -> (f32, f32) {
-        (x / self.input_scale, y / self.input_scale)
+        super::render_scale::engine_to_surface(x, y, self.input_scales())
     }
 
     /// The canvas in the engine's input units -- the size its touch and
@@ -3683,8 +3874,8 @@ impl WaylandWindow {
     /// reported within. [`Self::geometry`] is the render size.
     pub fn input_size(&self) -> (i32, i32) {
         let (w, h, _) = self.geometry();
-        let k = self.input_scale / self.scale as f32;
-        ((w as f32 * k).round() as i32, (h as f32 * k).round() as i32)
+        let d = self.reported_density;
+        ((w as f32 / d).round() as i32, (h as f32 / d).round() as i32)
     }
 
     /// The `adw::Window` `HostWindowCell` wraps.
@@ -8568,6 +8759,68 @@ mod tests {
             );
         }
         assert_eq!(globals.content_type_manager, Some((77, 1)));
+    }
+
+    #[test]
+    fn viewporter_tables_match_wayland_scanner() {
+        fn name(m: &WlMessage) -> &str {
+            // SAFETY: every method name in this file is a `c"..."` literal.
+            unsafe { CStr::from_ptr(m.name) }.to_str().expect("ASCII literal")
+        }
+        fn sig(m: &WlMessage) -> &str {
+            // SAFETY: every signature in this file is a `c"..."` literal.
+            unsafe { CStr::from_ptr(m.signature) }.to_str().expect("ASCII literal")
+        }
+
+        // SAFETY: both interface names are static `c"..."` literals.
+        assert_eq!(
+            unsafe { CStr::from_ptr(VIEWPORTER_INTERFACE.name) }.to_str().unwrap(),
+            "wp_viewporter"
+        );
+        // SAFETY: both interface names are static `c"..."` literals.
+        assert_eq!(
+            unsafe { CStr::from_ptr(VIEWPORT_INTERFACE.name) }.to_str().unwrap(),
+            "wp_viewport"
+        );
+        assert_eq!(name(&VIEWPORTER_METHODS[0]), "destroy");
+        assert_eq!(sig(&VIEWPORTER_METHODS[0]), "");
+        assert_eq!(name(&VIEWPORTER_METHODS[1]), "get_viewport");
+        assert_eq!(sig(&VIEWPORTER_METHODS[1]), "no");
+        assert_eq!(name(&VIEWPORT_METHODS[0]), "destroy");
+        assert_eq!(sig(&VIEWPORT_METHODS[0]), "");
+        assert_eq!(name(&VIEWPORT_METHODS[1]), "set_source");
+        assert_eq!(sig(&VIEWPORT_METHODS[1]), "ffff");
+        assert_eq!(name(&VIEWPORT_METHODS[2]), "set_destination");
+        assert_eq!(sig(&VIEWPORT_METHODS[2]), "ii");
+
+        assert_eq!(VIEWPORTER_GET_VIEWPORT, 1);
+        assert_eq!(VIEWPORT_SET_DESTINATION, 2);
+
+        for (iface, methods) in [
+            (&VIEWPORTER_INTERFACE, VIEWPORTER_METHODS.len()),
+            (&VIEWPORT_INTERFACE, VIEWPORT_METHODS.len()),
+        ] {
+            assert_eq!(iface.version, 1);
+            assert_eq!(iface.method_count, methods as c_int);
+            assert_eq!(iface.event_count, 0);
+        }
+    }
+
+    #[test]
+    fn registry_records_wp_viewporter() {
+        let mut globals = Globals::default();
+        let data = &mut globals as *mut Globals as *mut c_void;
+        // SAFETY: `data` points to a live `Globals` and the interface name is a NUL-terminated literal.
+        unsafe {
+            registry_global(
+                data,
+                std::ptr::null_mut(),
+                88,
+                c"wp_viewporter".as_ptr(),
+                1,
+            );
+        }
+        assert_eq!(globals.viewporter, Some((88, 1)));
     }
 
     #[test]

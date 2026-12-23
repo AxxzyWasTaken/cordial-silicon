@@ -2996,6 +2996,41 @@ fn main() -> ExitCode {
                         // AGDK call below either refuses or is skipped for.
                         cordial_shell::splash::step(0.85, "Starting the engine");
                         cordial_shell::splash::apply_deferred_locale();
+                        // Pre-seed the effective display scale before
+                        // `initializeNativeCode` reads `DisplayMetrics.density`
+                        // once at startup, so native render scaling agrees with
+                        // `PlatformParams.dpiScale` and input scaling from the
+                        // very first frame.
+                        if cordial_runtime::android::backend() == cordial_runtime::android::Backend::Wayland {
+                            let rs = cordial_runtime::android::render_scale::resolve();
+                            if rs.is_active() {
+                                let host_scale = std::env::var("CORDIAL_BUFFER_SCALE")
+                                    .ok()
+                                    .and_then(|v| v.parse::<i32>().ok())
+                                    .filter(|s| (1..=4).contains(s))
+                                    .unwrap_or_else(|| {
+                                        use gtk4::prelude::*;
+                                        gtk4::gdk::Display::default()
+                                            .map(|d| {
+                                                let monitors = d.monitors();
+                                                (0..monitors.n_items())
+                                                    .filter_map(|i| monitors.item(i))
+                                                    .filter_map(|m| m.downcast::<gtk4::gdk::Monitor>().ok())
+                                                    .map(|m| m.scale_factor())
+                                                    .max()
+                                                    .unwrap_or(1)
+                                                    .clamp(1, 4)
+                                            })
+                                            .unwrap_or(1)
+                                    });
+                                linker::game_activity::set_display_scale(
+                                    cordial_runtime::android::render_scale::effective_scale(
+                                        host_scale,
+                                        rs.scale,
+                                    ),
+                                );
+                            }
+                        }
                         let initialized = match f {
                             Some(f) if !opt.app_bridge => {
                                 println!("\ncalling GameActivity.initializeNativeCode");
@@ -3029,16 +3064,27 @@ fn main() -> ExitCode {
                                         let (width, height, format) = w.geometry();
                                         // `geometry` is engine pixels; the
                                         // screen is reported in dp, which at
-                                        // density 1.0 is window pixels.
+                                        // `density == effective_scale` is
+                                        // logical window pixels.
+                                        let (logical_w, logical_h) = w.logical_size();
                                         let scale = w.buffer_scale();
-                                        cordial_runtime::android::config::set_screen(width / scale, height / scale);
-                                        println!("  window {width}x{height} (buffer scale {scale})");
+                                        let eff_scale = w.effective_scale();
+                                        cordial_runtime::android::config::set_screen(logical_w, logical_h);
+                                        if (eff_scale - scale as f32).abs() > 1e-6 {
+                                            println!(
+                                                "  window {width}x{height} (buffer scale {scale}, effective scale {eff_scale:.3})"
+                                            );
+                                        } else {
+                                            println!("  window {width}x{height} (buffer scale {scale})");
+                                        }
                                         // Before anything builds a
                                         // `PlatformParams`: its `dpiScale` is
                                         // what the engine lays its interface
-                                        // out with, and it has to grow with
-                                        // the pixels or every control shrinks.
-                                        linker::game_activity::set_display_scale(scale);
+                                        // out with, and it has to track the
+                                        // actual engine pixels per window pixel
+                                        // (`host_scale * render_scale`) so
+                                        // controls stay the same physical size.
+                                        linker::game_activity::set_display_scale(eff_scale);
 
                                         // Everything from here on calls into
                                         // the engine on the assumption it
