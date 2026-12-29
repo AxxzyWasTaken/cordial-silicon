@@ -7,12 +7,9 @@ then name a commit nobody else can fetch, and a fresh clone would fail. So
 changes to the loader live here as patches until somebody decides to fork.
 
 **What is at stake is the instrument, not the behaviour.** 0002, 0003 and 0004
-are gated on environment variables that default off, and 0001 only tightens a
-mapping, so a release built from a fresh checkout behaves the same whether or
-not any of them is applied. What a lost working tree destroys is the ability to
-reproduce a measurement. That nearly happened: 132 lines of edits to the three
-files `crates/cordial-linker-sys/build.rs` compiles sat uncommitted for an
-unknown length of time before anything captured them.
+are gated on environment variables that default off, while 0001 tightens
+non-writable `PT_LOAD` mappings to `r-xp` and 0009 enables native host page-size
+mapping (e.g. 16 KiB on Apple Silicon Linux) with 2 MiB alignment for large ELFs.
 
 A second copy of those same 132 lines used to live at `third_party/patches/`,
 as one undifferentiated blob with a README describing only the two traces in it
@@ -20,14 +17,12 @@ and not the mapping change or the constructor split it also carried. It has been
 removed: its content is exactly these four patches, checked line for line before
 it went.
 
-**0001 to 0004 are not applied automatically.** Applying them is a build-system change
-nobody has made yet, and a patch that silently applies is worse than one that
-does not: `crates/cordial-linker-sys/build.rs` did not watch the loader sources
-until recently, so a loader change that failed to take produced a binary that
-behaved exactly as though it had never been written. Apply by hand:
+**0002 to 0004 are not applied automatically.** 0001, 0005, 0006 and 0009 are
+applied by `crates/cordial-linker-sys/build.rs` into the `OUT_DIR` overlay.
+For the trace-only patches (0002–0004), apply by hand:
 
 ```bash
-git -C third_party/mcpelauncher-linker/bionic apply ../../../patches/0001-map-engine-text-read-only.patch
+git -C third_party/mcpelauncher-linker/bionic apply ../../../patches/0002-trace-dlopen-dlsym.patch
 ```
 
 ## 0001 — map the engine's text read-only
@@ -242,6 +237,35 @@ the same registers, and deepens the ring from 8 entries to 32, since a C++
 engine's call chains between returns routinely run deeper than eight. Measured
 in §9.9: fewer host branch misses on `RBX Worker C`, and a frame-rate effect
 inside the noise of the runs taken.
+
+## 0009 — direct mapping at native host page size and 2 MiB alignment
+
+Behaviour and performance, applied automatically after 0006 and 0001 by
+`crates/cordial-linker-sys/build.rs`.
+
+`linker_phdr.cpp` previously assumed Android's legacy 4 KiB page size and, on
+any Linux host where `sysconf(_SC_PAGESIZE) != 4096` (such as 16 KiB ARM64
+kernels on Apple Silicon), unconditionally allocated an anonymous RWX region
+and copied every `PT_LOAD` segment byte-by-byte with `read()`. That forced
+launchers on 16 KiB hosts to run under `userpages 4k` emulation to keep
+`libroblox.so` file-backed and fast.
+
+Modern Android arm64 builds of `libroblox.so` (including 2.742.0.1059) are
+already linked for Android 15's 16 KiB page-size requirement: every `PT_LOAD`
+segment has `p_align >= 0x4000`, congruent `(file_offset + p_offset) % ps ==
+p_vaddr % ps`, and non-overlapping host-page intervals.
+
+This patch:
+- Updates `phdr_table_get_load_size`, `ReserveAligned`, and the direct-mmap
+  branch of `ElfReader::LoadSegments` to use the host's runtime page size from
+  `sysconf(_SC_PAGESIZE)`.
+- Checks `ElfReader::CanMmapSegmentsDirectly(ps)` and takes the RWX copy
+  fallback only for genuinely incompatible ELFs (adding `pread64` and
+  `__builtin___clear_cache` on executable fallback segments).
+- Aligns reservations for large libraries (`load_size_ >= 2 MiB`) on the direct
+  path to `2 MiB` (`0x200000`, a multiple of `kLibraryAlignment`), enabling
+  ARM64 2 MiB `PTE_CONT` iTLB mappings (and 2 MiB PMD alignment on x86-64) for
+  `libroblox.so`'s read-only executable text segment.
 
 ## 0003, for timing
 

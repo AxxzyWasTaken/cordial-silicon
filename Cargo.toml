@@ -50,3 +50,4 @@ undocumented_unsafe_blocks = "warn"
 
 [profile.release]
 debug = true      # the runtime is useless to debug without symbols
+lto = "thin"

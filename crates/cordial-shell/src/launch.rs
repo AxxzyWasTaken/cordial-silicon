@@ -434,6 +434,18 @@ pub fn spawn(
         command.arg("--join-url").arg(url);
     }
     pin_secret_store(&mut command, request.secret_store);
+    // Mimalloc allocator defaults for `libroblox.so`: allow 2 MiB transparent
+    // huge pages (`2` = THP only, never reserving hugetlbfs), keep freed
+    // segments warm for 5 s to suppress `madvise(MADV_DONTNEED)` storms, and
+    // commit segments eagerly. `MIMALLOC_PURGE_DECOMMITS` stays at mimalloc's
+    // default (`1` / `MADV_DONTNEED`) because `0` (`MADV_FREE`) regressed fault
+    // rates on Apple Silicon Linux.
+    //
+    // Left alone when already present in the launcher's environment so Flatpak
+    // overrides and manual experiments always win. Matching `FIntmi_option_*`
+    // defaults in `cordial_runtime::flags::BUILTIN` prevent Roblox's startup
+    // settings pass from resetting these values after mimalloc initializes.
+    apply_mimalloc_env_defaults(&mut command, |k| std::env::var_os(k).is_some());
 
     // This used to set `CORDIAL_WAYLAND=1`, because `cordial-run` defaulted to
     // X11 and took Wayland only on that variable. It no longer does:
@@ -781,6 +793,20 @@ pub fn spawn(
 fn pin_secret_store(command: &mut Command, store: Option<Store>) {
     if let Some(store) = store {
         command.env("CORDIAL_SECRET_STORE", store.setting_value());
+    }
+}
+
+const MIMALLOC_ENV_DEFAULTS: &[(&str, &str)] = &[
+    ("MIMALLOC_ALLOW_LARGE_OS_PAGES", "2"),
+    ("MIMALLOC_PURGE_DELAY", "5000"),
+    ("MIMALLOC_EAGER_COMMIT", "1"),
+];
+
+fn apply_mimalloc_env_defaults(command: &mut Command, has_env: impl Fn(&str) -> bool) {
+    for &(key, value) in MIMALLOC_ENV_DEFAULTS {
+        if !has_env(key) {
+            command.env(key, value);
+        }
     }
 }
 
@@ -1514,6 +1540,30 @@ mod tests {
                 .and_then(|value| value.to_str());
             assert_eq!(value, Some(expected));
         }
+    }
+
+    #[test]
+    fn mimalloc_env_defaults_are_set_only_when_absent_from_parent() {
+        let mut fresh = Command::new("cordial-run");
+        apply_mimalloc_env_defaults(&mut fresh, |_| false);
+        let envs: std::collections::BTreeMap<_, _> = fresh
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        assert_eq!(envs.get("MIMALLOC_ALLOW_LARGE_OS_PAGES").map(String::as_str), Some("2"));
+        assert_eq!(envs.get("MIMALLOC_PURGE_DELAY").map(String::as_str), Some("5000"));
+        assert_eq!(envs.get("MIMALLOC_EAGER_COMMIT").map(String::as_str), Some("1"));
+        assert!(!envs.contains_key("MIMALLOC_PURGE_DECOMMITS"));
+
+        let mut overridden = Command::new("cordial-run");
+        apply_mimalloc_env_defaults(&mut overridden, |k| k == "MIMALLOC_PURGE_DELAY");
+        let envs2: std::collections::BTreeMap<_, _> = overridden
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        assert_eq!(envs2.get("MIMALLOC_ALLOW_LARGE_OS_PAGES").map(String::as_str), Some("2"));
+        assert!(!envs2.contains_key("MIMALLOC_PURGE_DELAY"));
+        assert_eq!(envs2.get("MIMALLOC_EAGER_COMMIT").map(String::as_str), Some("1"));
     }
 
     #[test]

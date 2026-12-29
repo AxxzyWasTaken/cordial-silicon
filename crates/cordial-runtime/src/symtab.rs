@@ -285,7 +285,7 @@ pub fn build(host_libc: bool, imports: &crate::elf::Imports) -> SymbolTable {
         ("libgcc_s.so.1", "libc.so"),
     ];
 
-    let overrides: BTreeMap<&'static str, *mut c_void> = crate::bionic::function_overrides()
+    let mut overrides: BTreeMap<&'static str, *mut c_void> = crate::bionic::function_overrides()
         .into_iter()
         .chain(crate::bionic::data_overrides())
         .chain(crate::android::overrides())
@@ -302,6 +302,16 @@ pub fn build(host_libc: bool, imports: &crate::elf::Imports) -> SymbolTable {
     let libc = host_libc
         .then(|| HostLib::open("libc.so.6", "libc.so"))
         .flatten();
+    // Under `--host-libc`, let ABI-identical pthread TLS / once entry points
+    // bind straight to glibc instead of paying for a Rust pass-through frame on
+    // hot calls like `pthread_getspecific`.
+    if let Some(ref host_c) = libc {
+        for sym in crate::bionic::pthread::HOST_ABI_IDENTICAL {
+            if host_c.lookup(sym).is_some() {
+                overrides.remove(sym);
+            }
+        }
+    }
 
     let mut table = SymbolTable {
         libraries: BTreeMap::new(),
@@ -700,6 +710,29 @@ mod tests {
                 Source::Cordial,
                 "{symbol} fell back to a {} — a stub for it returns a lie",
                 entry.source.label()
+            );
+        }
+    }
+
+    #[test]
+    fn host_libc_binds_abi_identical_pthread_tls_directly_to_host() {
+        let table = build(true, &Default::default());
+        let libc = table.libraries.get("libc.so").expect("libc.so registered");
+        let host_c = HostLib::open("libc.so.6", "libc.so").expect("host libc.so.6 opens");
+        for symbol in crate::bionic::pthread::HOST_ABI_IDENTICAL {
+            let entry = libc
+                .iter()
+                .find(|e| e.symbol == *symbol)
+                .unwrap_or_else(|| panic!("{symbol} is not in the table at all"));
+            let expected = if host_c.lookup(symbol).is_some() {
+                Source::Host
+            } else {
+                Source::Cordial
+            };
+            assert_eq!(
+                entry.source,
+                expected,
+                "{symbol} did not match host libc availability under --host-libc"
             );
         }
     }

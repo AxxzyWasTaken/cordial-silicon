@@ -19,17 +19,26 @@ fn main() {
     // The loader patches that change behaviour rather than add a trace:
     // 0005 so a RELR-packed library is relocated at all, 0006 so the x86-64
     // client can link the Quest build's arm64 objects for the translator
-    // (inert until `--guest-arm64` sets a guest machine). In that order, since
-    // 0006 is made against 0005. patches/README.md has both, and
-    // patches/apply.rs why the loader is compiled from a patched overlay
-    // under OUT_DIR rather than from the submodule.
+    // (inert until `--guest-arm64` sets a guest machine), 0001 so engine
+    // text is mapped read-only/exec (`r-xp`) rather than `rwxp`, and 0009 so
+    // 16 KiB-aligned ELFs map directly at the host's runtime page size with
+    // 2 MiB alignment for large libraries instead of falling back to an
+    // anonymous RWX copy. In that order, since 0006 builds on 0005 and 0009
+    // builds on 0006 and 0001. patches/README.md has the details, and
+    // patches/apply.rs explains why the loader is compiled from a patched
+    // overlay under OUT_DIR rather than from the submodule.
     let linker = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("mcpelauncher-linker");
     patched_overlay(
         &root.join("third_party/mcpelauncher-linker"),
         "bionic",
         &linker,
         &root.join("patches"),
-        &["0005-parse-relr-dynamic-tags", "0006-link-guest-arch-objects"],
+        &[
+            "0005-parse-relr-dynamic-tags",
+            "0006-link-guest-arch-objects",
+            "0001-map-engine-text-read-only",
+            "0009-native-pagesize-and-2m-align",
+        ],
     );
 
     // Fedora 44's kernel headers use `__u128` in asm/sigcontext.h on aarch64,

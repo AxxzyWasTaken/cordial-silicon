@@ -19,7 +19,10 @@
 use crate::ffi_util::{borrow_request, lossy_or_null, write_response};
 use std::ffi::{c_char, c_int, c_void, CStr};
 
+pub mod memory;
 pub mod pthread;
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) mod pthread_futex;
 pub mod signal;
 pub mod trace;
 
@@ -85,6 +88,9 @@ pub fn function_overrides() -> Vec<(&'static str, *mut c_void)> {
     v.extend(signal::overrides());
     // Synchronisation primitives whose bionic layout differs from glibc's.
     v.extend(pthread::overrides());
+    // THP guard (`prctl`), large-arena hugepage advice (`mmap`/`mmap64`), and
+    // direct vDSO `clock_gettime`.
+    v.extend(memory::overrides());
     // Android's liblog — Roblox's own account of what it is doing.
     v.extend(liblog_overrides());
     // Android's `/system` tree. These are path-taking libc calls, redirected

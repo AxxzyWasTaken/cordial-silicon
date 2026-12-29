@@ -491,7 +491,9 @@ fn data_dir() -> PathBuf {
 /// instrument; until somebody stands in it and reads YES, this entry is a
 /// reasoned guess and the paragraph above about measured-not-inferred applies
 /// to it as much as to anything else.
-// Cordial Silicon: 4x MSAA. Apple GPUs resolve it in tile memory, so it costs little.
+// Cordial Silicon: 4x MSAA (Apple GPUs resolve it in tile memory, so it costs
+// little). Mimalloc FInt defaults live in `MIMALLOC_BUILTIN` below so explicit
+// `MIMALLOC_*` environment overrides are mirrored rather than overwritten.
 const BUILTIN: &[(&str, &str)] =
     &[("FFlagUserLaunchedWithBloxstrap", "True"), ("FIntDebugForceMSAASamples", "4")];
 
@@ -844,41 +846,106 @@ fn collect_without_frame_rate_limit() -> Vec<Layer> {
     layers
 }
 
-/// Physical cores, counted from the kernel's own topology.
-///
-/// `available_parallelism` reports threads, which is the wrong number here. Each
-/// CPU's `topology/core_id` is unique per physical core within a package, so the
-/// distinct (package, core) pairs are the count. Falls back to the thread count
-/// when `sysfs` is unreadable, which is the only honest answer available then.
-pub fn physical_cores() -> usize {
+fn is_cpu_dir_name(name: &std::ffi::OsStr) -> bool {
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    let Some(suffix) = s.strip_prefix("cpu") else {
+        return false;
+    };
+    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn count_physical_cores_in(cpu_root: &Path) -> Option<usize> {
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum CoreKey {
+        CpusList(String),
+        Tuple(String, String, String),
+    }
+
+    let dir = std::fs::read_dir(cpu_root).ok()?;
     let mut seen = std::collections::BTreeSet::new();
-    if let Ok(dir) = std::fs::read_dir("/sys/devices/system/cpu") {
-        for entry in dir.flatten() {
-            let base = entry.path().join("topology");
-            let read = |name: &str| std::fs::read_to_string(base.join(name)).ok();
-            if let (Some(pkg), Some(core)) =
-                (read("physical_package_id"), read("core_id"))
-            {
-                seen.insert((pkg.trim().to_string(), core.trim().to_string()));
+    for entry in dir.flatten() {
+        if !is_cpu_dir_name(&entry.file_name()) {
+            continue;
+        }
+        let cpu_path = entry.path();
+        if let Ok(online) = std::fs::read_to_string(cpu_path.join("online")) {
+            if online.trim() == "0" {
+                continue;
             }
         }
+        let base = cpu_path.join("topology");
+        let read_trimmed = |name: &str| {
+            std::fs::read_to_string(base.join(name))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        // `core_cpus_list` (and its legacy alias `thread_siblings_list`) maps
+        // every SMT sibling to the same canonical CPU list while keeping cores
+        // in separate ARM64 clusters distinct even when `core_id` restarts at
+        // 0 per cluster (as on multi-cluster Apple Silicon).
+        if let Some(list) =
+            read_trimmed("core_cpus_list").or_else(|| read_trimmed("thread_siblings_list"))
+        {
+            seen.insert(CoreKey::CpusList(list));
+        } else if let (Some(pkg), Some(core)) =
+            (read_trimmed("physical_package_id"), read_trimmed("core_id"))
+        {
+            let cluster = read_trimmed("cluster_id").unwrap_or_default();
+            seen.insert(CoreKey::Tuple(pkg, cluster, core));
+        }
     }
+    if seen.is_empty() { None } else { Some(seen.len()) }
+}
+
+/// Physical cores, counted from the kernel's own topology.
+///
+/// `available_parallelism` reports threads, which is the wrong number here.
+/// Prefers `topology/core_cpus_list` (and `thread_siblings_list`), falling back
+/// to distinct `(physical_package_id, cluster_id, core_id)` tuples so
+/// multi-cluster ARM64 SoCs whose `core_id` restarts at 0 per cluster are
+/// counted accurately rather than collapsed to one cluster's width. Falls back to
+/// the thread count when `sysfs` is unreadable, which is the only honest answer
+/// available then.
+pub fn physical_cores() -> usize {
     // Cgroups and affinity can leave this process fewer runnable threads than
     // the host-wide sysfs topology lists. Do not size engine worker pools above
     // that effective limit.
     let available = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    if seen.is_empty() {
-        available
-    } else {
-        seen.len().min(available)
+    match count_physical_cores_in(Path::new("/sys/devices/system/cpu")) {
+        Some(cores) => cores.min(available),
+        None => available,
     }
 }
 
-fn builtin_layer() -> Layer {
-    Layer {
-        source: Source::Builtin,
-        values: BUILTIN.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+/// Mimalloc FInt defaults paired with their corresponding `MIMALLOC_*`
+/// environment variables so an explicit user environment override (e.g.
+/// `flatpak override --env=MIMALLOC_PURGE_DELAY=0`) is mirrored into the
+/// built-in FInt layer instead of being silently overwritten when Roblox loads
+/// its startup FInts.
+const MIMALLOC_BUILTIN: &[(&str, &str, &str)] = &[
+    ("FIntmi_option_allow_large_os_pages", "MIMALLOC_ALLOW_LARGE_OS_PAGES", "2"),
+    ("FIntmi_option_purge_delay", "MIMALLOC_PURGE_DELAY", "5000"),
+    ("FIntmi_option_eager_commit", "MIMALLOC_EAGER_COMMIT", "1"),
+];
+
+fn builtin_layer_with_env(get_env: impl Fn(&str) -> Option<String>) -> Layer {
+    let mut values: BTreeMap<String, String> =
+        BUILTIN.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    for &(flag, env_key, default_val) in MIMALLOC_BUILTIN {
+        let effective = get_env(env_key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_val.to_string());
+        values.insert(flag.to_string(), effective);
     }
+    Layer { source: Source::Builtin, values }
+}
+
+fn builtin_layer() -> Layer {
+    builtin_layer_with_env(|k| std::env::var(k).ok())
 }
 
 /// Every layer, in precedence order: Cordial's own defaults first so anything
@@ -1618,11 +1685,160 @@ mod performance_tests {
     }
 
     #[test]
+    fn mimalloc_builtin_flags_are_defaults_the_user_can_overrule() {
+        let builtin = super::builtin_layer_with_env(|_| None);
+        assert_eq!(
+            builtin.values.get("FIntmi_option_allow_large_os_pages").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            builtin.values.get("FIntmi_option_purge_delay").map(String::as_str),
+            Some("5000")
+        );
+        assert_eq!(
+            builtin.values.get("FIntmi_option_eager_commit").map(String::as_str),
+            Some("1")
+        );
+        assert!(
+            !builtin.values.contains_key("FIntmi_option_purge_decommits"),
+            "purge_decommits must remain at mimalloc's default (1 / MADV_DONTNEED)"
+        );
+
+        // An explicit MIMALLOC_* env override flows into the built-in FInt
+        // layer so Roblox's startup FInt load does not defeat it.
+        let from_env = super::builtin_layer_with_env(|k| {
+            (k == "MIMALLOC_PURGE_DELAY").then(|| "0".to_string())
+        });
+        assert_eq!(
+            from_env.values.get("FIntmi_option_purge_delay").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            from_env.values.get("FIntmi_option_eager_commit").map(String::as_str),
+            Some("1")
+        );
+
+        let mut user = std::collections::BTreeMap::new();
+        user.insert("FIntmi_option_purge_delay".to_string(), "1000".to_string());
+        let resolved = super::resolve(vec![
+            from_env,
+            super::Layer { source: super::Source::User, values: user },
+        ]);
+        assert_eq!(resolved["FIntmi_option_purge_delay"].value, "1000");
+        assert_eq!(resolved["FIntmi_option_purge_delay"].source, super::Source::User);
+    }
+
+    #[test]
     fn physical_cores_is_at_least_one_and_no_more_than_the_thread_count() {
         let p = physical_cores();
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         assert!(p >= 1, "{p}");
         assert!(p <= threads, "physical {p} cannot exceed threads {threads}");
+    }
+
+    #[test]
+    fn physical_cores_counts_multi_cluster_arm64_and_hybrid_smt_topologies() {
+        let root = std::env::temp_dir().join(format!(
+            "cordial-flags-topology-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let write_cpu = |base: &Path,
+                         cpu: usize,
+                         pkg: &str,
+                         cluster: Option<&str>,
+                         core: &str,
+                         core_cpus_list: Option<&str>,
+                         online: Option<&str>| {
+            let cdir = base.join(format!("cpu{cpu}"));
+            let topo = cdir.join("topology");
+            std::fs::create_dir_all(&topo).unwrap();
+            std::fs::write(topo.join("physical_package_id"), format!("{pkg}\n")).unwrap();
+            std::fs::write(topo.join("core_id"), format!("{core}\n")).unwrap();
+            if let Some(cl) = cluster {
+                std::fs::write(topo.join("cluster_id"), format!("{cl}\n")).unwrap();
+            }
+            if let Some(list) = core_cpus_list {
+                std::fs::write(topo.join("core_cpus_list"), format!("{list}\n")).unwrap();
+            }
+            if let Some(on) = online {
+                std::fs::write(cdir.join("online"), format!("{on}\n")).unwrap();
+            }
+        };
+
+        // Case 1: 14-core multi-cluster ARM64 (4E + 5P + 5P) where core_id
+        // restarts at 0 in every cluster, WITH core_cpus_list present, plus a
+        // non-cpu directory (`cpufreq`) and an offline cpu14 that must be ignored.
+        let arm_with_list = root.join("arm64-with-list");
+        std::fs::create_dir_all(arm_with_list.join("cpufreq")).unwrap();
+        let clusters = [(0usize, 4usize), (1, 5), (2, 5)];
+        let mut cpu = 0usize;
+        for (cl, width) in clusters {
+            for core in 0..width {
+                let list = cpu.to_string();
+                write_cpu(
+                    &arm_with_list,
+                    cpu,
+                    "0",
+                    Some(&cl.to_string()),
+                    &core.to_string(),
+                    Some(&list),
+                    Some("1"),
+                );
+                cpu += 1;
+            }
+        }
+        write_cpu(&arm_with_list, 14, "0", Some("2"), "5", Some("14"), Some("0"));
+        assert_eq!(count_physical_cores_in(&arm_with_list), Some(14));
+
+        // Case 2: Same 14-core multi-cluster ARM64 WITHOUT core_cpus_list,
+        // exercising the (package, cluster_id, core_id) fallback.
+        let arm_fallback = root.join("arm64-cluster-fallback");
+        let mut cpu = 0usize;
+        for (cl, width) in clusters {
+            for core in 0..width {
+                write_cpu(
+                    &arm_fallback,
+                    cpu,
+                    "0",
+                    Some(&cl.to_string()),
+                    &core.to_string(),
+                    None,
+                    None,
+                );
+                cpu += 1;
+            }
+        }
+        assert_eq!(count_physical_cores_in(&arm_fallback), Some(14));
+
+        // Case 3: Hybrid x86 SMT (6P x 2 threads + 4E = 16 CPUs, 10 physical cores),
+        // both with core_cpus_list and with (pkg, "", core_id) fallback.
+        let x86_list = root.join("x86-smt-list");
+        let x86_fallback = root.join("x86-smt-fallback");
+        for p in 0..6 {
+            let list = format!("{},{}", p * 2, p * 2 + 1);
+            let core_id = (p * 4).to_string();
+            for t in 0..2 {
+                let id = p * 2 + t;
+                write_cpu(&x86_list, id, "0", None, &core_id, Some(&list), None);
+                write_cpu(&x86_fallback, id, "0", None, &core_id, None, None);
+            }
+        }
+        for e in 0..4 {
+            let id = 12 + e;
+            let list = id.to_string();
+            let core_id = (24 + e).to_string();
+            write_cpu(&x86_list, id, "0", None, &core_id, Some(&list), None);
+            write_cpu(&x86_fallback, id, "0", None, &core_id, None, None);
+        }
+        assert_eq!(count_physical_cores_in(&x86_list), Some(10));
+        assert_eq!(count_physical_cores_in(&x86_fallback), Some(10));
+
+        // Missing directory returns None so caller falls back to available_parallelism.
+        assert_eq!(count_physical_cores_in(&root.join("does-not-exist")), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

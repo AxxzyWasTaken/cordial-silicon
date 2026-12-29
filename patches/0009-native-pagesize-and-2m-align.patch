@@ -1,0 +1,380 @@
+diff --git a/linker/linker_phdr.cpp b/linker/linker_phdr.cpp
+index cf652c0..2d18798 100644
+--- a/linker/linker_phdr.cpp
++++ b/linker/linker_phdr.cpp
+@@ -147,11 +147,40 @@ int g_cordial_guest_machine = 0;
+                                       MAYBE_MAP_FLAG((x), PF_R, PROT_READ) | \
+                                       MAYBE_MAP_FLAG((x), PF_W, PROT_WRITE))
+ 
++static size_t runtime_page_size() {
++#if defined(__linux__) && defined(_SC_PAGESIZE)
++  static const size_t ps = []() -> size_t {
++    long v = sysconf(_SC_PAGESIZE);
++    return (v > 0 && (v & (v - 1)) == 0) ? static_cast<size_t>(v) : PAGE_SIZE;
++  }();
++  return ps;
++#else
++  return PAGE_SIZE;
++#endif
++}
++
++static inline ElfW(Addr) rt_page_start(ElfW(Addr) x, size_t ps) {
++  return x & ~static_cast<ElfW(Addr)>(ps - 1);
++}
++
++static inline ElfW(Addr) rt_page_offset(ElfW(Addr) x, size_t ps) {
++  return x & static_cast<ElfW(Addr)>(ps - 1);
++}
++
++static inline ElfW(Addr) rt_page_end(ElfW(Addr) x, size_t ps) {
++  return rt_page_start(x + static_cast<ElfW(Addr)>(ps - 1), ps);
++}
++
++// 2 MiB alignment for large ELFs (>= 2 MiB): matches ARM64 16 KiB PTE_CONT
++// (128 * 16 KiB) and x86-64 2 MiB PMD boundaries, and is a multiple of
++// kLibraryAlignment (256 KiB).
++static constexpr size_t kLargeElfAlignment = 0x200000;
++
+ ElfReader::ElfReader()
+     : did_read_(false), did_load_(false), fd_(-1), file_offset_(0), file_size_(0), phdr_num_(0),
+       phdr_table_(nullptr), shdr_table_(nullptr), shdr_num_(0), dynamic_(nullptr), strtab_(nullptr),
+       strtab_size_(0), load_start_(nullptr), load_size_(0), load_bias_(0), loaded_phdr_(nullptr),
+-      mapped_by_caller_(false) {
++      mapped_by_caller_(false), use_rwx_copy_fallback_(false) {
+ }
+ 
+ bool ElfReader::Read(const char* name, int fd, off64_t file_offset, off64_t file_size) {
+@@ -527,8 +556,9 @@ size_t phdr_table_get_load_size(const ElfW(Phdr)* phdr_table, size_t phdr_count,
+     min_vaddr = 0;
+   }
+ 
+-  min_vaddr = PAGE_START(min_vaddr);
+-  max_vaddr = PAGE_END(max_vaddr);
++  const size_t ps = runtime_page_size();
++  min_vaddr = rt_page_start(min_vaddr, ps);
++  max_vaddr = rt_page_end(max_vaddr, ps);
+ 
+   if (out_min_vaddr != nullptr) {
+     *out_min_vaddr = min_vaddr;
+@@ -539,10 +569,85 @@ size_t phdr_table_get_load_size(const ElfW(Phdr)* phdr_table, size_t phdr_count,
+   return max_vaddr - min_vaddr;
+ }
+ 
++bool ElfReader::CanMmapSegmentsDirectly(size_t ps) const {
++  if (ps == PAGE_SIZE) {
++    return true;
++  }
++  if (file_offset_ < 0) {
++    return false;
++  }
++  const uint64_t mask = static_cast<uint64_t>(ps - 1);
++  for (size_t i = 0; i < phdr_num_; ++i) {
++    const ElfW(Phdr)* phdr = &phdr_table_[i];
++    if (phdr->p_type != PT_LOAD) {
++      continue;
++    }
++    if (phdr->p_filesz > phdr->p_memsz) {
++      return false;
++    }
++    if (phdr->p_memsz == 0) {
++      continue;
++    }
++    if (phdr->p_align < ps) {
++      return false;
++    }
++    if (phdr->p_vaddr > UINTPTR_MAX - phdr->p_memsz) {
++      return false;
++    }
++    ElfW(Addr) vaddr_end = phdr->p_vaddr + phdr->p_memsz;
++    if (vaddr_end > UINTPTR_MAX - static_cast<ElfW(Addr)>(ps - 1)) {
++      return false;
++    }
++    if (phdr->p_filesz > 0) {
++      uint64_t off_base = static_cast<uint64_t>(file_offset_);
++      if (static_cast<uint64_t>(phdr->p_offset) >
++          static_cast<uint64_t>(INT64_MAX) - off_base) {
++        return false;
++      }
++      uint64_t abs_off = off_base + static_cast<uint64_t>(phdr->p_offset);
++      if (static_cast<uint64_t>(phdr->p_filesz) >
++          static_cast<uint64_t>(INT64_MAX) - abs_off) {
++        return false;
++      }
++      if ((abs_off & mask) != (static_cast<uint64_t>(phdr->p_vaddr) & mask)) {
++        return false;
++      }
++      if ((abs_off & ~mask) < off_base) {
++        return false;
++      }
++    } else if ((static_cast<uint64_t>(phdr->p_vaddr) & mask) != 0) {
++      return false;
++    }
++
++    ElfW(Addr) s_i = rt_page_start(phdr->p_vaddr, ps);
++    ElfW(Addr) e_i = rt_page_end(vaddr_end, ps);
++    for (size_t j = i + 1; j < phdr_num_; ++j) {
++      const ElfW(Phdr)* other = &phdr_table_[j];
++      if (other->p_type != PT_LOAD || other->p_memsz == 0) {
++        continue;
++      }
++      if (other->p_vaddr > UINTPTR_MAX - other->p_memsz) {
++        return false;
++      }
++      ElfW(Addr) other_end = other->p_vaddr + other->p_memsz;
++      if (other_end > UINTPTR_MAX - static_cast<ElfW(Addr)>(ps - 1)) {
++        return false;
++      }
++      ElfW(Addr) s_j = rt_page_start(other->p_vaddr, ps);
++      ElfW(Addr) e_j = rt_page_end(other_end, ps);
++      if (s_i < e_j && s_j < e_i) {
++        return false;
++      }
++    }
++  }
++  return true;
++}
++
+ // Reserve a virtual address range such that if it's limits were extended to the next 2**align
+ // boundary, it would not overlap with any existing mappings.
+-static void* ReserveAligned(size_t size, size_t align) {
++static void* ReserveAligned(size_t size, size_t align, bool rwx_fallback) {
+ #if defined(__APPLE__) && defined(__aarch64__)
++  (void)rwx_fallback;
+   int mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT;
+ 
+   // Allocate enough space so that the end of the desired region aligned up is still inside the
+@@ -562,18 +667,14 @@ static void* ReserveAligned(size_t size, size_t align) {
+   INFO("Allocated RWX MAP_JIT segment @ %p size %lld", reinterpret_cast<void*>(start), (long long)size);
+   return start;
+ #else
+-  int prot = PROT_NONE;
+-#if defined(__linux__) && defined(_SC_PAGESIZE)
+-  long pagesize = sysconf(_SC_PAGESIZE);
+-  if(pagesize != 4096) {
+-    PRINT("Detected an Android Binary incompatible pagesize of %lld bytes, usually android has a fixed pagesize of 4096", (long long)pagesize);
+-    INFO("Allocating a big RWX segment and copying the elf manually into memory");
+-    prot = PROT_READ | PROT_WRITE | PROT_EXEC;
++  const size_t ps = runtime_page_size();
++  if (align < ps) {
++    align = ps;
+   }
+-#endif
++  int prot = rwx_fallback ? (PROT_READ | PROT_WRITE | PROT_EXEC) : PROT_NONE;
+ 
+   int mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS;
+-  if (align == PAGE_SIZE) {
++  if (align == ps) {
+     void* mmap_ptr = mmap(nullptr, size, prot, mmap_flags, -1, 0);
+     if (mmap_ptr == MAP_FAILED) {
+       return nullptr;
+@@ -583,7 +684,7 @@ static void* ReserveAligned(size_t size, size_t align) {
+ 
+   // Allocate enough space so that the end of the desired region aligned up is still inside the
+   // mapping.
+-  size_t mmap_size = align_up(size, align) + align - PAGE_SIZE;
++  size_t mmap_size = align_up(size, align) + align - ps;
+   uint8_t* mmap_ptr =
+       reinterpret_cast<uint8_t*>(mmap(nullptr, mmap_size, prot, mmap_flags, -1, 0));
+   if (mmap_ptr == MAP_FAILED) {
+@@ -591,14 +692,14 @@ static void* ReserveAligned(size_t size, size_t align) {
+   }
+ 
+   uint8_t* first = align_up(mmap_ptr, align);
+-  uint8_t* last = align_down(mmap_ptr + mmap_size, align) - size;
+-
+-  // arc4random* is not available in first stage init because /dev/urandom hasn't yet been
+-  // created. Don't randomize then.
+-  size_t n = 0;//is_first_stage_init() ? 0 : arc4random_uniform((last - first) / PAGE_SIZE + 1);
+-  uint8_t* start = first + n * PAGE_SIZE;
+-  munmap(mmap_ptr, start - mmap_ptr);
+-  munmap(start + size, mmap_ptr + mmap_size - (start + size));
++  uint8_t* start = first;
++  if (start > mmap_ptr) {
++    munmap(mmap_ptr, start - mmap_ptr);
++  }
++  size_t tail = (mmap_ptr + mmap_size) - (start + size);
++  if (tail > 0) {
++    munmap(start + size, tail);
++  }
+   return start;
+ #endif
+ }
+@@ -615,6 +716,16 @@ bool ElfReader::ReserveAddressSpace(address_space_params* address_space) {
+     return false;
+   }
+ 
++  const size_t ps = runtime_page_size();
++  use_rwx_copy_fallback_ = false;
++#if defined(__linux__) && defined(_SC_PAGESIZE)
++  if (ps != PAGE_SIZE && !CanMmapSegmentsDirectly(ps)) {
++    use_rwx_copy_fallback_ = true;
++    PRINT("ELF \"%s\" is incompatible with direct %zu-byte page mapping; falling back to RWX copy",
++          name_.c_str(), ps);
++  }
++#endif
++
+   uint8_t* addr = reinterpret_cast<uint8_t*>(min_vaddr);
+   void* start;
+ 
+@@ -624,7 +735,10 @@ bool ElfReader::ReserveAddressSpace(address_space_params* address_space) {
+              load_size_ - address_space->reserved_size, load_size_, name_.c_str());
+       return false;
+     }
+-    start = ReserveAligned(load_size_, kLibraryAlignment);
++    size_t align = (load_size_ >= kLargeElfAlignment && !use_rwx_copy_fallback_)
++                       ? kLargeElfAlignment
++                       : (kLibraryAlignment > ps ? kLibraryAlignment : ps);
++    start = ReserveAligned(load_size_, align, use_rwx_copy_fallback_);
+     if (start == nullptr) {
+       DL_ERR("couldn't reserve %zd bytes of address space for \"%s\"", load_size_, name_.c_str());
+       return false;
+@@ -632,6 +746,14 @@ bool ElfReader::ReserveAddressSpace(address_space_params* address_space) {
+   } else {
+     start = address_space->start_addr;
+     mapped_by_caller_ = true;
++    if (use_rwx_copy_fallback_) {
++      if ((reinterpret_cast<uintptr_t>(start) & (ps - 1)) != 0 ||
++          mprotect(start, load_size_, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
++        DL_ERR("couldn't mark caller-reserved space RWX for \"%s\": %s",
++               name_.c_str(), strerror(errno));
++        return false;
++      }
++    }
+ 
+     // Update the reserved address space to subtract the space used by this library.
+     address_space->start_addr = reinterpret_cast<uint8_t*>(address_space->start_addr) + load_size_;
+@@ -776,36 +898,51 @@ bool ElfReader::LoadSegments() {
+     INFO("[LoadedSegement] %s %zd @ %p file_length=%lld seg_start=%p seg_end=%p load_bias_=%p", name_.c_str(), i, seg_addr, file_length, seg_start, seg_end, load_bias_);
+ #else
+ #if defined(__linux__) && defined(_SC_PAGESIZE)
+-    if(sysconf(_SC_PAGESIZE) != 4096) {
++    if (use_rwx_copy_fallback_) {
+       void* seg_addr = reinterpret_cast<void*>(seg_page_start);
+ 
+-      if (file_length != 0) {
+-        auto seekoffset = lseek(fd_, file_offset_ + file_page_start, SEEK_SET);
+-        if(seekoffset != (file_offset_ + file_page_start)) {
+-          DL_ERR("couldn't lseek \"%s\" segment %zd: %s, (file_offset_ + file_page_start)=%lld, seekoffset=%lld", name_.c_str(), i, strerror(errno), (long long)(file_offset_ + file_page_start), (long long)seekoffset);
+-          return false;
+-        }
+-
+-        auto remainingBytes = file_length;
+-        auto dest = (unsigned char*)seg_addr;
+-        unsigned char buffer[4096];
+-        while(remainingBytes > 0) {
+-          auto expectedreadsize = remainingBytes < 4096 ? remainingBytes : 4096;
+-          auto readsize = read(fd_, buffer, expectedreadsize);
+-          if(readsize != expectedreadsize) {
+-            DL_ERR("couldn't read \"%s\" segment %zd: %s, expectedreadsize=%lld, readsize=%lld, remainingBytes=%lld, file_length=%lld", name_.c_str(), i, strerror(errno), (long long)expectedreadsize, (long long)readsize, (long long)remainingBytes, (long long)file_length);
++      if (phdr->p_filesz != 0 && file_length != 0) {
++        size_t remaining = file_length;
++        off64_t off = file_offset_ + static_cast<off64_t>(file_page_start);
++        unsigned char* dest = static_cast<unsigned char*>(seg_addr);
++        while (remaining > 0) {
++          ssize_t n = TEMP_FAILURE_RETRY(pread64(fd_, dest, remaining, off));
++          if (n <= 0) {
++            DL_ERR("couldn't read \"%s\" segment %zd: %s, remaining=%zu, file_length=%zu",
++                   name_.c_str(), i, n < 0 ? strerror(errno) : "unexpected EOF",
++                   remaining, static_cast<size_t>(file_length));
+             return false;
+           }
+-          memcpy(dest, buffer, readsize);
+-          dest += readsize;
+-          remainingBytes -= readsize;
++          dest += n;
++          off += n;
++          remaining -= static_cast<size_t>(n);
+         }
+       }
+-      INFO("[LoadedSegement] %s %zd @ %p file_length=%lld seg_start=%p seg_end=%p load_bias_=%p", name_.c_str(), i, seg_addr, file_length, seg_start, seg_end, load_bias_);
++      if ((prot & PROT_EXEC) != 0 && seg_page_end > seg_page_start) {
++        __builtin___clear_cache(reinterpret_cast<char*>(seg_page_start),
++                                reinterpret_cast<char*>(seg_page_end));
++      }
++      INFO("[LoadedSegment fallback] %s %zd @ %p file_length=%zu seg_start=%p seg_end=%p load_bias_=%p",
++           name_.c_str(), i, seg_addr, static_cast<size_t>(file_length),
++           reinterpret_cast<void*>(seg_start), reinterpret_cast<void*>(seg_end),
++           reinterpret_cast<void*>(load_bias_));
+       continue;
+     }
+ #endif
+-    if (file_length != 0) {
++    const size_t ps = runtime_page_size();
++    seg_page_start = rt_page_start(seg_start, ps);
++    seg_page_end   = rt_page_end(seg_end, ps);
++
++    size_t direct_file_length = 0;
++    off64_t abs_file_page_start = 0;
++    if (phdr->p_filesz != 0 || rt_page_offset(seg_start, ps) != 0) {
++      off64_t abs_file_start = file_offset_ + static_cast<off64_t>(file_start);
++      off64_t abs_file_end   = abs_file_start + static_cast<off64_t>(phdr->p_filesz);
++      abs_file_page_start = abs_file_start & ~static_cast<off64_t>(ps - 1);
++      direct_file_length = static_cast<size_t>(abs_file_end - abs_file_page_start);
++    }
++
++    if (direct_file_length != 0) {
+ #if 0
+       if ((prot & (PROT_EXEC | PROT_WRITE)) == (PROT_EXEC | PROT_WRITE)) {
+         // W + E PT_LOAD segments are not allowed in O.
+@@ -835,11 +972,11 @@ bool ElfReader::LoadSegments() {
+       // this segment -- the read+exec one -- is never written to after this
+       // mmap and does not need the write bit at any point, including here.
+       void* seg_addr = mmap64(reinterpret_cast<void*>(seg_page_start),
+-                            file_length,
++                            direct_file_length,
+                             prot,
+                             MAP_FIXED|MAP_PRIVATE,
+                             fd_,
+-                            file_offset_ + file_page_start);
++                            abs_file_page_start);
+       if (seg_addr == MAP_FAILED) {
+         DL_ERR("couldn't map \"%s\" segment %zd: %s", name_.c_str(), i, strerror(errno));
+         return false;
+@@ -863,11 +1000,11 @@ bool ElfReader::LoadSegments() {
+ 
+     // if the segment is writable, and does not end on a page boundary,
+     // zero-fill it until the page limit.
+-    if ((phdr->p_flags & PF_W) != 0 && PAGE_OFFSET(seg_file_end) > 0) {
+-      memset(reinterpret_cast<void*>(seg_file_end), 0, PAGE_SIZE - PAGE_OFFSET(seg_file_end));
++    if ((phdr->p_flags & PF_W) != 0 && rt_page_offset(seg_file_end, ps) > 0) {
++      memset(reinterpret_cast<void*>(seg_file_end), 0, ps - rt_page_offset(seg_file_end, ps));
+     }
+ 
+-    seg_file_end = PAGE_END(seg_file_end);
++    seg_file_end = rt_page_end(seg_file_end, ps);
+ 
+     // seg_file_end is now the first page address after the file
+     // content. If seg_end is larger, we need to zero anything
+@@ -889,7 +1026,7 @@ bool ElfReader::LoadSegments() {
+         return false;
+       }
+ 
+-      
++
+     }
+     #endif
+   }
+diff --git a/linker/linker_phdr.h b/linker/linker_phdr.h
+index 86e95ff..b9dabc7 100644
+--- a/linker/linker_phdr.h
++++ b/linker/linker_phdr.h
+@@ -69,6 +69,9 @@ class ElfReader {
+   bool FindPhdr();
+   bool CheckPhdr(ElfW(Addr));
+   bool CheckFileRange(ElfW(Addr) offset, size_t size, size_t alignment);
++  // Cordial, patches/0009: true when all PT_LOAD segments can be mmap'd
++  // directly at the host's runtime page size without overlapping pages.
++  bool CanMmapSegmentsDirectly(size_t pagesize) const;
+ 
+   bool did_read_;
+   bool did_load_;
+@@ -106,6 +109,9 @@ class ElfReader {
+ 
+   // Is map owned by the caller
+   bool mapped_by_caller_;
++  // Cordial, patches/0009: true only when host page size != 4 KiB and the ELF
++  // layout is incompatible with direct mmap at the host's runtime page size.
++  bool use_rwx_copy_fallback_;
+ };
+ 
+ size_t phdr_table_get_load_size(const ElfW(Phdr)* phdr_table, size_t phdr_count,

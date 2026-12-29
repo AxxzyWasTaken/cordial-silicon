@@ -59,7 +59,6 @@ extern "C" {
     fn getenv(name: *const c_char) -> *mut c_char;
     fn sysconf(name: c_int) -> c_long;
     fn getauxval(kind: c_ulong) -> c_ulong;
-    fn prctl(option: c_int, ...) -> c_int;
     fn syscall(num: c_long, ...) -> c_long;
 }
 
@@ -115,8 +114,7 @@ extern "C" fn t_getauxval(kind: c_ulong) -> c_ulong {
 }
 
 extern "C" fn t_prctl(option: c_int, a: u64, b: u64, c: u64, d: u64) -> c_int {
-    // SAFETY: forwarding the caller's own arguments.
-    let rc = unsafe { prctl(option, a, b, c, d) };
+    let rc = super::memory::bionic_prctl(option, a as _, b as _, c as _, d as _);
     log(format_args!("prctl({option}, {a:#x}, ...) = {rc}"));
     rc
 }
