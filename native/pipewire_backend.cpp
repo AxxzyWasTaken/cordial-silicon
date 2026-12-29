@@ -1080,7 +1080,10 @@ struct CallbackStream::Impl {
     std::atomic<bool> negotiated{false};
 
     std::atomic<bool> running{false};
-    std::atomic<uint32_t> burst{0};
+    /// First-cycle negotiated burst, set once and kept stable for the life of
+    /// the stream so `AAudioStream_getFramesPerBurst()` never drifts if
+    /// PipeWire raises the quantum on a hot-switch (e.g. speakers -> AirPods).
+    std::atomic<uint32_t> initial_burst{0};
     std::atomic<uint64_t> silence{0};
 
     static void on_process(void* data) { static_cast<Impl*>(data)->process(); }
@@ -1104,32 +1107,43 @@ struct CallbackStream::Impl {
         if (b->requested != 0 && b->requested < frames) {
             frames = static_cast<uint32_t>(b->requested);
         }
-        // One signal per stream, on the first cycle only, so that `open` can
-        // stop waiting the moment there is a measured burst size to report.
-        // `param_changed` signals for the format; nothing else would signal
-        // for this, and without it `open` sits out a full second of
-        // `thread_loop_timed_wait` on every stream it brings up. The
-        // realtime rule this bends is bent exactly once and never on a cycle
-        // that is producing audio.
-        if (burst.exchange(frames, std::memory_order_relaxed) == 0 && session) {
-            g_lib.thread_loop_signal(session->loop, false);
+        // Record the initial burst once on the first non-zero cycle and signal
+        // `open` so it stops waiting immediately. Subsequent cycles keep this
+        // value unchanged so FMOD's negotiated burst never drifts; if PipeWire
+        // later delivers a larger quantum, `fill_chunked` slices it to
+        // `initial_burst`.
+        uint32_t max_chunk = initial_burst.load(std::memory_order_relaxed);
+        if (max_chunk == 0 && frames > 0) {
+            uint32_t expected = 0;
+            if (initial_burst.compare_exchange_strong(expected, frames,
+                                                      std::memory_order_release,
+                                                      std::memory_order_relaxed)) {
+                max_chunk = frames;
+                if (session) g_lib.thread_loop_signal(session->loop, false);
+            } else {
+                max_chunk = expected;
+            }
         }
 
-        bool filled = false;
         if (running.load(std::memory_order_relaxed) && fill != nullptr) {
-            filled = fill(dst, frames, user);
-            // The callback asking to stop is the AAudio contract's
-            // AAUDIO_CALLBACK_RESULT_STOP, not a fault: stop pulling, keep
-            // the node connected, and let the owner close it when it likes.
-            if (!filled) running.store(false, std::memory_order_relaxed);
-        } else if (running.load(std::memory_order_relaxed)) {
-            // Running with nothing to pull from. Cannot happen while `fill`
-            // is set before connect and never cleared, and counted rather
-            // than asserted so that a future change which breaks that shows
-            // up as a number instead of as silence nobody can explain.
-            silence.fetch_add(1, std::memory_order_relaxed);
+            if (!testing::fill_chunked(dst, frames, max_chunk, bpf, fill, user)) {
+                // The callback asking to stop is the AAudio contract's
+                // AAUDIO_CALLBACK_RESULT_STOP, not a fault: stop pulling, keep
+                // the node connected, and let the owner close it when it likes.
+                // `fill_chunked` already zero-filled the unwritten tail while
+                // preserving any earlier chunks filled in this cycle.
+                running.store(false, std::memory_order_relaxed);
+            }
+        } else {
+            if (running.load(std::memory_order_relaxed)) {
+                // Running with nothing to pull from. Cannot happen while `fill`
+                // is set before connect and never cleared, and counted rather
+                // than asserted so that a future change which breaks that shows
+                // up as a number instead of as silence nobody can explain.
+                silence.fetch_add(1, std::memory_order_relaxed);
+            }
+            std::memset(dst, 0, static_cast<size_t>(frames) * bpf);
         }
-        if (!filled) std::memset(dst, 0, static_cast<size_t>(frames) * bpf);
 
         buf->datas[0].chunk->offset = 0;
         buf->datas[0].chunk->stride = static_cast<int32_t>(bpf);
@@ -1243,7 +1257,7 @@ bool CallbackStream::open(uint32_t sample_bits, bool is_float, const char* node_
     impl_->fill = cb;
     impl_->user = user;
     impl_->negotiated.store(false, std::memory_order_relaxed);
-    impl_->burst.store(0, std::memory_order_relaxed);
+    impl_->initial_burst.store(0, std::memory_order_relaxed);
 
     static std::atomic<uint32_t> next_id{0};
     char name[64];
@@ -1326,24 +1340,24 @@ bool CallbackStream::open(uint32_t sample_bits, bool is_float, const char* node_
     // is not one worth making the engine wait on.
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while ((!impl_->negotiated.load(std::memory_order_acquire) ||
-            impl_->burst.load(std::memory_order_relaxed) == 0) &&
+            impl_->initial_burst.load(std::memory_order_acquire) == 0) &&
            std::chrono::steady_clock::now() < deadline) {
         if (g_lib.thread_loop_timed_wait(session->loop, 1) != 0 &&
             impl_->negotiated.load(std::memory_order_acquire) &&
-            impl_->burst.load(std::memory_order_relaxed) != 0) {
+            impl_->initial_burst.load(std::memory_order_acquire) != 0) {
             break;
         }
     }
 
     const bool ready = impl_->negotiated.load(std::memory_order_acquire) &&
-                       impl_->burst.load(std::memory_order_relaxed) != 0;
+                       impl_->initial_burst.load(std::memory_order_acquire) != 0;
     if (!ready) {
         std::fprintf(stderr,
             "E/Cordial-AAudio          PipeWire did not negotiate a format and turn a cycle "
             "within 3s (format %s, first cycle %s); refusing the stream rather than "
             "reporting a rate nobody agreed to.\n",
             impl_->negotiated.load(std::memory_order_acquire) ? "yes" : "no",
-            impl_->burst.load(std::memory_order_relaxed) != 0 ? "yes" : "no");
+            impl_->initial_burst.load(std::memory_order_acquire) != 0 ? "yes" : "no");
         g_lib.stream_destroy(impl_->stream);
         impl_->stream = nullptr;
         g_lib.thread_loop_unlock(session->loop);
@@ -1398,7 +1412,7 @@ uint32_t CallbackStream::channels() const { return impl_ ? impl_->channels : 0; 
 uint32_t CallbackStream::sample_bits() const { return impl_ ? impl_->sample_bits : 0; }
 bool CallbackStream::sample_is_float() const { return impl_ && impl_->is_float; }
 uint32_t CallbackStream::burst_frames() const {
-    return impl_ ? impl_->burst.load(std::memory_order_relaxed) : 0;
+    return impl_ ? impl_->initial_burst.load(std::memory_order_acquire) : 0;
 }
 uint64_t CallbackStream::silence_cycles() const {
     return impl_ ? impl_->silence.load(std::memory_order_relaxed) : 0;
@@ -2023,6 +2037,34 @@ PlaybackStream::QueueState PlaybackStream::state() const { return {0, 0}; }
 } // namespace cordial::audio
 
 #endif // CORDIAL_HAVE_PIPEWIRE
+
+namespace cordial::audio::testing {
+
+bool fill_chunked(uint8_t* dst, uint32_t total_frames, uint32_t max_chunk,
+                  uint32_t bytes_per_frame, OutputStream::FillCallback fill, void* user) {
+    if (total_frames == 0) return true;
+    if (!dst || bytes_per_frame == 0) return false;
+    if (!fill) {
+        std::memset(dst, 0, static_cast<size_t>(total_frames) * bytes_per_frame);
+        return false;
+    }
+
+    const uint32_t step = max_chunk != 0 ? max_chunk : total_frames;
+    uint32_t offset = 0;
+    while (offset < total_frames) {
+        const uint32_t remaining = total_frames - offset;
+        const uint32_t chunk = remaining < step ? remaining : step;
+        uint8_t* chunk_dst = dst + static_cast<size_t>(offset) * bytes_per_frame;
+        if (!fill(chunk_dst, chunk, user)) {
+            std::memset(chunk_dst, 0, static_cast<size_t>(remaining) * bytes_per_frame);
+            return false;
+        }
+        offset += chunk;
+    }
+    return true;
+}
+
+} // namespace cordial::audio::testing
 
 // ------------------------------------------------------- the output device
 //

@@ -455,8 +455,10 @@ public:
     /// Bits per sample of the negotiated format, and whether it is float.
     uint32_t sample_bits() const override;
     bool sample_is_float() const override;
-    /// Frames PipeWire asked for on the most recent cycle — the graph
-    /// quantum, and the only truthful answer to `getFramesPerBurst`.
+    /// Frames PipeWire asked for on the first cycle — the negotiated burst
+    /// reported by `AAudioStream_getFramesPerBurst`, kept stable for the life
+    /// of the stream even if PipeWire later raises the quantum on a sink
+    /// switch.
     uint32_t burst_frames() const override;
 
     /// Cycles that had to be filled with silence while the stream was
@@ -648,6 +650,26 @@ std::string choose_input_target(const std::string& requested,
 /// and `pw_stream` objects that only exist with a live stream connected.
 uint32_t fill_pcm(std::deque<PendingBuffer>& pending, uint8_t* dst, uint32_t want,
                    std::vector<void*>& drained_contexts);
+
+/// Drives `fill` in sequential chunks of at most `max_chunk` frames until
+/// `total_frames` frames have been written into `dst`, advancing `dst` by
+/// `chunk * bytes_per_frame` per call.
+///
+/// PipeWire can increase a stream's quantum mid-playback (e.g. hot-switching
+/// from speakers at 512/1024 frames to a Bluetooth sink at 2048), while
+/// AAudio/FMOD sizes its internal mix buffers once against the initial
+/// `getFramesPerBurst()` value. Slicing oversized cycles to `max_chunk` keeps
+/// every callback within the burst size the engine negotiated.
+///
+/// If `fill` returns false (`AAUDIO_CALLBACK_RESULT_STOP`) on any chunk,
+/// iteration stops immediately, only the unwritten tail starting at the
+/// stopped chunk (`(total_frames - filled_frames) * bytes_per_frame`) is
+/// zero-filled so no stale PipeWire buffer bytes leak out while preserving
+/// earlier chunks, and this function returns false.
+///
+/// If `max_chunk == 0`, falls back to a single call of `total_frames`.
+bool fill_chunked(uint8_t* dst, uint32_t total_frames, uint32_t max_chunk,
+                  uint32_t bytes_per_frame, OutputStream::FillCallback fill, void* user);
 
 } // namespace testing
 

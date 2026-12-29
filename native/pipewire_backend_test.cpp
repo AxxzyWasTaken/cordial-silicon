@@ -16,6 +16,7 @@
 
 #include "pipewire_backend.h"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -23,6 +24,7 @@
 #include <cstring>
 
 using cordial::audio::testing::choose_output_target;
+using cordial::audio::testing::fill_chunked;
 using cordial::audio::testing::fill_pcm;
 using cordial::audio::testing::PendingBuffer;
 
@@ -469,6 +471,116 @@ void choosing_a_microphone_opens_no_microphone() {
     std::printf("ok: choosing_a_microphone_opens_no_microphone\n");
 }
 
+// ------------------------------------------------------ CallbackStream chunking
+//
+// When PipeWire hot-switches sinks mid-game (e.g. speakers at 512/1024 frames
+// to Bluetooth AirPods at 2048), the callback cycle can ask for more frames
+// than the initial burst FMOD sized its mix buffers against. `fill_chunked`
+// slices oversized cycles into sequential `<= max_chunk` calls and zero-fills
+// only the unwritten tail if the callback returns STOP partway through.
+
+struct ChunkedFillRecorder {
+    uint8_t* base = nullptr;
+    uint32_t bytes_per_frame = 0;
+    int stop_on_call = -1; // 0-based call index that returns false; -1 = never stop
+    std::vector<size_t> offsets;
+    std::vector<uint32_t> frame_counts;
+
+    static bool callback(void* dst, uint32_t frames, void* user) {
+        auto* rec = static_cast<ChunkedFillRecorder*>(user);
+        const int call_idx = static_cast<int>(rec->frame_counts.size());
+        const size_t byte_offset = static_cast<size_t>(static_cast<uint8_t*>(dst) - rec->base);
+        rec->offsets.push_back(byte_offset);
+        rec->frame_counts.push_back(frames);
+        if (call_idx == rec->stop_on_call) {
+            return false;
+        }
+        // Stamp each chunk with a distinct non-zero byte (call_idx + 1) so
+        // callers can verify exact offset placement and tail zeroing.
+        std::memset(dst, call_idx + 1, static_cast<size_t>(frames) * rec->bytes_per_frame);
+        return true;
+    }
+};
+
+void chunked_fill_single_chunk_when_frames_within_initial_burst() {
+    constexpr uint32_t bpf = 8; // F32 stereo
+    constexpr uint32_t frames = 1024;
+    std::vector<uint8_t> buf(frames * bpf, 0xAA);
+    ChunkedFillRecorder rec{buf.data(), bpf, -1, {}, {}};
+
+    assert(fill_chunked(buf.data(), frames, 1024, bpf, &ChunkedFillRecorder::callback, &rec));
+    assert((rec.frame_counts == std::vector<uint32_t>{1024}));
+    assert((rec.offsets == std::vector<size_t>{0}));
+    for (uint8_t b : buf) assert(b == 1);
+
+    // Smaller than initial_burst is also a single call.
+    std::fill(buf.begin(), buf.end(), 0xAA);
+    ChunkedFillRecorder rec_small{buf.data(), bpf, -1, {}, {}};
+    assert(fill_chunked(buf.data(), 512, 1024, bpf, &ChunkedFillRecorder::callback, &rec_small));
+    assert((rec_small.frame_counts == std::vector<uint32_t>{512}));
+    assert((rec_small.offsets == std::vector<size_t>{0}));
+    for (size_t i = 0; i < 512 * bpf; ++i) assert(buf[i] == 1);
+    std::printf("ok: chunked_fill_single_chunk_when_frames_within_initial_burst\n");
+}
+
+void chunked_fill_splits_quantum_jump_into_initial_burst_chunks() {
+    constexpr uint32_t bpf = 8; // F32 stereo
+    constexpr uint32_t initial_burst = 1024;
+    constexpr uint32_t live_frames = 2048;
+    std::vector<uint8_t> buf(live_frames * bpf, 0xAA);
+    ChunkedFillRecorder rec{buf.data(), bpf, -1, {}, {}};
+
+    assert(fill_chunked(buf.data(), live_frames, initial_burst, bpf,
+                        &ChunkedFillRecorder::callback, &rec));
+    assert((rec.frame_counts == std::vector<uint32_t>{1024, 1024}));
+    assert((rec.offsets == std::vector<size_t>{0, 1024 * bpf}));
+    for (size_t i = 0; i < 1024 * bpf; ++i) assert(buf[i] == 1);
+    for (size_t i = 1024 * bpf; i < 2048 * bpf; ++i) assert(buf[i] == 2);
+    std::printf("ok: chunked_fill_splits_quantum_jump_into_initial_burst_chunks\n");
+}
+
+void chunked_fill_handles_non_multiple_quantum_jump() {
+    constexpr uint32_t bpf = 8;
+    constexpr uint32_t initial_burst = 512;
+    constexpr uint32_t live_frames = 1440; // 512 + 512 + 416
+    std::vector<uint8_t> buf(live_frames * bpf, 0xAA);
+    ChunkedFillRecorder rec{buf.data(), bpf, -1, {}, {}};
+
+    assert(fill_chunked(buf.data(), live_frames, initial_burst, bpf,
+                        &ChunkedFillRecorder::callback, &rec));
+    assert((rec.frame_counts == std::vector<uint32_t>{512, 512, 416}));
+    assert((rec.offsets == std::vector<size_t>{0, 512 * bpf, 1024 * bpf}));
+    for (size_t i = 0; i < 512 * bpf; ++i) assert(buf[i] == 1);
+    for (size_t i = 512 * bpf; i < 1024 * bpf; ++i) assert(buf[i] == 2);
+    for (size_t i = 1024 * bpf; i < 1440 * bpf; ++i) assert(buf[i] == 3);
+    std::printf("ok: chunked_fill_handles_non_multiple_quantum_jump\n");
+}
+
+void chunked_fill_mid_cycle_stop_preserves_prior_chunks_and_zeroes_tail() {
+    constexpr uint32_t bpf = 8;
+    constexpr uint32_t initial_burst = 512;
+    constexpr uint32_t live_frames = 1440; // chunk 0: 512, chunk 1: 512 (STOP), chunk 2: skipped
+    std::vector<uint8_t> buf(live_frames * bpf, 0xAA);
+    ChunkedFillRecorder rec{buf.data(), bpf, /*stop_on_call=*/1, {}, {}};
+
+    assert(!fill_chunked(buf.data(), live_frames, initial_burst, bpf,
+                         &ChunkedFillRecorder::callback, &rec));
+    assert((rec.frame_counts == std::vector<uint32_t>{512, 512}));
+    assert((rec.offsets == std::vector<size_t>{0, 512 * bpf}));
+    // Chunk 0 preserved intact; unwritten tail (chunks 1 and 2) zero-filled.
+    for (size_t i = 0; i < 512 * bpf; ++i) assert(buf[i] == 1);
+    for (size_t i = 512 * bpf; i < live_frames * bpf; ++i) assert(buf[i] == 0);
+
+    // Stop on the very first chunk zeroes the entire buffer and stops immediately.
+    std::fill(buf.begin(), buf.end(), 0xAA);
+    ChunkedFillRecorder rec_first{buf.data(), bpf, /*stop_on_call=*/0, {}, {}};
+    assert(!fill_chunked(buf.data(), live_frames, initial_burst, bpf,
+                         &ChunkedFillRecorder::callback, &rec_first));
+    assert((rec_first.frame_counts == std::vector<uint32_t>{512}));
+    for (uint8_t b : buf) assert(b == 0);
+    std::printf("ok: chunked_fill_mid_cycle_stop_preserves_prior_chunks_and_zeroes_tail\n");
+}
+
 } // namespace
 
 int main() {
@@ -498,6 +610,10 @@ int main() {
     a_slot_that_never_retries_keeps_its_first_failure();
     a_live_change_of_sink_is_seen_by_the_next_reader_and_says_what_it_could_not_do();
     choosing_a_microphone_opens_no_microphone();
+    chunked_fill_single_chunk_when_frames_within_initial_burst();
+    chunked_fill_splits_quantum_jump_into_initial_burst_chunks();
+    chunked_fill_handles_non_multiple_quantum_jump();
+    chunked_fill_mid_cycle_stop_preserves_prior_chunks_and_zeroes_tail();
     std::printf("all pipewire_backend checks passed\n");
     return 0;
 }
