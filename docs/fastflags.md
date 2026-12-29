@@ -89,7 +89,7 @@ Flags come from several sources and each owns its own file. From lowest preceden
 | Layer | Source | Notes |
 |---|---|---|
 | Roblox's settings | The client-settings document from Roblox | The base everything else is merged into. |
-| Cordial's default | Built in | Only `FFlagUserLaunchedWithBloxstrap`, see the table below. |
+| Cordial's default | Built in | `FFlagUserLaunchedWithBloxstrap`, 4x MSAA, mimalloc defaults, and AArch64 Luau native JIT (`FFlagLuauCodegen`, `FFlagDebugLuauCodegenAll`), see the table below. |
 | Graphics optimisation | **Settings → General → Graphics** | The "more cores" and "fewer cores" choices set thread-count flags. Balanced sets none. |
 | Plugins | `<plugin>/flags.json`, alphabetical | A plugin switched off contributes nothing. |
 | Graphics quality | **Settings → General → Graphics** | Low, Medium and Max set a preset of render-quality flags. High sets none. |
@@ -114,13 +114,15 @@ Besides Roblox's own flags, these names mean something to Cordial. The `Cordial`
 | Name | Values | What it does |
 |---|---|---|
 | `FFlagUserLaunchedWithBloxstrap` | `True` (default) | Tells games the launcher speaks BloxstrapRPC, which Discord presence needs. Set `"False"` to retract the claim; games can then tell they are not under a launcher that implements it. It is not an engine flag. That a game then answers yes is `INFERRED`. |
+| `FFlagLuauCodegen` | `True` (AArch64 default) | Enables Roblox's ARM64 Luau native JIT compiler on AArch64 hosts. Sits in the lowest-precedence built-in layer, so setting `"False"` in `flags.json` disables it. |
+| `FFlagDebugLuauCodegenAll` | `True` (AArch64 default) | Compiles eligible Luau scripts with the ARM64 native JIT on AArch64 without requiring per-script `--!native` annotations. Set `"False"` in `flags.json` to limit JIT compilation to annotated scripts. |
 | `DFIntTaskSchedulerTargetFps` | whole number | The engine's own frame target. **Settings → General → Graphics → Frame rate limit** sets it for you. |
 | `CordialFrameRateLimit` | `display`, or a number of fps | The Frame rate limit row, as a key a plugin can set. The row beats a plugin; your `flags.json` beats the row. |
 | `CordialPresentMode` | `off`, `auto`, `mailbox`, `immediate`, `uncapped`, `fifo`, `fifo-relaxed` | Vulkan present mode. The **Frame pacing** row sets it. A mode the driver does not offer leaves the engine's own choice. |
 | `CordialGraphicsBackend` | `automatic`, `vulkan`, `gles` | Which graphics backend to offer the engine. The **Graphics** row beats a plugin's request. |
 | `CordialDeviceProfile` | `pc-windows-11`, `roblox-app`, `android-tablet`, `meta-quest` | Which device Cordial says it is. **Has no effect from `flags.json` today**; the Graphics optimisation row sets it, through `CORDIAL_DEVICE_PROFILE`. `INFERRED` from reading the code: nothing outside the flag module calls the reader. |
 
-Graphics optimisation sets these flags, sized to your physical core count:
+Graphics optimisation sets these flags, sized to your performance-core (P-core) count on heterogeneous big.LITTLE / Apple Silicon CPUs (detected from `/sys/devices/system/cpu/` via `cpu_capacity`, falling back to `cpufreq/cpuinfo_max_freq` — e.g. 10 on a 10P+4E Apple M4 Max instead of 14 so TaskScheduler workers do not spill onto efficiency cores), and falling back cleanly to physical core count on homogeneous CPUs:
 
 <details>
 <summary>What the more-cores and fewer-cores choices set</summary>
@@ -130,10 +132,10 @@ Graphics optimisation sets these flags, sized to your physical core count:
 | Flag | Value |
 |---|---|
 | `FIntTaskSchedulerThreadMin` | `0` |
-| `FIntTaskSchedulerAsyncTasksMinimumThreadCount` | physical cores, at most 3 |
-| `FIntTaskSchedulerAutoThreadLimit` | physical cores |
-| `FIntSmoothClusterTaskQueueMaxParallelTasks` | physical cores |
-| `FIntOcclusionWorkerThreadCount` | half the physical cores, rounded up |
+| `FIntTaskSchedulerAsyncTasksMinimumThreadCount` | performance cores (or physical cores on homogeneous CPUs), at most 3 |
+| `FIntTaskSchedulerAutoThreadLimit` | performance cores (or physical cores on homogeneous CPUs) |
+| `FIntSmoothClusterTaskQueueMaxParallelTasks` | performance cores (or physical cores on homogeneous CPUs) |
+| `FIntOcclusionWorkerThreadCount` | half the performance cores (or physical cores), rounded up |
 | `FFlagMovePrerenderV2` | `True` |
 | `FFlagGcInParallelWithRenderPrepare3` | `True` |
 | `DFIntSimMidPhaseContactPipelineBatchSize` | `128` |

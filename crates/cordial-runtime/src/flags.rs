@@ -497,6 +497,14 @@ fn data_dir() -> PathBuf {
 const BUILTIN: &[(&str, &str)] =
     &[("FFlagUserLaunchedWithBloxstrap", "True"), ("FIntDebugForceMSAASamples", "4")];
 
+/// AArch64-only built-in defaults: enable the Luau ARM64 native JIT across
+/// scripts. Kept in `Source::Builtin` (lowest precedence) so plugins or the
+/// user's `flags.json` can override either flag to `"False"`.
+const AARCH64_BUILTIN: &[(&str, &str)] = &[
+    ("FFlagLuauCodegen", "True"),
+    ("FFlagDebugLuauCodegenAll", "True"),
+];
+
 /// How hard to push the engine's own worker pools, as a choice rather than a
 /// default.
 ///
@@ -638,15 +646,27 @@ pub fn performance() -> Performance {
 /// this codebase keeps finding in its own settings pages, one layer down.
 fn performance_layer() -> Layer {
     let mode = performance();
+    let cores = performance_cores();
+    let phys = physical_cores();
     let values: BTreeMap<String, String> =
-        performance_flags(mode, physical_cores()).into_iter().collect();
+        performance_flags(mode, cores).into_iter().collect();
     if !values.is_empty() {
-        println!(
-            "  flags: performance mode {} sets {} flag(s) for {} physical core(s)",
-            mode.label(),
-            values.len(),
-            physical_cores()
-        );
+        if cores < phys {
+            println!(
+                "  flags: performance mode {} sets {} flag(s) for {} performance core(s) ({} physical total)",
+                mode.label(),
+                values.len(),
+                cores,
+                phys
+            );
+        } else {
+            println!(
+                "  flags: performance mode {} sets {} flag(s) for {} physical core(s)",
+                mode.label(),
+                values.len(),
+                cores
+            );
+        }
     }
     Layer { source: Source::Performance, values }
 }
@@ -856,15 +876,40 @@ fn is_cpu_dir_name(name: &std::ffi::OsStr) -> bool {
     !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn count_physical_cores_in(cpu_root: &Path) -> Option<usize> {
-    #[derive(PartialEq, Eq, PartialOrd, Ord)]
-    enum CoreKey {
-        CpusList(String),
-        Tuple(String, String, String),
-    }
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum CoreKey {
+    CpusList(String),
+    Tuple(String, String, String),
+}
 
+#[derive(Default)]
+struct CoreMetrics {
+    capacity: Option<u64>,
+    max_freq: Option<u64>,
+}
+
+/// Minimum fraction (in percent) of the fastest core's `cpu_capacity` or
+/// `cpufreq/cpuinfo_max_freq` for a physical core to be counted in the
+/// highest-performance tier.
+///
+/// Leaves headroom for minor per-core turbo binning (e.g. Intel favored P-cores
+/// or AMD dual-CCD boost skew, typically within ~3-9% of peak) while cleanly
+/// excluding efficiency cores on Apple Silicon (~45-70% of P-cores) and hybrid
+/// x86 / ARM big.LITTLE SoCs (<= 80% of P-cores).
+const PERFORMANCE_TIER_MIN_PERCENT: u64 = 85;
+
+fn read_positive_u64(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&v| v > 0)
+}
+
+fn collect_physical_cores_in(cpu_root: &Path) -> Option<BTreeMap<CoreKey, CoreMetrics>> {
     let dir = std::fs::read_dir(cpu_root).ok()?;
-    let mut seen = std::collections::BTreeSet::new();
+    let mut cores: BTreeMap<CoreKey, CoreMetrics> = BTreeMap::new();
     for entry in dir.flatten() {
         if !is_cpu_dir_name(&entry.file_name()) {
             continue;
@@ -886,18 +931,75 @@ fn count_physical_cores_in(cpu_root: &Path) -> Option<usize> {
         // every SMT sibling to the same canonical CPU list while keeping cores
         // in separate ARM64 clusters distinct even when `core_id` restarts at
         // 0 per cluster (as on multi-cluster Apple Silicon).
-        if let Some(list) =
+        let key = if let Some(list) =
             read_trimmed("core_cpus_list").or_else(|| read_trimmed("thread_siblings_list"))
         {
-            seen.insert(CoreKey::CpusList(list));
+            CoreKey::CpusList(list)
         } else if let (Some(pkg), Some(core)) =
             (read_trimmed("physical_package_id"), read_trimmed("core_id"))
         {
             let cluster = read_trimmed("cluster_id").unwrap_or_default();
-            seen.insert(CoreKey::Tuple(pkg, cluster, core));
+            CoreKey::Tuple(pkg, cluster, core)
+        } else {
+            continue;
+        };
+
+        let cap = read_positive_u64(&cpu_path.join("cpu_capacity"));
+        let max_freq = read_positive_u64(&cpu_path.join("cpufreq/cpuinfo_max_freq"));
+        let metrics = cores.entry(key).or_default();
+        if let Some(c) = cap {
+            metrics.capacity = Some(metrics.capacity.map_or(c, |prev| prev.max(c)));
+        }
+        if let Some(f) = max_freq {
+            metrics.max_freq = Some(metrics.max_freq.map_or(f, |prev| prev.max(f)));
         }
     }
-    if seen.is_empty() { None } else { Some(seen.len()) }
+    if cores.is_empty() { None } else { Some(cores) }
+}
+
+fn count_top_tier(values: &[u64]) -> Option<usize> {
+    let &max_val = values.iter().max()?;
+    let threshold = u128::from(max_val) * u128::from(PERFORMANCE_TIER_MIN_PERCENT);
+    let top = values.iter().filter(|&&v| u128::from(v) * 100 >= threshold).count();
+    Some(top)
+}
+
+fn count_physical_cores_in(cpu_root: &Path) -> Option<usize> {
+    collect_physical_cores_in(cpu_root).map(|cores| cores.len())
+}
+
+/// Count physical performance cores (P-cores) on heterogeneous big.LITTLE /
+/// Apple Silicon topologies, falling back cleanly to total physical cores on
+/// homogeneous CPUs or when per-core capacity/frequency data is unavailable.
+///
+/// Prefers `cpu_capacity` when every physical core reports it and it
+/// distinguishes an efficiency tier (as on ARM64 / Apple Silicon). Otherwise
+/// falls back to `cpufreq/cpuinfo_max_freq` (which distinguishes P-cores from
+/// E-cores on hybrid x86 parts where `cpu_capacity` is absent or uniform 1024),
+/// and finally to the full physical core count.
+fn count_performance_cores_in(cpu_root: &Path) -> Option<usize> {
+    let cores = collect_physical_cores_in(cpu_root)?;
+    let total = cores.len();
+
+    let capacities: Vec<u64> = cores.values().filter_map(|m| m.capacity).collect();
+    if capacities.len() == total {
+        if let Some(top) = count_top_tier(&capacities) {
+            if top > 0 && top < total {
+                return Some(top);
+            }
+        }
+    }
+
+    let freqs: Vec<u64> = cores.values().filter_map(|m| m.max_freq).collect();
+    if freqs.len() == total {
+        if let Some(top) = count_top_tier(&freqs) {
+            if top > 0 && top < total {
+                return Some(top);
+            }
+        }
+    }
+
+    Some(total)
 }
 
 /// Physical cores, counted from the kernel's own topology.
@@ -920,6 +1022,21 @@ pub fn physical_cores() -> usize {
     }
 }
 
+/// Performance cores (P-cores) available for engine worker pools.
+///
+/// On heterogeneous big.LITTLE / Apple Silicon CPUs (such as a 10P+4E M4 Max),
+/// counts only the highest-performance tier so TaskScheduler workers do not
+/// oversubscribe or spill onto slower efficiency cores. Falls back cleanly to
+/// [`physical_cores`] on homogeneous CPUs and clamps to the process's effective
+/// runnable parallelism.
+pub fn performance_cores() -> usize {
+    let available = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    match count_performance_cores_in(Path::new("/sys/devices/system/cpu")) {
+        Some(cores) => cores.min(available).max(1),
+        None => available,
+    }
+}
+
 /// Mimalloc FInt defaults paired with their corresponding `MIMALLOC_*`
 /// environment variables so an explicit user environment override (e.g.
 /// `flatpak override --env=MIMALLOC_PURGE_DELAY=0`) is mirrored into the
@@ -931,9 +1048,17 @@ const MIMALLOC_BUILTIN: &[(&str, &str, &str)] = &[
     ("FIntmi_option_eager_commit", "MIMALLOC_EAGER_COMMIT", "1"),
 ];
 
-fn builtin_layer_with_env(get_env: impl Fn(&str) -> Option<String>) -> Layer {
+fn builtin_layer_with_env_for_arch(
+    is_aarch64: bool,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Layer {
     let mut values: BTreeMap<String, String> =
         BUILTIN.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    if is_aarch64 {
+        for &(flag, val) in AARCH64_BUILTIN {
+            values.insert(flag.to_string(), val.to_string());
+        }
+    }
     for &(flag, env_key, default_val) in MIMALLOC_BUILTIN {
         let effective = get_env(env_key)
             .map(|s| s.trim().to_string())
@@ -942,6 +1067,10 @@ fn builtin_layer_with_env(get_env: impl Fn(&str) -> Option<String>) -> Layer {
         values.insert(flag.to_string(), effective);
     }
     Layer { source: Source::Builtin, values }
+}
+
+fn builtin_layer_with_env(get_env: impl Fn(&str) -> Option<String>) -> Layer {
+    builtin_layer_with_env_for_arch(cfg!(target_arch = "aarch64"), get_env)
 }
 
 fn builtin_layer() -> Layer {
@@ -1729,11 +1858,177 @@ mod performance_tests {
     }
 
     #[test]
+    fn aarch64_luau_codegen_defaults_are_set_and_user_overridable() {
+        let aarch64_builtin = super::builtin_layer_with_env_for_arch(true, |_| None);
+        assert_eq!(aarch64_builtin.source, super::Source::Builtin);
+        assert_eq!(
+            aarch64_builtin.values.get("FFlagLuauCodegen").map(String::as_str),
+            Some("True")
+        );
+        assert_eq!(
+            aarch64_builtin.values.get("FFlagDebugLuauCodegenAll").map(String::as_str),
+            Some("True")
+        );
+
+        let non_aarch64_builtin = super::builtin_layer_with_env_for_arch(false, |_| None);
+        assert!(!non_aarch64_builtin.values.contains_key("FFlagLuauCodegen"));
+        assert!(!non_aarch64_builtin.values.contains_key("FFlagDebugLuauCodegenAll"));
+
+        // Host builtin layer matches compile-time target architecture.
+        let host_builtin = super::builtin_layer_with_env(|_| None);
+        assert_eq!(
+            host_builtin.values.contains_key("FFlagLuauCodegen"),
+            cfg!(target_arch = "aarch64")
+        );
+        assert_eq!(
+            host_builtin.values.contains_key("FFlagDebugLuauCodegenAll"),
+            cfg!(target_arch = "aarch64")
+        );
+
+        // User flags.json must be able to disable either or both Luau JIT flags.
+        let mut user = std::collections::BTreeMap::new();
+        user.insert("FFlagLuauCodegen".to_string(), "False".to_string());
+        user.insert("FFlagDebugLuauCodegenAll".to_string(), "False".to_string());
+        let resolved = super::resolve(vec![
+            aarch64_builtin,
+            super::Layer { source: super::Source::User, values: user },
+        ]);
+        assert_eq!(resolved["FFlagLuauCodegen"].value, "False");
+        assert_eq!(resolved["FFlagLuauCodegen"].source, super::Source::User);
+        assert_eq!(
+            resolved["FFlagLuauCodegen"].overridden,
+            vec![(super::Source::Builtin, "True".to_string())]
+        );
+        assert_eq!(resolved["FFlagDebugLuauCodegenAll"].value, "False");
+        assert_eq!(resolved["FFlagDebugLuauCodegenAll"].source, super::Source::User);
+    }
+
+    #[test]
     fn physical_cores_is_at_least_one_and_no_more_than_the_thread_count() {
         let p = physical_cores();
+        let perf = performance_cores();
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         assert!(p >= 1, "{p}");
         assert!(p <= threads, "physical {p} cannot exceed threads {threads}");
+        assert!(perf >= 1, "{perf}");
+        assert!(perf <= p, "performance cores {perf} cannot exceed physical cores {p}");
+    }
+
+    #[test]
+    fn performance_cores_detects_heterogeneous_p_cores_and_falls_back_on_homogeneous_cpus() {
+        let root = std::env::temp_dir().join(format!(
+            "cordial-flags-pcores-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let write_cpu = |base: &Path,
+                         cpu: usize,
+                         cluster: Option<&str>,
+                         core: &str,
+                         core_cpus_list: &str,
+                         capacity: Option<u64>,
+                         max_freq: Option<u64>| {
+            let cdir = base.join(format!("cpu{cpu}"));
+            let topo = cdir.join("topology");
+            std::fs::create_dir_all(&topo).unwrap();
+            std::fs::write(topo.join("physical_package_id"), "0\n").unwrap();
+            std::fs::write(topo.join("core_id"), format!("{core}\n")).unwrap();
+            std::fs::write(topo.join("core_cpus_list"), format!("{core_cpus_list}\n")).unwrap();
+            if let Some(cl) = cluster {
+                std::fs::write(topo.join("cluster_id"), format!("{cl}\n")).unwrap();
+            }
+            if let Some(cap) = capacity {
+                std::fs::write(cdir.join("cpu_capacity"), format!("{cap}\n")).unwrap();
+            }
+            if let Some(freq) = max_freq {
+                let cpufreq = cdir.join("cpufreq");
+                std::fs::create_dir_all(&cpufreq).unwrap();
+                std::fs::write(cpufreq.join("cpuinfo_max_freq"), format!("{freq}\n")).unwrap();
+            }
+        };
+
+        // Case 1: Apple M4 Max (4E + 5P + 5P = 14 physical cores) via cpu_capacity.
+        let m4max_cap = root.join("m4max-capacity");
+        for e in 0..4 {
+            write_cpu(&m4max_cap, e, Some("0"), &e.to_string(), &e.to_string(), Some(480), Some(2_889_000));
+        }
+        for p in 0..5 {
+            let cpu = 4 + p;
+            write_cpu(&m4max_cap, cpu, Some("1"), &p.to_string(), &cpu.to_string(), Some(1024), Some(4_512_000));
+        }
+        for p in 0..5 {
+            let cpu = 9 + p;
+            write_cpu(&m4max_cap, cpu, Some("2"), &p.to_string(), &cpu.to_string(), Some(1024), Some(4_512_000));
+        }
+        assert_eq!(count_physical_cores_in(&m4max_cap), Some(14));
+        assert_eq!(count_performance_cores_in(&m4max_cap), Some(10));
+        let throughput_flags = performance_flags(
+            Performance::Throughput,
+            count_performance_cores_in(&m4max_cap).unwrap(),
+        );
+        let auto_limit = throughput_flags
+            .iter()
+            .find(|(k, _)| k == "FIntTaskSchedulerAutoThreadLimit")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(auto_limit, Some("10"));
+
+        // Case 2: Apple M4 Max via cpufreq/cpuinfo_max_freq when cpu_capacity is absent.
+        let m4max_freq = root.join("m4max-freq-only");
+        for e in 0..4 {
+            write_cpu(&m4max_freq, e, Some("0"), &e.to_string(), &e.to_string(), None, Some(2_889_000));
+        }
+        for p in 0..10 {
+            let cpu = 4 + p;
+            let cl = if p < 5 { "1" } else { "2" };
+            write_cpu(&m4max_freq, cpu, Some(cl), &(p % 5).to_string(), &cpu.to_string(), None, Some(4_512_000));
+        }
+        assert_eq!(count_physical_cores_in(&m4max_freq), Some(14));
+        assert_eq!(count_performance_cores_in(&m4max_freq), Some(10));
+
+        // Case 3: Hybrid x86 (6P x 2 SMT with 2 favored P-cores + 4E) where
+        // cpu_capacity is uniform 1024 so detection must fall through to max_freq.
+        let x86_hybrid = root.join("x86-hybrid");
+        for p in 0..6 {
+            let list = format!("{},{}", p * 2, p * 2 + 1);
+            let core_id = (p * 4).to_string();
+            let freq = if p < 2 { 5_200_000 } else { 4_900_000 };
+            for t in 0..2 {
+                write_cpu(&x86_hybrid, p * 2 + t, None, &core_id, &list, Some(1024), Some(freq));
+            }
+        }
+        for e in 0..4 {
+            let id = 12 + e;
+            write_cpu(&x86_hybrid, id, None, &(24 + e).to_string(), &id.to_string(), Some(1024), Some(3_600_000));
+        }
+        assert_eq!(count_physical_cores_in(&x86_hybrid), Some(10));
+        assert_eq!(count_performance_cores_in(&x86_hybrid), Some(6));
+
+        // Case 4: Homogeneous dual-CCD CPU (12 physical cores, 24 threads, minor
+        // CCD boost skew 5650 vs 5450 MHz) must keep all 12 physical cores.
+        let homogeneous_skew = root.join("homogeneous-dual-ccd");
+        for core in 0..12 {
+            let list = format!("{},{}", core, core + 12);
+            let freq = if core < 6 { 5_650_000 } else { 5_450_000 };
+            write_cpu(&homogeneous_skew, core, None, &core.to_string(), &list, Some(1024), Some(freq));
+            write_cpu(&homogeneous_skew, core + 12, None, &core.to_string(), &list, Some(1024), Some(freq));
+        }
+        assert_eq!(count_physical_cores_in(&homogeneous_skew), Some(12));
+        assert_eq!(count_performance_cores_in(&homogeneous_skew), Some(12));
+
+        // Case 5: Homogeneous CPU with neither cpu_capacity nor cpufreq falls
+        // back cleanly to physical core count.
+        let homogeneous_plain = root.join("homogeneous-plain");
+        for core in 0..8 {
+            write_cpu(&homogeneous_plain, core, None, &core.to_string(), &core.to_string(), None, None);
+        }
+        assert_eq!(count_physical_cores_in(&homogeneous_plain), Some(8));
+        assert_eq!(count_performance_cores_in(&homogeneous_plain), Some(8));
+
+        // Missing directory returns None so caller falls back to available_parallelism.
+        assert_eq!(count_performance_cores_in(&root.join("does-not-exist")), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
