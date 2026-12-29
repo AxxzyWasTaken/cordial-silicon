@@ -25,12 +25,17 @@ GPL-3.0-or-later, like upstream.
   for x86_64, so on an Apple Silicon Mac Cordial's vkBasalt and MangoHUD
   switches had nothing to load. Both are built into the Flatpak here.
 - **Defaults picked for a MacBook:**
-  - Graphics: Vulkan.
+  - Graphics: Vulkan, with `Windows PC - more cores` (`CORDIAL_PERFORMANCE=throughput`)
+    for multi-core worker pools and parallel prerender.
   - Frame pacing: FIFO with a new **117 fps** frame rate limit, the default.
     Just under a 120 Hz ProMotion panel's top, variable refresh shows every
     frame for the same time instead of FIFO juddering at the ceiling.
-  - 4x MSAA forced on (`FIntDebugForceMSAASamples=4`). Apple GPUs resolve MSAA
-    in tile memory, so it costs little.
+  - Built-in FastFlag defaults (all overridable per profile in `flags.json`):
+    4x MSAA (`FIntDebugForceMSAASamples=4`, low cost on Apple tile GPUs), DRS
+    target (`FIntDebugDynamicRenderKiloPixels=2400`,
+    `FIntDebugAutomaticDRSAreaScaleOverrideTenths=5`), Luau codegen
+    (`FFlagLuauCodegen=True`), `FFlagComputeUsedVertexRangeSize=False`, and FRM
+    quality level 16 (`DFIntDebugFRMQualityLevelOverride=16`).
   - vkBasalt on, sharpening only (CAS 0.4). SMAA on top of MSAA would blur the
     picture again.
   - Close on leave and carrying the launch ticket on.
