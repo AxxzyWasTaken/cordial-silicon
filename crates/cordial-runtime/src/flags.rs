@@ -491,9 +491,20 @@ fn data_dir() -> PathBuf {
 /// instrument; until somebody stands in it and reads YES, this entry is a
 /// reasoned guess and the paragraph above about measured-not-inferred applies
 /// to it as much as to anything else.
-// Cordial Silicon: 4x MSAA. Apple GPUs resolve it in tile memory, so it costs little.
-const BUILTIN: &[(&str, &str)] =
-    &[("FFlagUserLaunchedWithBloxstrap", "True"), ("FIntDebugForceMSAASamples", "4")];
+// Cordial Silicon defaults:
+// - 4x MSAA: Apple GPUs resolve it in tile memory, so it costs little.
+// - DRS cap (2400 kilopixels, area scale 5/10) for HiDPI Retina displays.
+// - Performance flags: disable ComputeUsedVertexRangeSize, enable Luau codegen,
+//   and pin FRM quality level to 16 (overridable by Graphics quality or flags.json).
+const BUILTIN: &[(&str, &str)] = &[
+    ("FFlagUserLaunchedWithBloxstrap", "True"),
+    ("FIntDebugForceMSAASamples", "4"),
+    ("FIntDebugDynamicRenderKiloPixels", "2400"),
+    ("FIntDebugAutomaticDRSAreaScaleOverrideTenths", "5"),
+    ("FFlagComputeUsedVertexRangeSize", "False"),
+    ("FFlagLuauCodegen", "True"),
+    ("DFIntDebugFRMQualityLevelOverride", "16"),
+];
 
 /// How hard to push the engine's own worker pools, as a choice rather than a
 /// default.
@@ -1193,6 +1204,69 @@ pub(crate) mod tests {
             "the user layer must win, or the default is not opt-out"
         );
     }
+
+    #[test]
+    fn default_drs_and_perf_flags_are_builtin_and_user_overrides_win() {
+        let (root, _g) = scratch("builtin-drs-perf-defaults");
+        std::env::set_var("CORDIAL_PROFILE_ROOT", &root);
+        let plugins = root.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::env::set_var("CORDIAL_PLUGIN_DIR", &plugins);
+        std::env::set_var("CORDIAL_SYSTEM_PLUGIN_DIR", root.join("sys-plugins"));
+        std::env::remove_var(PERFORMANCE_ENV);
+        std::env::remove_var(FRAME_RATE_LIMIT_ENV);
+        std::env::remove_var(crate::graphics_quality::QUALITY_ENV);
+        crate::graphics_quality::set_live_quality(None);
+        set_live_frame_rate_limit(None);
+
+        let expected = [
+            ("FIntDebugForceMSAASamples", "4"),
+            ("FIntDebugDynamicRenderKiloPixels", "2400"),
+            ("FIntDebugAutomaticDRSAreaScaleOverrideTenths", "5"),
+            ("FFlagComputeUsedVertexRangeSize", "False"),
+            ("FFlagLuauCodegen", "True"),
+            ("DFIntDebugFRMQualityLevelOverride", "16"),
+        ];
+
+        let resolved = resolve(collect());
+        for (key, value) in expected {
+            assert_eq!(
+                resolved.get(key).map(|r| (r.value.as_str(), &r.source)),
+                Some((value, &Source::Builtin)),
+                "expected built-in default {key}={value}"
+            );
+        }
+
+        // Explicit user entries in flags.json must override every built-in default.
+        let overrides = [
+            ("FIntDebugDynamicRenderKiloPixels", "3600"),
+            ("FIntDebugAutomaticDRSAreaScaleOverrideTenths", "8"),
+            ("FFlagComputeUsedVertexRangeSize", "True"),
+            ("FFlagLuauCodegen", "False"),
+            ("DFIntDebugFRMQualityLevelOverride", "21"),
+        ];
+        let profile = crate::profile::active();
+        std::fs::create_dir_all(&profile).unwrap();
+        let user_map: BTreeMap<String, String> =
+            overrides.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+        write_user_layer(&profile, &user_map).unwrap();
+
+        let resolved = resolve(collect());
+        for (key, user_val) in overrides {
+            let builtin_val = expected.iter().find(|(k, _)| *k == key).unwrap().1;
+            assert_eq!(resolved[key].value, user_val, "user flags.json must override {key}");
+            assert_eq!(resolved[key].source, Source::User);
+            assert_eq!(
+                resolved[key].overridden,
+                vec![(Source::Builtin, builtin_val.to_string())],
+                "built-in value for {key} should be recorded as overridden"
+            );
+        }
+
+        std::env::remove_var("CORDIAL_SYSTEM_PLUGIN_DIR");
+        std::env::remove_var("CORDIAL_PLUGIN_DIR");
+        std::env::remove_var("CORDIAL_PROFILE_ROOT");
+    }
     use super::*;
 
     /// **What the editor writes, the loader reads back identically.**
@@ -1851,7 +1925,13 @@ mod frame_rate_limit_tests {
         let resolved = resolve(collect());
         assert_eq!(resolved[KEY].value, "21");
         assert_eq!(resolved[KEY].source, Source::GraphicsQuality);
-        assert_eq!(resolved[KEY].overridden, vec![(Source::Plugin("q-plugin".into()), "5".to_string())]);
+        assert_eq!(
+            resolved[KEY].overridden,
+            vec![
+                (Source::Builtin, "16".to_string()),
+                (Source::Plugin("q-plugin".into()), "5".to_string()),
+            ]
+        );
         assert!(
             crate::flag_reapply::needs_reapply(&resolved),
             "a pinned level is an override the re-apply keeps"

@@ -552,15 +552,7 @@ pub type AudioInput = AudioOutput;
 #[serde(rename_all = "kebab-case")]
 pub enum GraphicsOptimization {
     /// The client's own defaults: the `pc-windows-11` identity, and the
-    /// engine's thread sizing left alone. What Cordial has shipped since
-    /// 2026-08-20.
-    ///
-    /// **Still the default, deliberately.** A tablet identity was tried by a
-    /// user and reported breaking PC features, and nothing has measured what
-    /// the bare app token does to a frame rate either. The position when
-    /// nothing has been measured is that the working default keeps working
-    /// and the alternatives become choices.
-    #[default]
+    /// engine's thread sizing left alone.
     Balanced,
     /// `roblox-app`: the bare `RobloxApp/<version>(GlobalDist; Cordial)` token
     /// and nothing else — no platform words, no device block.
@@ -578,9 +570,10 @@ pub enum GraphicsOptimization {
     /// because it is the only route to mobile-tier defaults if they exist,
     /// not because it is recommended.
     MobileTier,
-    /// The default `pc-windows-11` identity, plus
+    /// Cordial Silicon default: the `pc-windows-11` identity, plus
     /// [`cordial_runtime::flags::Performance::Throughput`]:
     /// more engine worker threads and parallel prerender.
+    #[default]
     MoreCores,
     /// The default `pc-windows-11` identity, plus
     /// [`cordial_runtime::flags::Performance::Latency`]:
@@ -1624,5 +1617,34 @@ mod tests {
         let p = scratch("multi-instance.json");
         save(&p, &ShellConfig { multi_instance_warning_seen: true, ..Default::default() }).unwrap();
         assert!(load(&p).multi_instance_warning_seen);
+    }
+
+    #[test]
+    fn graphics_optimization_defaults_to_more_cores_throughput() {
+        let config = ShellConfig::default();
+        assert_eq!(config.graphics_optimization_mode, GraphicsOptimization::MoreCores);
+        assert_eq!(config.graphics_optimization_mode.performance_env(), Some("throughput"));
+        assert_eq!(config.graphics_optimization_mode.device_profile_env(), None);
+
+        let text = serde_json::to_string(&config).unwrap();
+        assert!(text.contains(r#""graphics_optimization_mode":"more-cores""#), "{text}");
+
+        let older: ShellConfig = serde_json::from_str(r#"{"gamemode":true}"#).unwrap();
+        assert_eq!(older.graphics_optimization_mode, GraphicsOptimization::MoreCores);
+
+        let explicit: ShellConfig =
+            serde_json::from_str(r#"{"graphics_optimization_mode":"balanced"}"#).unwrap();
+        assert_eq!(explicit.graphics_optimization_mode, GraphicsOptimization::Balanced);
+        assert_eq!(explicit.graphics_optimization_mode.performance_env(), None);
+
+        for mode in [
+            GraphicsOptimization::Balanced,
+            GraphicsOptimization::RobloxApp,
+            GraphicsOptimization::MobileTier,
+            GraphicsOptimization::MoreCores,
+            GraphicsOptimization::FewerCores,
+        ] {
+            assert_eq!(GraphicsOptimization::from_index(mode.index()), mode);
+        }
     }
 }
