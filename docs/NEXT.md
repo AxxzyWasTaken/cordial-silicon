@@ -5493,9 +5493,21 @@ and was right of it: no suboptimal code was ever seen to *present*. On RADV the
 status arrives at *acquire*, which this section never instrumented, and the
 engine answers it with a `PRESENT_SRC_KHR` barrier on `VK_NULL_HANDLE` that the
 driver crashes on (#39). The PR's control, one variable, was returning
-`VK_SUCCESS` for the same acquire. `vkAcquireNextImageKHR` is therefore now
-interposed, only for that one code; see `vk_acquire_next_image_khr` in
-`vulkan.rs`. Not reproduced on Intel, which does not return the status.
+`VK_SUCCESS` for the same acquire. `vkAcquireNextImageKHR` is therefore now interposed, only for that one code;
+see `vk_acquire_next_image_khr` in `vulkan.rs`. Not reproduced on Intel, which
+does not return the status.
+
+**Extended for Wayland scanout feedback (Wave 1.1).** Mesa's Wayland WSI
+(`wsi_common_wayland.c`) raises `VK_SUBOPTIMAL_KHR` only from
+`vkAcquireNextImageKHR` (never from `vkQueuePresentKHR`) when a compositor sends
+a fullscreen direct-scanout `zwp_linux_dmabuf_feedback_v1` tranche. While
+`vkAcquireNextImageKHR` continues returning `VK_SUCCESS` to preserve the #39
+fix, `vk_queue_present_khr` now relays persistent acquire-time
+`VK_SUBOPTIMAL_KHR` once on a host-`VK_SUCCESS` present (bounded by settle
+duration, per-swapchain exhaustion, and a same-extent rebuild cap; disabled via
+`CORDIAL_SUBOPTIMAL_REBUILD=0`, with opt-in `escalate` mode). Live M4 Max
+verification of `directScanoutTo != 0` with this relay is `INFERRED` until
+measured on target hardware.
 
 **So the three named suspects are all disproved and the bug is not reproducible
 from `gtk_window_fullscreen`.** What is left is the difference between that call

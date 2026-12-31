@@ -128,15 +128,20 @@ const AUDIO_EXCLUDED_MARKERS: &[&str] = &[
 ];
 
 /// Classify a thread name into its P-core affinity policy.
+///
+/// Leading and trailing ASCII/Unicode whitespace is trimmed before matching
+/// because Roblox names TaskScheduler worker threads with a leading space
+/// (e.g. `" RBX Worker A"`..`" RBX Worker N"` in `/proc/<pid>/task/*/comm`).
 pub(crate) fn classify_thread_name(name: &str) -> ThreadClass {
-    let lower = name.to_ascii_lowercase();
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
     if AUDIO_EXCLUDED_MARKERS.iter().any(|m| lower.contains(m)) {
         return ThreadClass::ExcludedAudio;
     }
-    if name == "Main" {
+    if trimmed == "Main" {
         return ThreadClass::HotMain;
     }
-    if name.starts_with("RBX Worker") {
+    if trimmed.starts_with("RBX Worker") {
         return ThreadClass::HotWorker;
     }
     ThreadClass::Other
@@ -1427,22 +1432,54 @@ mod tests {
     #[test]
     fn thread_name_classification_pins_main_and_workers_and_excludes_audio() {
         assert_eq!(classify_thread_name("Main"), ThreadClass::HotMain);
+        assert_eq!(classify_thread_name(" Main"), ThreadClass::HotMain);
+        assert_eq!(classify_thread_name(" Main "), ThreadClass::HotMain);
+        assert_eq!(classify_thread_name("\tMain\n"), ThreadClass::HotMain);
         assert_eq!(classify_thread_name("RBX Worker A"), ThreadClass::HotWorker);
         assert_eq!(classify_thread_name("RBX Worker D"), ThreadClass::HotWorker);
         assert_eq!(classify_thread_name("RBX Worker 0"), ThreadClass::HotWorker);
         assert_eq!(classify_thread_name("RBX Worker"), ThreadClass::HotWorker);
 
-        // Audio / media threads must NEVER be pinned/starved.
+        // Live Roblox builds name TaskScheduler workers with a leading ASCII
+        // space (`" RBX Worker A"` .. `" RBX Worker N"`).
+        for suffix in 'A'..='N' {
+            let name = format!(" RBX Worker {suffix}");
+            assert_eq!(
+                classify_thread_name(&name),
+                ThreadClass::HotWorker,
+                "{name:?} must classify as HotWorker"
+            );
+        }
+        for spaced_worker in [
+            "  RBX Worker 0",
+            " RBX Worker 1 ",
+            "\tRBX Worker Z\n",
+            "  RBX Worker  ",
+        ] {
+            assert_eq!(
+                classify_thread_name(spaced_worker),
+                ThreadClass::HotWorker,
+                "{spaced_worker:?} must classify as HotWorker"
+            );
+        }
+
+        // Audio / media threads must NEVER be pinned/starved, even with
+        // leading/trailing whitespace or an `RBX Worker` prefix.
         for audio in [
             "AAudio",
+            " AAudio",
             "AAudioPlayer",
             "FMOD mixer",
+            " FMOD mixer",
             "FMOD stream",
             "PipeWire",
+            " PipeWire",
             "pw-data-loop",
+            " pw-data-loop",
             "AudioThread",
             "RBX Audio",
             "RBX Worker Audio",
+            " RBX Worker Audio",
             "OpenSL ES",
             "SoundMixer",
             "PulseAudio",
@@ -1450,27 +1487,74 @@ mod tests {
             assert_eq!(
                 classify_thread_name(audio),
                 ThreadClass::ExcludedAudio,
-                "{audio} must be excluded"
+                "{audio:?} must be excluded"
             );
         }
 
-        // Background / network / unrelated threads stay untouched.
+        // Background / Mesa / driver / network / unrelated threads stay untouched.
         for other in [
             "HttpClient",
             "HttpThreadPool",
             "Telemetry",
             "GC Thread",
             "MainLoop",
+            " MainLoop",
             "main",
+            " main",
             "Worker 0",
+            " Worker 0",
+            "hk_submit",
+            "shader$0",
+            "disk_cache:0",
+            "util_queue",
+            "gallium_drv:0",
             "",
+            "   ",
+            "\t\n",
         ] {
             assert_eq!(
                 classify_thread_name(other),
                 ThreadClass::Other,
-                "{other} must stay Other"
+                "{other:?} must stay Other"
             );
         }
+    }
+
+    #[test]
+    fn leading_space_rbx_worker_name_pins_under_worker_budget() {
+        let Some((allowed_cpus, allowed_mask)) = read_process_allowed_cpus() else {
+            return;
+        };
+        if allowed_cpus.len() < 2 {
+            return;
+        }
+        let pcore_cpus = vec![allowed_cpus[0]];
+        let pcore_mask = cpus_to_mask(&pcore_cpus);
+        let pol = AffinityPolicy {
+            pcore_mask,
+            allowed_mask,
+            workers: Mutex::new(WorkerSlots::new(2)),
+            render_threads: Mutex::new(RenderThreads::default()),
+            logged_error: AtomicBool::new(false),
+        };
+
+        std::thread::spawn(move || {
+            handle_current_named_thread_with_policy(&pol, " RBX Worker A");
+            let (cpus_after, _) = read_process_allowed_cpus().unwrap();
+            assert_eq!(
+                cpus_after, pcore_cpus,
+                "leading-space RBX Worker thread must pin to P-cores"
+            );
+            assert_eq!(pol.workers.lock().unwrap().len(), 1);
+
+            // Renaming to an audio or Mesa helper thread releases the slot and unpins.
+            handle_current_named_thread_with_policy(&pol, " pw-data-loop");
+            let (cpus_unpinned, _) = read_process_allowed_cpus().unwrap();
+            assert_eq!(cpus_unpinned, allowed_cpus);
+            assert_eq!(pol.workers.lock().unwrap().len(), 0);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
@@ -1531,7 +1615,7 @@ mod tests {
         let handle = std::thread::spawn(|| unsafe {
             let errno_ptr = libc::__errno_location();
             *errno_ptr = libc::ENOENT;
-            let rc = bionic_pthread_setname_np(libc::pthread_self(), c"RBX Worker T".as_ptr());
+            let rc = bionic_pthread_setname_np(libc::pthread_self(), c" RBX Worker T".as_ptr());
             assert_eq!(rc, 0);
             assert_eq!(*errno_ptr, libc::ENOENT, "errno must be preserved across affinity hook");
 
@@ -1541,7 +1625,7 @@ mod tests {
                 0
             );
             let len = comm.iter().position(|&b| b == 0).unwrap_or(comm.len());
-            assert_eq!(&comm[..len], b"RBX Worker T");
+            assert_eq!(&comm[..len], b" RBX Worker T");
 
             // Overlong (>15 byte) name returns ERANGE cleanly without touching affinity.
             *errno_ptr = libc::EAGAIN;
@@ -1557,7 +1641,11 @@ mod tests {
             pin_current_render_thread_once("vkQueueSubmit");
             pin_current_render_thread_once("vkQueuePresentKHR");
             assert_eq!(*errno_ptr, libc::EPIPE);
-            assert_eq!(current_thread_name().as_deref(), Some("RBX Worker T"));
+            assert_eq!(current_thread_name().as_deref(), Some(" RBX Worker T"));
+            assert_eq!(
+                classify_thread_name(current_thread_name().as_deref().unwrap()),
+                ThreadClass::HotWorker
+            );
             assert_eq!(*errno_ptr, libc::EPIPE);
         });
         handle.join().unwrap();

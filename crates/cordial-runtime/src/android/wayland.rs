@@ -556,7 +556,6 @@ static CONTENT_TYPE_INTERFACE: WlInterface = WlInterface {
     events: std::ptr::null(),
 };
 
-#[allow(dead_code)]
 const CONTENT_TYPE_DESTROY: u32 = 0;
 const CONTENT_TYPE_SET_CONTENT_TYPE: u32 = 1;
 /// `wp_content_type_v1.type.game`.
@@ -711,6 +710,37 @@ fn should_attach_parent_content_type(
     }
 }
 
+/// Human-readable startup summary of `wp_content_type_v1` attachment so logs
+/// distinguish compositor absence (such as Hyprland's Flatpak
+/// `wp_security_context_manager_v1` global filter) from client policy or
+/// binding failure.
+fn describe_content_type_status(
+    policy: ContentTypePolicy,
+    manager_usable: bool,
+    parent_attached: bool,
+    parent_pre_map: bool,
+    parent_skipped_post_map_hyprland: bool,
+    canvas_attached: bool,
+) -> &'static str {
+    if policy == ContentTypePolicy::Off {
+        return "disabled (CORDIAL_CONTENT_TYPE=off)";
+    }
+    if !manager_usable {
+        return "unavailable (compositor did not advertise usable wp_content_type_manager_v1)";
+    }
+    match (parent_attached, parent_pre_map, canvas_attached) {
+        (true, true, true) => "game (toplevel pre-map + canvas)",
+        (true, false, true) => "game (toplevel post-map + canvas)",
+        (true, true, false) => "game (toplevel pre-map only)",
+        (true, false, false) => "game (toplevel post-map only)",
+        (false, _, true) if parent_skipped_post_map_hyprland => {
+            "game (canvas only; toplevel skipped post-map on Hyprland)"
+        }
+        (false, _, true) => "game (canvas only)",
+        (false, _, false) => "failed to bind wp_content_type_v1",
+    }
+}
+
 /// Bind `wp_content_type_manager_v1`, attach `wp_content_type_v1(GAME)` to
 /// `surface`, and immediately destroy the temporary manager factory proxy
 /// (leaving the created `wp_content_type_v1` object alive per protocol spec).
@@ -721,6 +751,9 @@ unsafe fn attach_game_content_type(
     surface: *mut c_void,
 ) -> *mut c_void {
     let (name, ver) = global;
+    if ver == 0 {
+        return std::ptr::null_mut();
+    }
     let version = 1u32.min(ver);
     // SAFETY: caller guarantees `registry` and `surface` are live proxies on
     // this Wayland connection and `global` was advertised on `registry`.
@@ -1988,6 +2021,7 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
 
     let mut early_walk: Option<(*mut c_void, *mut c_void, &'static mut Globals)> = None;
     let mut pre_map_parent_surface: *mut c_void = std::ptr::null_mut();
+    let mut pre_map_parent_ct_attempted = false;
     let mut parent_content_type: *mut c_void = std::ptr::null_mut();
 
     if let Some(pre_display) = host.wl_display() {
@@ -1997,6 +2031,7 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
             (globals.content_type_manager, host.wl_surface())
         {
             if should_attach_parent_content_type(ct_policy, true, globals.hyprland) {
+                pre_map_parent_ct_attempted = true;
                 // SAFETY: `registry` and `parent_surf` are live pre-map proxies
                 // on `pre_display`. GTK's upcoming `present()` commit latches
                 // the content type atomically with the initial map.
@@ -2041,9 +2076,14 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
 
     // Reuse the pre-map registry walk when GTK's display matches (the normal
     // case); otherwise fall back to walking the registry post-map.
+    let same_display_as_early;
     let (registry, globals) = match early_walk {
-        Some((pre_display, registry, globals)) if pre_display == display => (registry, globals),
+        Some((pre_display, registry, globals)) if pre_display == display => {
+            same_display_as_early = true;
+            (registry, globals)
+        }
         _ => {
+            same_display_as_early = false;
             let (registry, globals) = walk_registry(display)?;
             host.set_compositor_is_hyprland(globals.hyprland);
             (registry, globals)
@@ -2227,6 +2267,20 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
         // Pre-map attachment did not cover the mapped `parent_surface` (e.g.
         // `wl_surface` was unavailable before `present()`). Only attach
         // post-map when safe (`!is_hyprland` or `CORDIAL_CONTENT_TYPE=force`).
+        if !parent_content_type.is_null() && same_display_as_early {
+            // SAFETY: `parent_content_type` is a live `wp_content_type_v1`
+            // proxy on `display`; destroying an inert proxy after surface
+            // replacement is always valid per `content-type-v1.xml`.
+            unsafe {
+                (wl.marshal_flags)(
+                    parent_content_type,
+                    CONTENT_TYPE_DESTROY,
+                    std::ptr::null(),
+                    1,
+                    WL_MARSHAL_FLAG_DESTROY,
+                );
+            }
+        }
         parent_content_type = std::ptr::null_mut();
         if let Some(ct_global) = globals.content_type_manager {
             if should_attach_parent_content_type(ct_policy, false, is_hyprland) {
@@ -2285,6 +2339,22 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
          buffer scale {scale} ({}x{} pixels)",
         cw * scale,
         ch * scale
+    );
+    println!(
+        "[android] wayland: presentation hints: hyprland={is_hyprland}, \
+         visibility_anchor={}, content_type={}",
+        if host.visibility_anchor_active() { "on" } else { "off" },
+        describe_content_type_status(
+            ct_policy,
+            globals.content_type_manager.is_some_and(|(_, ver)| ver > 0),
+            !parent_content_type.is_null(),
+            !parent_content_type.is_null() && pre_map_parent_surface == parent_surface,
+            parent_content_type.is_null()
+                && !pre_map_parent_ct_attempted
+                && is_hyprland
+                && ct_policy == ContentTypePolicy::Auto,
+            !canvas_content_type.is_null(),
+        ),
     );
 
     // ---- wl_seat: pointer + keyboard. Cordial takes input from the seat
@@ -8891,6 +8961,46 @@ mod tests {
         // Explicit `off` / `force` overrides.
         assert!(!should_attach_parent_content_type(ContentTypePolicy::Off, true, false));
         assert!(should_attach_parent_content_type(ContentTypePolicy::Force, false, true));
+    }
+
+    #[test]
+    fn content_type_status_reports_compositor_absence_and_attachment_modes() {
+        assert_eq!(
+            describe_content_type_status(ContentTypePolicy::Off, true, false, false, false, false),
+            "disabled (CORDIAL_CONTENT_TYPE=off)"
+        );
+        assert_eq!(
+            describe_content_type_status(ContentTypePolicy::Auto, false, false, false, false, false),
+            "unavailable (compositor did not advertise usable wp_content_type_manager_v1)"
+        );
+        assert_eq!(
+            describe_content_type_status(ContentTypePolicy::Auto, true, true, true, false, true),
+            "game (toplevel pre-map + canvas)"
+        );
+        assert_eq!(
+            describe_content_type_status(ContentTypePolicy::Auto, true, true, false, false, true),
+            "game (toplevel post-map + canvas)"
+        );
+        assert_eq!(
+            describe_content_type_status(ContentTypePolicy::Auto, true, true, true, false, false),
+            "game (toplevel pre-map only)"
+        );
+        assert_eq!(
+            describe_content_type_status(ContentTypePolicy::Auto, true, true, false, false, false),
+            "game (toplevel post-map only)"
+        );
+        assert_eq!(
+            describe_content_type_status(ContentTypePolicy::Auto, true, false, false, true, true),
+            "game (canvas only; toplevel skipped post-map on Hyprland)"
+        );
+        assert_eq!(
+            describe_content_type_status(ContentTypePolicy::Force, true, false, false, false, true),
+            "game (canvas only)"
+        );
+        assert_eq!(
+            describe_content_type_status(ContentTypePolicy::Auto, true, false, false, false, false),
+            "failed to bind wp_content_type_v1"
+        );
     }
 
     #[test]
