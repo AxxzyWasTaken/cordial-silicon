@@ -5418,6 +5418,12 @@ fn main() -> ExitCode {
                                                     {
                                                         println!("    {name:<24} {n}");
                                                     }
+                                                    if cordial_runtime::android::vulkan_tbdr::stats_enabled() {
+                                                        println!(
+                                                            "  vulkan-tbdr: {}",
+                                                            cordial_runtime::android::vulkan_tbdr::format_summary()
+                                                        );
+                                                    }
 
                                                     // The instrument ADR-021
                                                     // is built around: one

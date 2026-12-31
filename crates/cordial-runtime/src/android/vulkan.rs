@@ -561,7 +561,8 @@ extern "C" fn vk_get_instance_proc_addr(instance: *mut c_void, name: *const c_ch
         // `VkInstance`: see `vk_create_instance`.
         _ => {
             let p = unsafe { (h.get_instance_proc_addr)(instance, name) };
-            super::vulkan_etc::hook(bytes, p, std::ptr::null_mut()).unwrap_or(p)
+            let p = super::vulkan_etc::hook(bytes, p, std::ptr::null_mut()).unwrap_or(p);
+            super::vulkan_tbdr::hook(bytes, p, std::ptr::null_mut()).unwrap_or(p)
         }
     }
 }
@@ -572,6 +573,23 @@ pub(super) fn host_instance_proc(name: &CStr) -> *mut c_void {
     };
     let inst = INSTANCE.load(std::sync::atomic::Ordering::Relaxed) as *mut c_void;
     unsafe { (h.get_instance_proc_addr)(inst, name.as_ptr()) }
+}
+
+pub(super) fn host_device_proc(device: *mut c_void, name: &CStr) -> *mut c_void {
+    if device.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut f = HOST_GET_DEVICE_PROC_ADDR.load(std::sync::atomic::Ordering::Relaxed);
+    if f == 0 {
+        f = host_instance_proc(c"vkGetDeviceProcAddr") as usize;
+    }
+    if f == 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: resolved from the host loader for `vkGetDeviceProcAddr`.
+    let gdpa: extern "C" fn(*mut c_void, *const c_char) -> *mut c_void =
+        unsafe { std::mem::transmute(f) };
+    gdpa(device, name.as_ptr())
 }
 
 /// The host's `vkGetDeviceProcAddr`, so device-level lookups can be forwarded
@@ -612,7 +630,8 @@ extern "C" fn vk_get_device_proc_addr(device: *mut c_void, name: *const c_char) 
         }
         _ => {
             let p = host(device, name);
-            super::vulkan_etc::hook(bytes, p, device).unwrap_or(p)
+            let p = super::vulkan_etc::hook(bytes, p, device).unwrap_or(p);
+            super::vulkan_tbdr::hook(bytes, p, device).unwrap_or(p)
         }
     }
 }
@@ -706,6 +725,7 @@ static HOST_QUEUE_PRESENT: std::sync::atomic::AtomicUsize =
 extern "C" fn vk_queue_present_khr(queue: *mut c_void, info: *const c_void) -> i32 {
     crate::android::glcount::QUEUE_PRESENT
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    super::vulkan_tbdr::on_present();
     // How evenly, not just how often. A count is a mean and a mean hides
     // judder -- see `frame_pacing`.
     crate::android::frame_pacing::record_present();
@@ -1057,6 +1077,7 @@ extern "C" fn vk_create_device(
         #[cfg(all(feature = "vr", target_arch = "x86_64"))]
         CREATED_DEVICE.store(device as usize, std::sync::atomic::Ordering::Relaxed);
         super::vulkan_etc::device_created(physical_device, device);
+        super::vulkan_tbdr::device_created(physical_device, device);
     }
     rc
 }

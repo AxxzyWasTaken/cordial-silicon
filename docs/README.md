@@ -98,6 +98,7 @@ All 53. Status is marked where it is not plain "accepted"; [`HANDOVER.md`](HANDO
 | [`design/instances-and-launch.md`](design/instances-and-launch.md) | Multi-instance, multi-account, and `roblox://` |
 | [`design/sign-in.md`](design/sign-in.md) | What signing in actually requires — the current blocker |
 | [`design/path-to-a-frame.md`](design/path-to-a-frame.md) | GameActivity, assets, surface |
+| [`design/vulkan-tbdr.md`](design/vulkan-tbdr.md) | Vulkan TBDR transient MSAA and opt-in command-buffer state-elision layer (`CORDIAL_VK_TBDR*`) |
 | [`base-evaluation.md`](base-evaluation.md) | Port-vs-write assessment of the prior art |
 | [`multiarch.md`](multiarch.md) | Multi-architecture decision |
 | [`design/flatpak-remote-signing.md`](design/flatpak-remote-signing.md) | The exact procedure for signing the Flatpak remote, for whoever holds the key |
