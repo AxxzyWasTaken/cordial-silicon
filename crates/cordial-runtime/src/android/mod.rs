@@ -31,6 +31,7 @@ pub mod system;
 pub mod text_geometry;
 pub mod vulkan;
 pub mod vulkan_etc;
+pub mod vulkan_tbdr;
 pub mod wl_dmabuf;
 pub mod wayland;
 pub mod window;
