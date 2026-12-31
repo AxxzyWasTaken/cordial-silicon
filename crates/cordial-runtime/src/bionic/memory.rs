@@ -127,7 +127,8 @@ fn should_advise_hugepage(length: usize, prot: c_int, flags: c_int, fd: c_int) -
     (prot & libc::PROT_EXEC) == 0
 }
 
-/// `prctl` shim that blocks `PR_SET_THP_DISABLE` unless opted out.
+/// `prctl` shim that blocks `PR_SET_THP_DISABLE` unless opted out, and hooks
+/// `PR_SET_NAME` for dynamic P-core thread affinity on hybrid CPUs.
 pub(crate) extern "C" fn bionic_prctl(
     option: c_int,
     a2: c_ulong,
@@ -142,7 +143,11 @@ pub(crate) extern "C" fn bionic_prctl(
     // `option` and forwards them straight to the kernel syscall; callers using
     // fewer arguments leave unused register values that the kernel ignores for
     // those opcodes.
-    unsafe { libc::prctl(option, a2, a3, a4, a5) }
+    let rc = unsafe { libc::prctl(option, a2, a3, a4, a5) };
+    if rc == 0 && option == libc::PR_SET_NAME {
+        super::affinity::on_prctl_set_name(a2 as usize);
+    }
+    rc
 }
 
 /// `mmap` / `mmap64` shim that advises `MADV_HUGEPAGE` on large anonymous RW

@@ -1057,9 +1057,14 @@ fn prctl() -> Handler {
     }
     Box::new(|c| {
         count("prctl");
+        let option = c.x(0) as c_int;
+        let a2 = c.x(1);
         // SAFETY: the guest's own arguments; pointer arguments (PR_GET_NAME's
         // 16-byte buffer) have the same meaning on both kernels.
-        let r = unsafe { host_prctl(c.x(0) as c_int, c.x(1), c.x(2), c.x(3), c.x(4)) };
+        let r = unsafe { host_prctl(option, a2, c.x(2), c.x(3), c.x(4)) };
+        if r == 0 && option == libc::PR_SET_NAME {
+            crate::bionic::affinity::on_prctl_set_name(a2 as usize);
+        }
         c.set_x(0, r as i64 as u64);
         Ok(())
     })

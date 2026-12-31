@@ -510,6 +510,319 @@ static RELATIVE_POINTER_INTERFACE: WlInterface = WlInterface {
     events: RELATIVE_POINTER_EVENTS.as_ptr(),
 };
 
+// ------------------------------------------------ wp_content_type_manager_v1
+//
+// Staging protocol `content-type-v1.xml`, version 1. Every signature and opcode
+// below is copied verbatim from `wayland-scanner private-code` over upstream
+// `/usr/share/wayland-protocols/staging/content-type/content-type-v1.xml` and
+// pinned in `presentation_protocol_tables_match_wayland_scanner`. Neither GTK4
+// nor Mesa Vulkan WSI speaks this protocol, so Cordial binds it directly to
+// advertise `game` content type for compositor VRR and direct-scanout gates.
+
+static CONTENT_TYPE_MANAGER_METHODS: [WlMessage; 2] = [
+    WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: NO_TYPES.0.as_ptr() },
+    WlMessage {
+        name: c"get_surface_content_type".as_ptr(),
+        signature: c"no".as_ptr(),
+        types: NO_TYPES.0.as_ptr(),
+    },
+];
+static CONTENT_TYPE_MANAGER_INTERFACE: WlInterface = WlInterface {
+    name: c"wp_content_type_manager_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: CONTENT_TYPE_MANAGER_METHODS.as_ptr(),
+    event_count: 0,
+    events: std::ptr::null(),
+};
+
+const CONTENT_TYPE_MANAGER_DESTROY: u32 = 0;
+const CONTENT_TYPE_MANAGER_GET_SURFACE_CONTENT_TYPE: u32 = 1;
+
+static CONTENT_TYPE_METHODS: [WlMessage; 2] = [
+    WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: NO_TYPES.0.as_ptr() },
+    WlMessage {
+        name: c"set_content_type".as_ptr(),
+        signature: c"u".as_ptr(),
+        types: NO_TYPES.0.as_ptr(),
+    },
+];
+static CONTENT_TYPE_INTERFACE: WlInterface = WlInterface {
+    name: c"wp_content_type_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: CONTENT_TYPE_METHODS.as_ptr(),
+    event_count: 0,
+    events: std::ptr::null(),
+};
+
+#[allow(dead_code)]
+const CONTENT_TYPE_DESTROY: u32 = 0;
+const CONTENT_TYPE_SET_CONTENT_TYPE: u32 = 1;
+/// `wp_content_type_v1.type.game`.
+const CONTENT_TYPE_GAME: u32 = 3;
+
+// --------------------------------------------- wp_tearing_control_manager_v1
+//
+// Staging protocol `tearing-control-v1.xml`, version 1. Signatures and opcodes
+// verified via `wayland-scanner private-code`. Note that `wp_tearing_control_v1`
+// places `set_presentation_hint` at opcode 0 and `destroy` at opcode 1.
+//
+// Protocol safety: Mesa's Vulkan WSI (`wsi_common_wayland.c`) creates its own
+// `wp_tearing_control_v1` on the Vulkan `wl_surface` (`self.surface`) whenever
+// `VK_PRESENT_MODE_IMMEDIATE_KHR` is active. Per `tearing-control-v1.xml`, a
+// client must NEVER create a second `wp_tearing_control_v1` on that surface or
+// the compositor raises `tearing_control_exists`. Instead, Cordial attaches
+// `wp_tearing_control_v1` only to GTK's toplevel `parent_surface` (which GTK4
+// does not touch, and which compositors such as Hyprland match for window
+// tearing hints) and only when `IMMEDIATE` or explicit user opt-in is active.
+
+static TEARING_CONTROL_MANAGER_METHODS: [WlMessage; 2] = [
+    WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: NO_TYPES.0.as_ptr() },
+    WlMessage {
+        name: c"get_tearing_control".as_ptr(),
+        signature: c"no".as_ptr(),
+        types: NO_TYPES.0.as_ptr(),
+    },
+];
+static TEARING_CONTROL_MANAGER_INTERFACE: WlInterface = WlInterface {
+    name: c"wp_tearing_control_manager_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: TEARING_CONTROL_MANAGER_METHODS.as_ptr(),
+    event_count: 0,
+    events: std::ptr::null(),
+};
+
+#[allow(dead_code)]
+const TEARING_CONTROL_MANAGER_DESTROY: u32 = 0;
+const TEARING_CONTROL_MANAGER_GET_TEARING_CONTROL: u32 = 1;
+
+static TEARING_CONTROL_METHODS: [WlMessage; 2] = [
+    WlMessage {
+        name: c"set_presentation_hint".as_ptr(),
+        signature: c"u".as_ptr(),
+        types: NO_TYPES.0.as_ptr(),
+    },
+    WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: NO_TYPES.0.as_ptr() },
+];
+static TEARING_CONTROL_INTERFACE: WlInterface = WlInterface {
+    name: c"wp_tearing_control_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: TEARING_CONTROL_METHODS.as_ptr(),
+    event_count: 0,
+    events: std::ptr::null(),
+};
+
+const TEARING_CONTROL_SET_PRESENTATION_HINT: u32 = 0;
+#[allow(dead_code)]
+const TEARING_CONTROL_DESTROY: u32 = 1;
+const TEARING_CONTROL_HINT_VSYNC: u32 = 0;
+const TEARING_CONTROL_HINT_ASYNC: u32 = 1;
+
+/// Whether the active Vulkan swapchain currently uses `VK_PRESENT_MODE_IMMEDIATE_KHR`.
+/// Written from `vulkan.rs` on the render thread and consumed on the Wayland
+/// pump thread by `WaylandWindow::sync_tearing_control`.
+static SWAPCHAIN_IMMEDIATE: AtomicBool = AtomicBool::new(false);
+
+/// Record whether the active swapchain selected `VK_PRESENT_MODE_IMMEDIATE_KHR`.
+///
+/// Safe to call from any thread (including the Vulkan render thread); the
+/// actual Wayland requests are issued on the GTK/Wayland pump thread so proxy
+/// ownership stays single-threaded.
+pub(super) fn set_swapchain_immediate(immediate: bool) {
+    SWAPCHAIN_IMMEDIATE.store(immediate, Ordering::Release);
+}
+
+/// Parse `CORDIAL_ALLOW_TEARING` once into an optional override so
+/// `sync_tearing_control()` performs zero heap allocations per pump tick.
+fn parse_tearing_env(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no") => Some(false),
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        _ => None,
+    }
+}
+
+/// Pure policy for whether `wp_tearing_control_v1` should request `async`
+/// presentation (tearing).
+///
+/// - `Some(false)` (`CORDIAL_ALLOW_TEARING=0|off|false|no`): never request async tearing.
+/// - `Some(true)` (`CORDIAL_ALLOW_TEARING=1|on|true|yes`): explicitly opt into async tearing.
+/// - `None` (default): async tearing is requested ONLY when the swapchain
+///   selected `VK_PRESENT_MODE_IMMEDIATE_KHR`; `MAILBOX` / `FIFO` / VRR remain
+///   completely untouched (`vsync` / no tearing object created).
+fn should_request_async_tearing(
+    swapchain_immediate: bool,
+    allow_tearing_override: Option<bool>,
+) -> bool {
+    allow_tearing_override.unwrap_or(swapchain_immediate)
+}
+
+/// Cached `CORDIAL_ALLOW_TEARING` decision so `sync_tearing_control()` stays
+/// lock- and allocation-free on every pump tick.
+fn allow_tearing_override() -> Option<bool> {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        parse_tearing_env(std::env::var("CORDIAL_ALLOW_TEARING").ok().as_deref())
+    })
+}
+
+/// Policy for attaching `wp_content_type_v1` (`CONTENT_TYPE_GAME`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentTypePolicy {
+    /// `CORDIAL_CONTENT_TYPE=0|off|false|no`: disable `wp_content_type_v1`
+    /// on both canvas and parent surfaces.
+    Off,
+    /// Default: always attach to the canvas surface (owned exclusively by
+    /// Cordial); attach to GTK's parent surface pre-map (before map-time
+    /// compositor window rules run) or on non-Hyprland compositors, and never
+    /// post-map on Hyprland where a user `content` rule could have already
+    /// constructed the surface's content-type object and trigger a fatal
+    /// `already_constructed` protocol error.
+    Auto,
+    /// `CORDIAL_CONTENT_TYPE=force`: attach to both canvas and parent surfaces
+    /// even post-map on Hyprland.
+    Force,
+}
+
+fn parse_content_type_policy(raw: Option<&str>) -> ContentTypePolicy {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no") => ContentTypePolicy::Off,
+        Some("force") => ContentTypePolicy::Force,
+        _ => ContentTypePolicy::Auto,
+    }
+}
+
+fn content_type_policy() -> ContentTypePolicy {
+    parse_content_type_policy(std::env::var("CORDIAL_CONTENT_TYPE").ok().as_deref())
+}
+
+fn should_attach_parent_content_type(
+    policy: ContentTypePolicy,
+    pre_map: bool,
+    is_hyprland: bool,
+) -> bool {
+    match policy {
+        ContentTypePolicy::Off => false,
+        ContentTypePolicy::Force => true,
+        ContentTypePolicy::Auto => pre_map || !is_hyprland,
+    }
+}
+
+/// Bind `wp_content_type_manager_v1`, attach `wp_content_type_v1(GAME)` to
+/// `surface`, and immediately destroy the temporary manager factory proxy
+/// (leaving the created `wp_content_type_v1` object alive per protocol spec).
+unsafe fn attach_game_content_type(
+    wl: &WlClient,
+    registry: *mut c_void,
+    global: (u32, u32),
+    surface: *mut c_void,
+) -> *mut c_void {
+    let (name, ver) = global;
+    let version = 1u32.min(ver);
+    // SAFETY: caller guarantees `registry` and `surface` are live proxies on
+    // this Wayland connection and `global` was advertised on `registry`.
+    unsafe {
+        let mgr = (wl.marshal_flags)(
+            registry,
+            WL_REGISTRY_BIND,
+            &CONTENT_TYPE_MANAGER_INTERFACE as *const WlInterface,
+            version,
+            0,
+            name,
+            c"wp_content_type_manager_v1".as_ptr(),
+            version,
+            std::ptr::null_mut::<c_void>(),
+        );
+        if mgr.is_null() {
+            return std::ptr::null_mut();
+        }
+        let ct = (wl.marshal_flags)(
+            mgr,
+            CONTENT_TYPE_MANAGER_GET_SURFACE_CONTENT_TYPE,
+            &CONTENT_TYPE_INTERFACE,
+            1,
+            0,
+            std::ptr::null_mut::<c_void>(),
+            surface,
+        );
+        if !ct.is_null() {
+            (wl.marshal_flags)(
+                ct,
+                CONTENT_TYPE_SET_CONTENT_TYPE,
+                std::ptr::null(),
+                1,
+                0,
+                CONTENT_TYPE_GAME,
+            );
+        }
+        (wl.marshal_flags)(
+            mgr,
+            CONTENT_TYPE_MANAGER_DESTROY,
+            std::ptr::null(),
+            1,
+            WL_MARSHAL_FLAG_DESTROY,
+        );
+        ct
+    }
+}
+
+/// Logical surface-local opaque rectangle covering the entire canvas surface,
+/// or `None` for degenerate non-positive dimensions.
+fn canvas_opaque_rect(w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
+    (w > 0 && h > 0).then_some((0, 0, w, h))
+}
+
+/// Apply an exact full-surface opaque region in logical coordinates to
+/// `surface`, destroying the temporary `wl_region` proxy immediately so no
+/// Wayland object leaks across resizes.
+///
+/// Does NOT commit `surface`: callers on startup commit before handing the
+/// surface to the engine, and callers during resize let the engine's own
+/// Vulkan/EGL present commit latch the region without racing Mesa's explicit
+/// sync state.
+unsafe fn set_surface_opaque_region(
+    wl: &WlClient,
+    compositor: *mut c_void,
+    surface: *mut c_void,
+    w: i32,
+    h: i32,
+) -> bool {
+    let Some((x, y, rw, rh)) = canvas_opaque_rect(w, h) else {
+        return false;
+    };
+    // SAFETY: caller guarantees `compositor` and `surface` are live Wayland
+    // proxies on the connection owning `wl`, and this function runs on the
+    // single Wayland pump thread. `wl_region` is destroyed with
+    // `WL_MARSHAL_FLAG_DESTROY` immediately after `set_opaque_region` copies
+    // its state into `surface`'s pending state.
+    unsafe {
+        let region = (wl.marshal_flags)(
+            compositor,
+            WL_COMPOSITOR_CREATE_REGION,
+            wl.region_interface,
+            1,
+            0,
+            std::ptr::null_mut::<c_void>(),
+        );
+        if region.is_null() {
+            return false;
+        }
+        (wl.marshal_flags)(region, WL_REGION_ADD, std::ptr::null(), 1, 0, x, y, rw, rh);
+        (wl.marshal_flags)(surface, WL_SURFACE_SET_OPAQUE_REGION, std::ptr::null(), 1, 0, region);
+        (wl.marshal_flags)(
+            region,
+            WL_REGION_DESTROY,
+            std::ptr::null(),
+            1,
+            WL_MARSHAL_FLAG_DESTROY,
+        );
+    }
+    true
+}
+
 // ----------------------------------------------------- subsurface opcodes
 //
 // `wl_subcompositor`/`wl_subsurface` are core protocol, so their
@@ -1196,6 +1509,31 @@ pub struct WaylandWindow {
     /// header-bar height change moves the subsurface exactly once, rather than
     /// re-sending `set_position` on every tick.
     placed_at: Mutex<(i32, i32)>,
+    /// Last logical `(w, h)` sent via `wl_surface.set_opaque_region` on the
+    /// canvas subsurface, so unchanged pump ticks emit zero region traffic.
+    canvas_opaque_size: Mutex<Option<(i32, i32)>>,
+    /// Owned `wp_content_type_v1` proxies (canvas and toplevel), kept alive
+    /// for the process lifetime so `CONTENT_TYPE_GAME` stays in effect.
+    #[allow(dead_code)]
+    canvas_content_type: *mut c_void,
+    #[allow(dead_code)]
+    parent_content_type: *mut c_void,
+    /// Optional `wp_tearing_control_manager_v1` bound at version 1, or null
+    /// when the compositor does not advertise tearing control.
+    tearing_control_manager: *mut c_void,
+    /// Lazily created `wp_tearing_control_v1` attached to `parent_surface`
+    /// only if async tearing is ever requested (never created for default
+    /// MAILBOX/FIFO/VRR sessions, and never attached to `self.surface` where
+    /// Mesa's Vulkan WSI owns tearing control).
+    parent_tearing_control: Mutex<*mut c_void>,
+    /// Last tearing presentation hint committed on `parent_tearing_control`.
+    tearing_hint_async: AtomicBool,
+    /// True while `reconcile_stacking` has temporarily nudged the subsurface
+    /// by 1 px on Hyprland so direct scanout yields a frame to GTK's
+    /// `stacking_gate` without shrinking `content_rect` or resizing swapchains.
+    arming_ds_nudge: AtomicBool,
+    /// True when the live Wayland registry advertised a `hyprland_*` global.
+    is_hyprland: bool,
     egl_window: Mutex<*mut c_void>,
 
     xkb: Mutex<Option<XkbState>>,
@@ -1385,11 +1723,17 @@ struct Globals {
     text_input_manager: Option<(u32, u32)>,
     pointer_constraints: Option<(u32, u32)>,
     relative_pointer_manager: Option<(u32, u32)>,
+    content_type_manager: Option<(u32, u32)>,
+    tearing_control_manager: Option<(u32, u32)>,
     /// Only whether it exists, never bound: GDK binds `wp_presentation` for the
     /// window's own frames, and the question here is whether GDK's frame
     /// timings can report a presentation at all. See
     /// `HostWindow::present_probe_committed`.
     presentation: bool,
+    /// True when the live Wayland compositor advertises any `hyprland_*`
+    /// protocol global, distinguishing real Hyprland from nested compositors
+    /// (sway, gamescope) that inherit `HYPRLAND_INSTANCE_SIGNATURE`.
+    hyprland: bool,
 }
 
 unsafe extern "C" fn registry_global(
@@ -1427,7 +1771,10 @@ unsafe extern "C" fn registry_global(
         "zwp_text_input_manager_v3" => globals.text_input_manager = Some((name, version)),
         "zwp_pointer_constraints_v1" => globals.pointer_constraints = Some((name, version)),
         "zwp_relative_pointer_manager_v1" => globals.relative_pointer_manager = Some((name, version)),
+        "wp_content_type_manager_v1" => globals.content_type_manager = Some((name, version)),
+        "wp_tearing_control_manager_v1" => globals.tearing_control_manager = Some((name, version)),
         "wp_presentation" => globals.presentation = true,
+        other if other.starts_with("hyprland_") => globals.hyprland = true,
         _ => {}
     }
 }
@@ -1596,6 +1943,73 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
     // bringing up its surface; not reproduced here. `pump` applies it.
     FULLSCREEN_AFTER_FIRST_PRESENT.store(saved_fullscreen, Ordering::Relaxed);
 
+    // Realize the GTK toplevel before `present()` so we can walk the live
+    // Wayland registry first:
+    // 1. Detect real Hyprland via advertised `hyprland_*` globals (rather than
+    //    env vars inherited by nested sway/gamescope) and configure the
+    //    visibility anchor before the initial map.
+    // 2. Attach `wp_content_type_v1(GAME)` to GTK's parent `wl_surface`
+    //    *before* the window maps, so compositors that apply static `content`
+    //    window rules at map time (such as Hyprland's `Window.cpp`) reuse our
+    //    existing object instead of raising a fatal `already_constructed`
+    //    protocol error.
+    let ct_policy = content_type_policy();
+    host.realize();
+
+    let walk_registry = |display: *mut c_void| -> Result<(*mut c_void, &'static mut Globals), String> {
+        let registry = unsafe {
+            (wl.marshal_flags)(
+                display,
+                WL_DISPLAY_GET_REGISTRY,
+                wl.registry_interface,
+                1,
+                0,
+                std::ptr::null_mut::<c_void>(),
+            )
+        };
+        if registry.is_null() {
+            return Err("wl_display_get_registry failed".into());
+        }
+        // Leaked on purpose: the registry proxy stays registered for the
+        // process lifetime and `wl_registry.global` may fire on hotplug.
+        let globals: &'static mut Globals = Box::leak(Box::new(Globals::default()));
+        unsafe {
+            (wl.add_listener)(
+                registry,
+                &REGISTRY_LISTENER as *const RegistryListener as *const c_void,
+                globals as *mut Globals as *mut c_void,
+            );
+            if (wl.roundtrip)(display) < 0 {
+                return Err("wl_display_roundtrip failed while enumerating globals".into());
+            }
+        }
+        Ok((registry, globals))
+    };
+
+    let mut early_walk: Option<(*mut c_void, *mut c_void, &'static mut Globals)> = None;
+    let mut pre_map_parent_surface: *mut c_void = std::ptr::null_mut();
+    let mut parent_content_type: *mut c_void = std::ptr::null_mut();
+
+    if let Some(pre_display) = host.wl_display() {
+        let (registry, globals) = walk_registry(pre_display)?;
+        host.set_compositor_is_hyprland(globals.hyprland);
+        if let (Some(ct_global), Some(parent_surf)) =
+            (globals.content_type_manager, host.wl_surface())
+        {
+            if should_attach_parent_content_type(ct_policy, true, globals.hyprland) {
+                // SAFETY: `registry` and `parent_surf` are live pre-map proxies
+                // on `pre_display`. GTK's upcoming `present()` commit latches
+                // the content type atomically with the initial map.
+                parent_content_type =
+                    unsafe { attach_game_content_type(&wl, registry, ct_global, parent_surf) };
+                if !parent_content_type.is_null() {
+                    pre_map_parent_surface = parent_surf;
+                }
+            }
+        }
+        early_walk = Some((pre_display, registry, globals));
+    }
+
     host.present();
     host.wait_until_mapped(std::time::Duration::from_secs(5))?;
 
@@ -1625,52 +2039,17 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
     let (cx, cy, cw, ch) =
         host.content_rect().ok_or_else(|| "GTK's window has no content allocation".to_string())?;
 
-    // ---- registry: walk every global, remembering the ones this backend
-    // needs, then roundtrip so the walk is known to be complete before
-    // anything tries to bind from it.
-    //
-    // This runs on GDK's connection and its default queue, so the roundtrip
-    // also dispatches whatever GTK had waiting. That is fine — it is the same
-    // thread GTK's main loop runs on — but it is why nothing here may assume
-    // it is the only code touching the connection.
-    let registry = unsafe {
-        (wl.marshal_flags)(
-            display,
-            WL_DISPLAY_GET_REGISTRY,
-            wl.registry_interface,
-            1,
-            0,
-            std::ptr::null_mut::<c_void>(),
-        )
-    };
-    if registry.is_null() {
-        return Err("wl_display_get_registry failed".into());
-    }
-    // Leaked on purpose, and this is not tidiness that got away.
-    //
-    // The registry proxy is never destroyed, so its listener stays registered
-    // for the process's whole life, and `wl_registry.global` fires again
-    // whenever the compositor adds one — a monitor hotplug, a seat appearing.
-    // A `&mut` to a local here would have `open()`'s stack frame under it,
-    // long since returned and reused, and `registry_global` writes through
-    // that pointer. That is the *exact* shape of §1a's bug 2, where a
-    // stack-local `XdgSurfaceListener` stayed registered and the first
-    // configure that arrived afterwards jumped through reused stack bytes; the
-    // only difference is that this one writes rather than calls, so it would
-    // corrupt something instead of crashing where it happened. Not observed to
-    // fire — a global has to arrive that this file matches on — which is why
-    // it is worth fixing now rather than after it does.
-    let globals: &'static mut Globals = Box::leak(Box::new(Globals::default()));
-    unsafe {
-        (wl.add_listener)(
-            registry,
-            &REGISTRY_LISTENER as *const RegistryListener as *const c_void,
-            globals as *mut Globals as *mut c_void,
-        );
-        if (wl.roundtrip)(display) < 0 {
-            return Err("wl_display_roundtrip failed while enumerating globals".into());
+    // Reuse the pre-map registry walk when GTK's display matches (the normal
+    // case); otherwise fall back to walking the registry post-map.
+    let (registry, globals) = match early_walk {
+        Some((pre_display, registry, globals)) if pre_display == display => (registry, globals),
+        _ => {
+            let (registry, globals) = walk_registry(display)?;
+            host.set_compositor_is_hyprland(globals.hyprland);
+            (registry, globals)
         }
-    }
+    };
+    let is_hyprland = globals.hyprland;
 
     let Some((compositor_name, compositor_ver)) = globals.compositor else {
         return Err("compositor advertises no wl_compositor".into());
@@ -1833,6 +2212,50 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
     if subsurface.is_null() {
         return Err("wl_subcompositor.get_subsurface failed".into());
     }
+    // Optional presentation hints: content type (`game`) and tearing control.
+    // Both fall back silently when the compositor does not advertise them.
+    let canvas_content_type = match globals.content_type_manager {
+        Some(ct_global) if ct_policy != ContentTypePolicy::Off => {
+            // SAFETY: `surface` is freshly created and exclusively owned by
+            // Cordial, so `get_surface_content_type` can never collide.
+            unsafe { attach_game_content_type(&wl, registry, ct_global, surface) }
+        }
+        _ => std::ptr::null_mut(),
+    };
+    let mut parent_ct_attached_post_map = false;
+    if pre_map_parent_surface != parent_surface {
+        // Pre-map attachment did not cover the mapped `parent_surface` (e.g.
+        // `wl_surface` was unavailable before `present()`). Only attach
+        // post-map when safe (`!is_hyprland` or `CORDIAL_CONTENT_TYPE=force`).
+        parent_content_type = std::ptr::null_mut();
+        if let Some(ct_global) = globals.content_type_manager {
+            if should_attach_parent_content_type(ct_policy, false, is_hyprland) {
+                // SAFETY: `registry` and `parent_surface` are live proxies on
+                // this connection, and `should_attach_parent_content_type`
+                // guards against post-map Hyprland rule collisions.
+                parent_content_type =
+                    unsafe { attach_game_content_type(&wl, registry, ct_global, parent_surface) };
+                parent_ct_attached_post_map = !parent_content_type.is_null();
+            }
+        }
+    }
+    let tearing_control_manager = match globals.tearing_control_manager {
+        Some((name, ver)) => bind(
+            name,
+            1,
+            ver,
+            &TEARING_CONTROL_MANAGER_INTERFACE,
+            "wp_tearing_control_manager_v1",
+        ),
+        None => std::ptr::null_mut(),
+    };
+
+    // Declare the full logical canvas opaque before the initial commit so
+    // compositors never classify alpha-carrying swapchains as translucent.
+    // SAFETY: `compositor` and `surface` are live proxies created above.
+    let initial_opaque_set = unsafe { set_surface_opaque_region(&wl, compositor, surface, cw, ch) };
+    let initial_opaque_size = initial_opaque_set.then_some((cw, ch));
+
     unsafe {
         // Desync is what makes the engine's own commits take effect when the
         // engine makes them. A subsurface is created *synchronised*, meaning
@@ -1843,10 +2266,19 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
         (wl.marshal_flags)(subsurface, WL_SUBSURFACE_SET_POSITION, std::ptr::null(), 1, 0, cx, cy);
         (wl.marshal_flags)(surface, WL_SURFACE_COMMIT, std::ptr::null(), 1, 0);
     }
-    // `set_position` is latched on the *parent's* next commit, so the canvas
-    // sits at (0,0) — under the header bar — until GTK draws again.
+    // `set_position` and any post-map `parent_content_type` are latched on the
+    // *parent's* next commit, so request a GTK repaint and commit
+    // `parent_surface` after `host.pump()` when content type was attached
+    // post-map.
     host.queue_commit();
     host.pump();
+    if parent_ct_attached_post_map {
+        // SAFETY: `parent_surface` is GTK's live toplevel surface and we are
+        // on the GTK thread immediately after `host.pump()` returned.
+        unsafe {
+            (wl.marshal_flags)(parent_surface, WL_SURFACE_COMMIT, std::ptr::null(), 1, 0);
+        }
+    }
 
     println!(
         "[android] wayland: canvas {cw}x{ch} at ({cx},{cy}) as a subsurface of the libadwaita window, \
@@ -2056,6 +2488,14 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
         scale,
         input_scale: scale as f32 / reported_density(scale),
         placed_at: Mutex::new((cx, cy)),
+        canvas_opaque_size: Mutex::new(initial_opaque_size),
+        canvas_content_type,
+        parent_content_type,
+        tearing_control_manager,
+        parent_tearing_control: Mutex::new(std::ptr::null_mut()),
+        tearing_hint_async: AtomicBool::new(false),
+        arming_ds_nudge: AtomicBool::new(false),
+        is_hyprland,
         egl_window: Mutex::new(std::ptr::null_mut()),
         xkb: Mutex::new(None),
         pointer_pos: AtomicU64::new(pack_pointer_position(0.0, 0.0)),
@@ -2189,6 +2629,7 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static WaylandWind
     if !host.pointer_constraints.is_null() && !no_pointer_lock() && WaylandWindow::constrain_toplevel() {
         host.host.0.set_canvas_in_input_region(true);
     }
+    host.sync_tearing_control();
 
     Ok(host)
 }
@@ -2315,6 +2756,128 @@ impl WaylandWindow {
         }
     }
 
+    /// Keep the canvas subsurface's opaque region matched to its full logical
+    /// extent `(0, 0, w, h)`.
+    ///
+    /// Cached on `(w, h)` so steady-state pumps emit zero Wayland requests.
+    /// Does not commit `self.surface`: on resize, `apply_resize` immediately
+    /// prompts the engine to rebuild/present, and Mesa's present commit latches
+    /// the updated opaque region cleanly without racing explicit sync.
+    fn set_canvas_opaque_region(&self, w: i32, h: i32) {
+        if canvas_opaque_rect(w, h).is_none() {
+            return;
+        }
+        let mut cached = self.canvas_opaque_size.lock().unwrap_or_else(|e| e.into_inner());
+        if *cached == Some((w, h)) {
+            return;
+        }
+        // SAFETY: `self.compositor` and `self.surface` are live proxies for
+        // the process lifetime, and this runs on the single pump thread.
+        if unsafe { set_surface_opaque_region(&self.wl, self.compositor, self.surface, w, h) } {
+            *cached = Some((w, h));
+        }
+    }
+
+    /// Synchronise `wp_tearing_control_v1` on `parent_surface` with the active
+    /// swapchain's present mode and `CORDIAL_ALLOW_TEARING`.
+    ///
+    /// Lazily creates the protocol object only if async tearing is ever
+    /// requested, so default MAILBOX / FIFO / VRR sessions incur zero tearing
+    /// protocol state. If tearing is later turned off, sends `vsync` explicitly
+    /// so compositors clear their tearing hint.
+    fn sync_tearing_control(&self) {
+        if self.tearing_control_manager.is_null() {
+            return;
+        }
+        let wants_async = should_request_async_tearing(
+            SWAPCHAIN_IMMEDIATE.load(Ordering::Acquire),
+            allow_tearing_override(),
+        );
+        let current_async = self.tearing_hint_async.load(Ordering::Acquire);
+        if wants_async == current_async {
+            return;
+        }
+        let mut slot = self.parent_tearing_control.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_null() {
+            if !wants_async {
+                return;
+            }
+            // SAFETY: `tearing_control_manager` and `parent_surface` are live
+            // proxies on this connection; `get_tearing_control` has signature
+            // "no". GTK4 does not use `wp_tearing_control_v1`, and Mesa only
+            // touches `self.surface`, so attaching to `parent_surface` cannot
+            // raise `tearing_control_exists`.
+            let tc = unsafe {
+                (self.wl.marshal_flags)(
+                    self.tearing_control_manager,
+                    TEARING_CONTROL_MANAGER_GET_TEARING_CONTROL,
+                    &TEARING_CONTROL_INTERFACE,
+                    1,
+                    0,
+                    std::ptr::null_mut::<c_void>(),
+                    self.parent_surface,
+                )
+            };
+            if tc.is_null() {
+                return;
+            }
+            *slot = tc;
+        }
+        let hint = if wants_async {
+            TEARING_CONTROL_HINT_ASYNC
+        } else {
+            TEARING_CONTROL_HINT_VSYNC
+        };
+        // SAFETY: `*slot` is a live `wp_tearing_control_v1` proxy,
+        // `set_presentation_hint` has signature "u", and `parent_surface` is
+        // committed on the GTK thread between frames.
+        unsafe {
+            (self.wl.marshal_flags)(
+                *slot,
+                TEARING_CONTROL_SET_PRESENTATION_HINT,
+                std::ptr::null(),
+                1,
+                0,
+                hint,
+            );
+            (self.wl.marshal_flags)(self.parent_surface, WL_SURFACE_COMMIT, std::ptr::null(), 1, 0);
+        }
+        self.tearing_hint_async.store(wants_async, Ordering::Release);
+    }
+
+    /// Restore the canvas subsurface position if Hyprland's direct-scanout
+    /// arming nudge is currently active. When `commit_parent` is false, the
+    /// caller is about to issue `WL_SURFACE_COMMIT` on `parent_surface` itself
+    /// (e.g. `set_engine_stacking`), latching both requests atomically.
+    fn clear_arming_ds_nudge(&self, commit_parent: bool) {
+        if !self.arming_ds_nudge.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let (x, y) = *self.placed_at.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `self.subsurface` and `self.parent_surface` are live proxies
+        // on the single pump thread.
+        unsafe {
+            (self.wl.marshal_flags)(
+                self.subsurface,
+                WL_SUBSURFACE_SET_POSITION,
+                std::ptr::null(),
+                1,
+                0,
+                x,
+                y,
+            );
+            if commit_parent {
+                (self.wl.marshal_flags)(
+                    self.parent_surface,
+                    WL_SURFACE_COMMIT,
+                    std::ptr::null(),
+                    1,
+                    0,
+                );
+            }
+        }
+    }
+
     /// Keep the canvas over the window's content area.
     ///
     /// GTK owns the layout, so this reads the content widget's allocation
@@ -2380,12 +2943,18 @@ impl WaylandWindow {
         // and the placement lands as a side effect of the resize. That is why
         // this survived: the launcher everybody uses papers over it, and only a
         // direct run whose geometry never changes shows it.
+        // Keep the canvas subsurface's opaque region exact in logical surface
+        // coordinates before telling the engine about any new size, so the
+        // next frame commit latches full-surface opacity for direct scanout.
+        self.set_canvas_opaque_region(w, h);
+
         let first = !EVER_PLACED.swap(true, Ordering::Relaxed);
         if moved || first {
+            let nudge = if self.arming_ds_nudge.load(Ordering::Acquire) { 1 } else { 0 };
             INSTR_SET_POSITIONS.fetch_add(1, Ordering::Relaxed);
             INSTR_QUEUE_COMMITS.fetch_add(1, Ordering::Relaxed);
             if instr_on() {
-                eprintln!("[instr] set_position({x}, {y}) size={w}x{h}");
+                eprintln!("[instr] set_position({x}, {}) size={w}x{h}", y + nudge);
             }
             // SAFETY: `self.subsurface` is a live proxy for the process's
             // lifetime and `set_position`'s signature is "ii".
@@ -2397,7 +2966,7 @@ impl WaylandWindow {
                     1,
                     0,
                     x,
-                    y,
+                    y + nudge,
                 );
             }
             // Latched on the parent's commit, not ours — see `HostWindow::
@@ -3121,6 +3690,38 @@ impl WaylandWindow {
             Step::Idle => {}
             Step::Arm => {
                 self.host.0.arm_present_probe();
+                // On Hyprland (when the 1 px visibility anchor is not active),
+                // fullscreen direct scanout skips compositor rendering and
+                // sends presentation feedback only to the scanned-out
+                // subsurface (`Monitor.cpp:attemptDirectScanout`). Nudging the
+                // subsurface by 1 px while arming makes
+                // `surf->extends() != res->extends()` without resizing the
+                // swapchain, letting GTK's probe frame present immediately.
+                if self.is_hyprland && !self.host.0.visibility_anchor_active() {
+                    let (x, y) = *self.placed_at.lock().unwrap_or_else(|e| e.into_inner());
+                    if y == 0 && !self.arming_ds_nudge.swap(true, Ordering::AcqRel) {
+                        // SAFETY: `self.subsurface` and `self.parent_surface`
+                        // are live proxies on the single pump thread.
+                        unsafe {
+                            (self.wl.marshal_flags)(
+                                self.subsurface,
+                                WL_SUBSURFACE_SET_POSITION,
+                                std::ptr::null(),
+                                1,
+                                0,
+                                x,
+                                y + 1,
+                            );
+                            (self.wl.marshal_flags)(
+                                self.parent_surface,
+                                WL_SURFACE_COMMIT,
+                                std::ptr::null(),
+                                1,
+                                0,
+                            );
+                        }
+                    }
+                }
                 if super::input::trace_text() {
                     println!("[android] wayland: canvas lowering armed, waiting for a GTK frame");
                 }
@@ -3136,11 +3737,17 @@ impl WaylandWindow {
                     );
                     self.host.0.disarm_present_probe(false);
                 }
+                // Restore `(x, y)` before `set_engine_stacking` so it latches
+                // atomically with `place_below` on the same parent commit
+                // (`set_engine_stacking` has no early returns and always
+                // commits `self.parent_surface`).
+                self.clear_arming_ds_nudge(false);
                 self.set_engine_stacking(false, prepared);
             }
             Step::GiveUp { attempt } => {
                 let report = self.host.0.present_probe_report();
                 self.host.0.disarm_present_probe(true);
+                self.clear_arming_ds_nudge(true);
                 // The first, then every tenth: a GTK that is not presenting is
                 // retried once a second for as long as the box has focus, and a
                 // line each time would bury everything else in the log.
@@ -3151,8 +3758,17 @@ impl WaylandWindow {
                     );
                 }
             }
-            Step::Cancel => self.host.0.disarm_present_probe(true),
-            Step::Raise => self.set_engine_stacking(true, false),
+            Step::Cancel => {
+                self.host.0.disarm_present_probe(true);
+                self.clear_arming_ds_nudge(true);
+            }
+            Step::Raise => {
+                // `set_engine_stacking` has no early returns and always
+                // commits `self.parent_surface`, latching the restored `(x, y)`
+                // atomically with `place_above`.
+                self.clear_arming_ds_nudge(false);
+                self.set_engine_stacking(true, false);
+            }
         }
     }
 
@@ -7170,6 +7786,7 @@ impl WaylandWindow {
             self.host.0.set_fullscreen(true);
         }
         self.sync_canvas_geometry();
+        self.sync_tearing_control();
         self.sync_ime_focus();
         self.sync_text_overlay();
         // Every tick, not only on the edges: a lowering waits for GTK to commit
@@ -8169,5 +8786,140 @@ mod tests {
         assert_eq!(editor_key_for('c' as _, "\u{3}", META_CTRL_ON), Some(EditorKey::Copy));
         assert_eq!(editor_key_for('x' as _, "\u{18}", META_CTRL_ON), Some(EditorKey::Cut));
         assert_eq!(editor_key_for('v' as _, "", META_CTRL_ON | META_SHIFT_ON), None);
+    }
+
+    /// Pin `wp_content_type_v1` and `wp_tearing_control_v1` wire tables and
+    /// opcode constants against upstream `wayland-scanner private-code`.
+    #[test]
+    fn presentation_protocol_tables_match_wayland_scanner() {
+        fn cstr_str(p: *const c_char) -> &'static str {
+            // SAFETY: every string pointer in these tables is a `'static` C literal.
+            unsafe { CStr::from_ptr(p) }.to_str().expect("ASCII literal")
+        }
+
+        assert_eq!(cstr_str(CONTENT_TYPE_MANAGER_INTERFACE.name), "wp_content_type_manager_v1");
+        assert_eq!(cstr_str(CONTENT_TYPE_MANAGER_METHODS[0].name), "destroy");
+        assert_eq!(cstr_str(CONTENT_TYPE_MANAGER_METHODS[0].signature), "");
+        assert_eq!(cstr_str(CONTENT_TYPE_MANAGER_METHODS[1].name), "get_surface_content_type");
+        assert_eq!(cstr_str(CONTENT_TYPE_MANAGER_METHODS[1].signature), "no");
+        assert_eq!(CONTENT_TYPE_MANAGER_DESTROY, 0);
+        assert_eq!(CONTENT_TYPE_MANAGER_GET_SURFACE_CONTENT_TYPE, 1);
+
+        assert_eq!(cstr_str(CONTENT_TYPE_INTERFACE.name), "wp_content_type_v1");
+        assert_eq!(cstr_str(CONTENT_TYPE_METHODS[0].name), "destroy");
+        assert_eq!(cstr_str(CONTENT_TYPE_METHODS[0].signature), "");
+        assert_eq!(cstr_str(CONTENT_TYPE_METHODS[1].name), "set_content_type");
+        assert_eq!(cstr_str(CONTENT_TYPE_METHODS[1].signature), "u");
+        assert_eq!(CONTENT_TYPE_DESTROY, 0);
+        assert_eq!(CONTENT_TYPE_SET_CONTENT_TYPE, 1);
+        assert_eq!(CONTENT_TYPE_GAME, 3);
+
+        assert_eq!(cstr_str(TEARING_CONTROL_MANAGER_INTERFACE.name), "wp_tearing_control_manager_v1");
+        assert_eq!(cstr_str(TEARING_CONTROL_MANAGER_METHODS[0].name), "destroy");
+        assert_eq!(cstr_str(TEARING_CONTROL_MANAGER_METHODS[0].signature), "");
+        assert_eq!(cstr_str(TEARING_CONTROL_MANAGER_METHODS[1].name), "get_tearing_control");
+        assert_eq!(cstr_str(TEARING_CONTROL_MANAGER_METHODS[1].signature), "no");
+        assert_eq!(TEARING_CONTROL_MANAGER_DESTROY, 0);
+        assert_eq!(TEARING_CONTROL_MANAGER_GET_TEARING_CONTROL, 1);
+
+        // Critical upstream opcode order: `set_presentation_hint` is 0, `destroy` is 1.
+        assert_eq!(cstr_str(TEARING_CONTROL_INTERFACE.name), "wp_tearing_control_v1");
+        assert_eq!(cstr_str(TEARING_CONTROL_METHODS[0].name), "set_presentation_hint");
+        assert_eq!(cstr_str(TEARING_CONTROL_METHODS[0].signature), "u");
+        assert_eq!(cstr_str(TEARING_CONTROL_METHODS[1].name), "destroy");
+        assert_eq!(cstr_str(TEARING_CONTROL_METHODS[1].signature), "");
+        assert_eq!(TEARING_CONTROL_SET_PRESENTATION_HINT, 0);
+        assert_eq!(TEARING_CONTROL_DESTROY, 1);
+        assert_eq!(TEARING_CONTROL_HINT_VSYNC, 0);
+        assert_eq!(TEARING_CONTROL_HINT_ASYNC, 1);
+
+        for (iface, methods) in [
+            (&CONTENT_TYPE_MANAGER_INTERFACE, CONTENT_TYPE_MANAGER_METHODS.len()),
+            (&CONTENT_TYPE_INTERFACE, CONTENT_TYPE_METHODS.len()),
+            (&TEARING_CONTROL_MANAGER_INTERFACE, TEARING_CONTROL_MANAGER_METHODS.len()),
+            (&TEARING_CONTROL_INTERFACE, TEARING_CONTROL_METHODS.len()),
+        ] {
+            assert_eq!(iface.version, 1);
+            assert_eq!(iface.method_count, methods as c_int);
+            assert_eq!(iface.event_count, 0);
+            assert!(iface.events.is_null());
+        }
+    }
+
+    #[test]
+    fn registry_captures_optional_presentation_globals_and_tolerates_absence() {
+        let mut globals = Globals::default();
+        let data = &mut globals as *mut Globals as *mut c_void;
+        // Compositor advertising neither protocol leaves both None and hyprland false.
+        unsafe { registry_global(data, std::ptr::null_mut(), 1, c"wl_compositor".as_ptr(), 6) };
+        assert_eq!(globals.content_type_manager, None);
+        assert_eq!(globals.tearing_control_manager, None);
+        assert!(!globals.hyprland);
+
+        // Compositor advertising both captures their global names and versions.
+        unsafe {
+            registry_global(data, std::ptr::null_mut(), 70, c"wp_content_type_manager_v1".as_ptr(), 1);
+            registry_global(data, std::ptr::null_mut(), 71, c"wp_tearing_control_manager_v1".as_ptr(), 1);
+            registry_global(
+                data,
+                std::ptr::null_mut(),
+                72,
+                c"hyprland_toplevel_export_manager_v1".as_ptr(),
+                2,
+            );
+        }
+        assert_eq!(globals.content_type_manager, Some((70, 1)));
+        assert_eq!(globals.tearing_control_manager, Some((71, 1)));
+        assert!(globals.hyprland);
+    }
+
+    #[test]
+    fn content_type_policy_avoids_post_map_hyprland_rule_collision() {
+        assert_eq!(parse_content_type_policy(None), ContentTypePolicy::Auto);
+        assert_eq!(parse_content_type_policy(Some("")), ContentTypePolicy::Auto);
+        assert_eq!(parse_content_type_policy(Some("off")), ContentTypePolicy::Off);
+        assert_eq!(parse_content_type_policy(Some("0")), ContentTypePolicy::Off);
+        assert_eq!(parse_content_type_policy(Some("force")), ContentTypePolicy::Force);
+
+        // Pre-map attachment on Hyprland is safe (rules reuse existing object).
+        assert!(should_attach_parent_content_type(ContentTypePolicy::Auto, true, true));
+        // Post-map attachment on Hyprland is skipped in Auto to avoid fatal
+        // `already_constructed` when a user `content` window rule exists.
+        assert!(!should_attach_parent_content_type(ContentTypePolicy::Auto, false, true));
+        // Non-Hyprland compositors attach safely in both pre-map and post-map.
+        assert!(should_attach_parent_content_type(ContentTypePolicy::Auto, false, false));
+        // Explicit `off` / `force` overrides.
+        assert!(!should_attach_parent_content_type(ContentTypePolicy::Off, true, false));
+        assert!(should_attach_parent_content_type(ContentTypePolicy::Force, false, true));
+    }
+
+    #[test]
+    fn canvas_opaque_rect_covers_full_logical_surface_and_rejects_degenerate_sizes() {
+        // HiDPI 3456x2234 at scale 2 is 1728x1117 logical surface coordinates.
+        assert_eq!(canvas_opaque_rect(1728, 1117), Some((0, 0, 1728, 1117)));
+        assert_eq!(canvas_opaque_rect(1280, 720), Some((0, 0, 1280, 720)));
+        assert_eq!(canvas_opaque_rect(0, 720), None);
+        assert_eq!(canvas_opaque_rect(1280, 0), None);
+        assert_eq!(canvas_opaque_rect(-1, 720), None);
+        assert_eq!(canvas_opaque_rect(1280, -1), None);
+    }
+
+    #[test]
+    fn tearing_hint_is_off_for_vrr_mailbox_default_and_on_only_for_immediate_or_opt_in() {
+        // Default VRR / MAILBOX / FIFO must never request async tearing.
+        assert_eq!(parse_tearing_env(None), None);
+        assert_eq!(parse_tearing_env(Some("")), None);
+        assert!(!should_request_async_tearing(false, parse_tearing_env(None)));
+        assert!(!should_request_async_tearing(false, parse_tearing_env(Some(""))));
+        // IMMEDIATE enables async tearing by default.
+        assert!(should_request_async_tearing(true, parse_tearing_env(None)));
+        // Explicit user opt-in enables async tearing even if swapchain isn't IMMEDIATE yet.
+        assert!(should_request_async_tearing(false, parse_tearing_env(Some("1"))));
+        assert!(should_request_async_tearing(false, parse_tearing_env(Some("on"))));
+        assert!(should_request_async_tearing(false, parse_tearing_env(Some("true"))));
+        // Explicit opt-out disables async tearing even on IMMEDIATE.
+        assert!(!should_request_async_tearing(true, parse_tearing_env(Some("0"))));
+        assert!(!should_request_async_tearing(true, parse_tearing_env(Some("off"))));
+        assert!(!should_request_async_tearing(true, parse_tearing_env(Some("false"))));
     }
 }

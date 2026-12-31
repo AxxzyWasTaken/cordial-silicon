@@ -226,6 +226,54 @@ const VK_PRESENT_MODE_MAILBOX_KHR: i32 = 1;
 const VK_PRESENT_MODE_FIFO_KHR: i32 = 2;
 const VK_PRESENT_MODE_FIFO_RELAXED_KHR: i32 = 3;
 
+/// `VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR`.
+const VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR: u32 = 0x1;
+
+/// Minimum swapchain image count target for `present_mode` to avoid acquire
+/// stalls: `MAILBOX` needs `>= 3` (front, queued replacement, rendering) and
+/// `IMMEDIATE` benefits from `>= 4` when the surface allows it so back-to-back
+/// uncapped frames do not block waiting on scanout release.
+fn target_min_image_count(present_mode: i32) -> u32 {
+    match present_mode {
+        VK_PRESENT_MODE_IMMEDIATE_KHR => 4,
+        VK_PRESENT_MODE_MAILBOX_KHR => 3,
+        _ => 0,
+    }
+}
+
+/// Choose a spec-valid `minImageCount` for `present_mode` clamped to
+/// `[caps_min, caps_max]` (`caps_max == 0` means unlimited per Vulkan spec
+/// `VUID-VkSwapchainCreateInfoKHR-minImageCount-01272`).
+///
+/// Never lowers a valid caller request below `requested` unless `requested`
+/// itself exceeds a non-zero `caps_max`.
+fn select_swapchain_image_count(
+    requested: u32,
+    present_mode: i32,
+    caps_min: u32,
+    caps_max: u32,
+) -> u32 {
+    let desired = requested
+        .max(target_min_image_count(present_mode))
+        .max(caps_min);
+    if caps_max != 0 {
+        desired.min(caps_max)
+    } else {
+        desired
+    }
+}
+
+/// Prefer `VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR` when the surface advertises it
+/// so Wayland compositors can treat the swapchain as opaque for direct scanout,
+/// without ever setting an unsupported bit (`VUID-VkSwapchainCreateInfoKHR-compositeAlpha-01280`).
+fn select_composite_alpha(requested: u32, supported_composite_alpha: u32) -> u32 {
+    if supported_composite_alpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR != 0 {
+        VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+    } else {
+        requested
+    }
+}
+
 fn present_mode_name(mode: i32) -> &'static str {
     match mode {
         VK_PRESENT_MODE_IMMEDIATE_KHR => "IMMEDIATE",
@@ -473,6 +521,37 @@ extern "C" fn vk_get_instance_proc_addr(instance: *mut c_void, name: *const c_ch
             );
             vk_queue_present_khr as *const () as *mut c_void
         }
+        // Interposed on first call per thread to pin the Vulkan submit thread
+        // to P-cores on hybrid CPUs, using dedicated instance/direct/ETC slots
+        // so instance and non-emulating device lookups can never overwrite an
+        // emulating device's `vulkan_etc` wrapper.
+        b"vkQueueSubmit" => {
+            // SAFETY: `h.get_instance_proc_addr` is the host loader's real
+            // `vkGetInstanceProcAddr`, `instance` is a live `VkInstance`, and
+            // `name` is the NUL-terminated `"vkQueueSubmit"` matched above.
+            let p = unsafe { (h.get_instance_proc_addr)(instance, name) };
+            resolve_submit_dispatch(
+                p,
+                |host_p| super::vulkan_etc::hook(bytes, host_p, std::ptr::null_mut()),
+                &HOST_INSTANCE_QUEUE_SUBMIT_DIRECT,
+                &HOST_INSTANCE_QUEUE_SUBMIT_ETC,
+                vk_instance_queue_submit_direct as *const () as *mut c_void,
+                vk_instance_queue_submit_etc as *const () as *mut c_void,
+            )
+        }
+        b"vkQueueSubmit2" | b"vkQueueSubmit2KHR" => {
+            // SAFETY: same as `vkQueueSubmit` above; `name` is the
+            // NUL-terminated `"vkQueueSubmit2"` / `"vkQueueSubmit2KHR"`.
+            let p = unsafe { (h.get_instance_proc_addr)(instance, name) };
+            resolve_submit_dispatch(
+                p,
+                |host_p| super::vulkan_etc::hook(bytes, host_p, std::ptr::null_mut()),
+                &HOST_INSTANCE_QUEUE_SUBMIT2_DIRECT,
+                &HOST_INSTANCE_QUEUE_SUBMIT2_ETC,
+                vk_instance_queue_submit2_direct as *const () as *mut c_void,
+                vk_instance_queue_submit2_etc as *const () as *mut c_void,
+            )
+        }
         // Interposed for its *first argument* and nothing else. Asking the
         // driver which present modes a surface supports needs a
         // `VkPhysicalDevice`, and `vkCreateSwapchainKHR` is handed a
@@ -594,6 +673,28 @@ extern "C" fn vk_get_device_proc_addr(device: *mut c_void, name: *const c_char) 
             HOST_QUEUE_PRESENT.store(host(device, name) as usize, std::sync::atomic::Ordering::Relaxed);
             vk_queue_present_khr as *const () as *mut c_void
         }
+        b"vkQueueSubmit" => {
+            let p = host(device, name);
+            resolve_submit_dispatch(
+                p,
+                |host_p| super::vulkan_etc::hook(bytes, host_p, device),
+                &HOST_DEVICE_QUEUE_SUBMIT_DIRECT,
+                &HOST_DEVICE_QUEUE_SUBMIT_ETC,
+                vk_device_queue_submit_direct as *const () as *mut c_void,
+                vk_device_queue_submit_etc as *const () as *mut c_void,
+            )
+        }
+        b"vkQueueSubmit2" | b"vkQueueSubmit2KHR" => {
+            let p = host(device, name);
+            resolve_submit_dispatch(
+                p,
+                |host_p| super::vulkan_etc::hook(bytes, host_p, device),
+                &HOST_DEVICE_QUEUE_SUBMIT2_DIRECT,
+                &HOST_DEVICE_QUEUE_SUBMIT2_ETC,
+                vk_device_queue_submit2_direct as *const () as *mut c_void,
+                vk_device_queue_submit2_etc as *const () as *mut c_void,
+            )
+        }
         b"vkCreateSwapchainKHR" => {
             HOST_CREATE_SWAPCHAIN
                 .store(host(device, name) as usize, std::sync::atomic::Ordering::Relaxed);
@@ -698,12 +799,155 @@ fn normalize_acquire_result(rc: i32) -> i32 {
     }
 }
 
+/// Route a resolved `vkQueueSubmit` / `vkQueueSubmit2` entry point into
+/// isolated direct vs `vulkan_etc` wrapper slots so neither instance lookups
+/// nor non-emulating device lookups can overwrite an emulating device's ETC2
+/// decode wrapper, and a null host pointer always returns null without
+/// advertising an unsupported command.
+fn resolve_submit_dispatch(
+    host_ptr: *mut c_void,
+    hook_fn: impl FnOnce(*mut c_void) -> Option<*mut c_void>,
+    direct_slot: &std::sync::atomic::AtomicUsize,
+    etc_slot: &std::sync::atomic::AtomicUsize,
+    direct_trampoline: *mut c_void,
+    etc_trampoline: *mut c_void,
+) -> *mut c_void {
+    if host_ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    match hook_fn(host_ptr) {
+        Some(wrapper) if !wrapper.is_null() => {
+            etc_slot.store(wrapper as usize, std::sync::atomic::Ordering::Release);
+            etc_trampoline
+        }
+        _ => {
+            direct_slot.store(host_ptr as usize, std::sync::atomic::Ordering::Release);
+            direct_trampoline
+        }
+    }
+}
+
+/// Separate dispatch targets for instance vs device and direct vs `vulkan_etc`
+/// `vkQueueSubmit` / `vkQueueSubmit2` lookups so an emulating device's wrapper
+/// can never be overwritten by a subsequent instance or non-emulating lookup.
+static HOST_INSTANCE_QUEUE_SUBMIT_DIRECT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static HOST_INSTANCE_QUEUE_SUBMIT_ETC: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static HOST_DEVICE_QUEUE_SUBMIT_DIRECT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static HOST_DEVICE_QUEUE_SUBMIT_ETC: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+static HOST_INSTANCE_QUEUE_SUBMIT2_DIRECT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static HOST_INSTANCE_QUEUE_SUBMIT2_ETC: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static HOST_DEVICE_QUEUE_SUBMIT2_DIRECT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static HOST_DEVICE_QUEUE_SUBMIT2_ETC: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn dispatch_queue_submit(
+    slot: &std::sync::atomic::AtomicUsize,
+    role: &'static str,
+    queue: *mut c_void,
+    submit_count: u32,
+    submits: *const c_void,
+    fence: u64,
+) -> i32 {
+    crate::bionic::affinity::pin_current_render_thread_once(role);
+    let f = slot.load(std::sync::atomic::Ordering::Acquire);
+    if f == 0 {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    type Fn_ = extern "C" fn(*mut c_void, u32, *const c_void, u64) -> i32;
+    // SAFETY: resolved from the host loader (or `vulkan_etc`) for `vkQueueSubmit`
+    // or `vkQueueSubmit2` / `vkQueueSubmit2KHR`, all sharing `(VkQueue, u32, *const _, VkFence) -> VkResult`.
+    let f: Fn_ = unsafe { std::mem::transmute(f) };
+    f(queue, submit_count, submits, fence)
+}
+
+extern "C" fn vk_instance_queue_submit_direct(
+    queue: *mut c_void,
+    submit_count: u32,
+    submits: *const c_void,
+    fence: u64,
+) -> i32 {
+    dispatch_queue_submit(&HOST_INSTANCE_QUEUE_SUBMIT_DIRECT, "vkQueueSubmit", queue, submit_count, submits, fence)
+}
+
+extern "C" fn vk_instance_queue_submit_etc(
+    queue: *mut c_void,
+    submit_count: u32,
+    submits: *const c_void,
+    fence: u64,
+) -> i32 {
+    dispatch_queue_submit(&HOST_INSTANCE_QUEUE_SUBMIT_ETC, "vkQueueSubmit", queue, submit_count, submits, fence)
+}
+
+extern "C" fn vk_device_queue_submit_direct(
+    queue: *mut c_void,
+    submit_count: u32,
+    submits: *const c_void,
+    fence: u64,
+) -> i32 {
+    dispatch_queue_submit(&HOST_DEVICE_QUEUE_SUBMIT_DIRECT, "vkQueueSubmit", queue, submit_count, submits, fence)
+}
+
+extern "C" fn vk_device_queue_submit_etc(
+    queue: *mut c_void,
+    submit_count: u32,
+    submits: *const c_void,
+    fence: u64,
+) -> i32 {
+    dispatch_queue_submit(&HOST_DEVICE_QUEUE_SUBMIT_ETC, "vkQueueSubmit", queue, submit_count, submits, fence)
+}
+
+extern "C" fn vk_instance_queue_submit2_direct(
+    queue: *mut c_void,
+    submit_count: u32,
+    submits: *const c_void,
+    fence: u64,
+) -> i32 {
+    dispatch_queue_submit(&HOST_INSTANCE_QUEUE_SUBMIT2_DIRECT, "vkQueueSubmit2", queue, submit_count, submits, fence)
+}
+
+extern "C" fn vk_instance_queue_submit2_etc(
+    queue: *mut c_void,
+    submit_count: u32,
+    submits: *const c_void,
+    fence: u64,
+) -> i32 {
+    dispatch_queue_submit(&HOST_INSTANCE_QUEUE_SUBMIT2_ETC, "vkQueueSubmit2", queue, submit_count, submits, fence)
+}
+
+extern "C" fn vk_device_queue_submit2_direct(
+    queue: *mut c_void,
+    submit_count: u32,
+    submits: *const c_void,
+    fence: u64,
+) -> i32 {
+    dispatch_queue_submit(&HOST_DEVICE_QUEUE_SUBMIT2_DIRECT, "vkQueueSubmit2", queue, submit_count, submits, fence)
+}
+
+extern "C" fn vk_device_queue_submit2_etc(
+    queue: *mut c_void,
+    submit_count: u32,
+    submits: *const c_void,
+    fence: u64,
+) -> i32 {
+    dispatch_queue_submit(&HOST_DEVICE_QUEUE_SUBMIT2_ETC, "vkQueueSubmit2", queue, submit_count, submits, fence)
+}
+
 /// The real `vkQueuePresentKHR`, resolved on first request and then called
 /// through unchanged.
 static HOST_QUEUE_PRESENT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 extern "C" fn vk_queue_present_khr(queue: *mut c_void, info: *const c_void) -> i32 {
+    crate::bionic::affinity::pin_current_render_thread_once("vkQueuePresentKHR");
     crate::android::glcount::QUEUE_PRESENT
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // How evenly, not just how often. A count is a mean and a mean hides
@@ -1048,7 +1292,13 @@ extern "C" fn vk_create_device(
     let f: Fn_ = unsafe { std::mem::transmute(f) };
     let stripped = super::vulkan_etc::strip_device_features(physical_device, create_info);
     let info = stripped.as_ref().map_or(create_info, |s| s.as_ptr(create_info));
-    let rc = f(physical_device, info, allocator, device_out);
+    // Temporarily restore the full allowed CPU mask while the Vulkan ICD
+    // creates the logical device so driver helper threads (e.g. Mesa
+    // `util_queue` shader-compiler and submission workers) never inherit a
+    // P-core-only mask if `vkCreateDevice` is called from a pinned thread.
+    let rc = crate::bionic::affinity::with_unpinned_affinity(|| {
+        f(physical_device, info, allocator, device_out)
+    });
     // Puts back anything cleared in the caller's own structures for the call.
     drop(stripped);
     if rc == VK_SUCCESS && !device_out.is_null() {
@@ -1068,10 +1318,12 @@ static CREATED_DEVICE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 /// What the present-mode setting asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PresentModeChoice {
-    /// Forward whatever the engine put in `VkSwapchainCreateInfoKHR`. This is
-    /// the control for a measurement: `CORDIAL_PRESENT_MODE=off` reproduces the
-    /// behaviour of every build before this code existed, in the same session,
-    /// which is what AGENTS.md asks a timing claim to come with.
+    /// Forward whatever `presentMode` the engine put in
+    /// `VkSwapchainCreateInfoKHR`. `CORDIAL_PRESENT_MODE=off` leaves
+    /// `presentMode` untouched (while swapchain capability hygiene —
+    /// `minImageCount` clamping/buffering and `OPAQUE` `compositeAlpha` when
+    /// advertised — still applies and logs any change for direct scanout and
+    /// spec validity).
     Untouched,
     /// The first of these the driver advertises for this surface wins;
     /// if it advertises none of them, the engine's own choice stands.
@@ -1270,16 +1522,6 @@ fn supported_present_modes(surface: u64) -> Option<Vec<i32>> {
     }
     modes.truncate(count as usize);
     Some(modes)
-}
-
-/// What the driver will let this surface hold, as `(minImageCount,
-/// maxImageCount)`, with `0` for max meaning "no limit" exactly as the
-/// specification defines it.
-///
-/// `None` on the same terms as [`supported_present_modes`]: the question could
-/// not be asked, so the caller changes nothing rather than guessing.
-fn surface_image_count_limits(surface: u64) -> Option<(u32, u32)> {
-    surface_capabilities(surface).map(|c| (c.min_image_count, c.max_image_count))
 }
 
 /// The sRGB format with the same layout as a UNORM one, for the two the
@@ -1712,97 +1954,120 @@ extern "C" fn vk_create_swapchain_inner(
         if info.old_swapchain == 0 { "none" } else { "recreated" },
     );
     let asked = info.present_mode;
-
-    let PresentModeChoice::Prefer(preferences) = present_mode_choice() else {
-        println!(
-            "[android] vulkan: swapchain present mode {} (the engine's own choice; \
-             CORDIAL_PRESENT_MODE=off)",
-            present_mode_name(asked)
-        );
-        return f(device, create_info, allocator, swapchain_out);
-    };
-
-    let Some(supported) = supported_present_modes(info.surface) else {
-        println!(
-            "[android] vulkan: swapchain present mode {} (could not ask the driver what it \
-             supports, so the engine's own choice stands)",
-            present_mode_name(asked)
-        );
-        return f(device, create_info, allocator, swapchain_out);
-    };
-    let advertised: Vec<&str> = supported.iter().map(|&m| present_mode_name(m)).collect();
-
-    let chosen = preferences.iter().copied().find(|m| supported.contains(m)).unwrap_or(asked);
-    if chosen == asked {
-        println!(
-            "[android] vulkan: swapchain present mode {} (unchanged; driver offers {})",
-            present_mode_name(asked),
-            advertised.join(", ")
-        );
-        return f(device, create_info, allocator, swapchain_out);
-    }
-
-    println!(
-        "[android] vulkan: swapchain present mode {} -> {} (driver offers {})",
-        present_mode_name(asked),
-        present_mode_name(chosen),
-        advertised.join(", ")
-    );
-    // Substituting the mode alone leaves the swapchain sized for the mode the
-    // engine asked for, and that is not the same swapchain. FIFO is a queue:
-    // two images is enough, because the presentation engine hands one back
-    // every refresh. MAILBOX and IMMEDIATE are not queues -- the pending image
-    // is *replaced*, so with two images the only spare is the one on screen and
-    // the renderer stalls in `vkAcquireNextImageKHR` waiting for a refresh it
-    // was substituted in specifically to stop waiting for. Three is the count
-    // that makes the substitution mean anything.
-    //
-    // Raised, never lowered, and clamped to what the driver will hold:
-    // `maxImageCount == 0` is the specification's own "no limit" and not a
-    // limit of zero.
-    //
-    // Measured rather than assumed, and the answer is that this has never
-    // fired. On 2026-08-20 the engine asked for `minImageCount 3` on every
-    // swapchain; **on 2026-08-25, on the same build of Cordial and a current
-    // APK, every swapchain in the log asks for 4** -- first creation and
-    // recreation alike. The engine's request is not a constant and the older
-    // note read as though it were. The conclusion survives the correction,
-    // because both numbers are already at least three, so the raise below stays
-    // untaken; but nobody should quote "the engine asks for three" as a fact
-    // about this engine. Kept because the substitution is what makes three a
-    // *requirement* rather than the engine's preference, and a build that asked
-    // for two would otherwise stall silently.
-    let mut images = info.min_image_count;
-    if !matches!(chosen, VK_PRESENT_MODE_FIFO_KHR | VK_PRESENT_MODE_FIFO_RELAXED_KHR)
-        && images < 3
-    {
-        match surface_image_count_limits(info.surface) {
-            Some((_, max)) if max != 0 && max < 3 => println!(
-                "[android] vulkan: minImageCount stays {images}; {} wants three and the driver \
-                 caps this surface at {max}",
-                present_mode_name(chosen),
-            ),
-            Some(_) => {
-                println!(
-                    "[android] vulkan: minImageCount {images} -> 3 (a replacement mode needs a \
-                     spare image; two would stall the renderer on the refresh {} exists to skip)",
-                    present_mode_name(chosen),
-                );
-                images = 3;
-            }
-            None => println!(
-                "[android] vulkan: minImageCount stays {images}; could not ask the driver how \
-                 many images this surface allows"
-            ),
+    let chosen = match present_mode_choice() {
+        PresentModeChoice::Untouched => {
+            println!(
+                "[android] vulkan: swapchain present mode {} (the engine's own choice; \
+                 CORDIAL_PRESENT_MODE=off)",
+                present_mode_name(asked)
+            );
+            asked
         }
+        PresentModeChoice::Prefer(preferences) => match supported_present_modes(info.surface) {
+            None => {
+                println!(
+                    "[android] vulkan: swapchain present mode {} (could not ask the driver what \
+                     it supports, so the engine's own choice stands)",
+                    present_mode_name(asked)
+                );
+                asked
+            }
+            Some(supported) => {
+                let advertised: Vec<&str> =
+                    supported.iter().map(|&m| present_mode_name(m)).collect();
+                let picked =
+                    preferences.iter().copied().find(|m| supported.contains(m)).unwrap_or(asked);
+                if picked == asked {
+                    println!(
+                        "[android] vulkan: swapchain present mode {} (unchanged; driver offers {})",
+                        present_mode_name(asked),
+                        advertised.join(", ")
+                    );
+                } else {
+                    println!(
+                        "[android] vulkan: swapchain present mode {} -> {} (driver offers {})",
+                        present_mode_name(asked),
+                        present_mode_name(picked),
+                        advertised.join(", ")
+                    );
+                }
+                picked
+            }
+        },
+    };
+
+    // Always inspect surface capabilities on every swapchain creation path (even
+    // when `chosen == asked` or `CORDIAL_PRESENT_MODE=off`) so `minImageCount`
+    // respects `[minImageCount, maxImageCount]` with adequate buffering for
+    // MAILBOX (`>= 3`) / IMMEDIATE (`>= 4`), and `compositeAlpha` uses
+    // `VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR` when supported so compositors can
+    // direct-scanout cleanly.
+    let (images, composite_alpha) = match surface_capabilities(info.surface) {
+        Some(caps) => {
+            let images = select_swapchain_image_count(
+                info.min_image_count,
+                chosen,
+                caps.min_image_count,
+                caps.max_image_count,
+            );
+            if images != info.min_image_count {
+                println!(
+                    "[android] vulkan: minImageCount {} -> {} for {} (surface caps {}..{})",
+                    info.min_image_count,
+                    images,
+                    present_mode_name(chosen),
+                    caps.min_image_count,
+                    if caps.max_image_count == 0 {
+                        "unlimited".to_string()
+                    } else {
+                        caps.max_image_count.to_string()
+                    },
+                );
+            }
+            let alpha = select_composite_alpha(info.composite_alpha, caps.supported_composite_alpha);
+            if alpha != info.composite_alpha {
+                println!(
+                    "[android] vulkan: compositeAlpha {:#x} -> {:#x} (OPAQUE for direct scanout)",
+                    info.composite_alpha, alpha,
+                );
+            }
+            (images, alpha)
+        }
+        None => {
+            if target_min_image_count(chosen) > info.min_image_count {
+                println!(
+                    "[android] vulkan: minImageCount stays {}; could not query surface \
+                     capabilities",
+                    info.min_image_count
+                );
+            }
+            (info.min_image_count, info.composite_alpha)
+        }
+    };
+
+    let rc = if chosen == asked
+        && images == info.min_image_count
+        && composite_alpha == info.composite_alpha
+    {
+        f(device, create_info, allocator, swapchain_out)
+    } else {
+        let patched = VkSwapchainCreateInfoKHR {
+            present_mode: chosen,
+            min_image_count: images,
+            composite_alpha,
+            ..*info
+        };
+        // SAFETY: `patched` differs from the caller's struct only in scalar
+        // fields validated against `VkSurfaceCapabilitiesKHR` and matches the
+        // host's layout exactly; every pointer inside it is the caller's own
+        // and outlives this call.
+        f(device, &patched, allocator, swapchain_out)
+    };
+    if rc == VK_SUCCESS {
+        crate::bionic::affinity::pin_current_render_thread_once("vkCreateSwapchainKHR");
+        super::wayland::set_swapchain_immediate(chosen == VK_PRESENT_MODE_IMMEDIATE_KHR);
     }
-    let patched =
-        VkSwapchainCreateInfoKHR { present_mode: chosen, min_image_count: images, ..*info };
-    // SAFETY: `patched` differs from the caller's struct in two scalar fields
-    // and matches the host's layout exactly (see the module doc on Vulkan's ABI
-    // being the same struct on Android and desktop Linux); every pointer inside
-    // it is the caller's own and outlives this call.
-    f(device, &patched, allocator, swapchain_out)
+    rc
 }
 
 // ------------------------------------------------------------------- NVIDIA
@@ -2418,7 +2683,9 @@ extern "C" fn vk_create_instance(
         // SAFETY: `create_info` is caller-supplied; a null pointer here is the
         // caller's bug, not this shim's — hand it to the host unchanged and let
         // it report `VK_ERROR_INITIALIZATION_FAILED` on its own terms.
-        return unsafe { (h.create_instance)(create_info, allocator, instance_out) };
+        return crate::bionic::affinity::with_unpinned_affinity(|| unsafe {
+            (h.create_instance)(create_info, allocator, instance_out)
+        });
     };
 
     let count = info.enabled_extension_count as usize;
@@ -2467,8 +2734,12 @@ extern "C" fn vk_create_instance(
         ..*info
     };
     // SAFETY: `patched` matches the host's `VkInstanceCreateInfo` layout exactly
-    // (see the module doc); `rewritten` outlives this call.
-    let rc = unsafe { (h.create_instance)(&patched, allocator, instance_out) };
+    // (see the module doc); `rewritten` outlives this call. Unpinning around
+    // `vkCreateInstance` prevents loader/ICD background threads from
+    // inheriting a P-core-only mask.
+    let rc = crate::bionic::affinity::with_unpinned_affinity(|| unsafe {
+        (h.create_instance)(&patched, allocator, instance_out)
+    });
 
     // Unconditional, once. When no driver loads, the engine is left with no
     // device and the window an empty canvas, and before this line the log
@@ -2983,5 +3254,186 @@ mod tests {
                 "format {format} (family {family}) maskability"
             );
         }
+    }
+
+    #[test]
+    fn swapchain_image_count_respects_present_mode_targets_and_surface_caps() {
+        // maxImageCount == 0 means unlimited per Vulkan spec.
+        assert_eq!(
+            select_swapchain_image_count(2, VK_PRESENT_MODE_MAILBOX_KHR, 2, 0),
+            3
+        );
+        assert_eq!(
+            select_swapchain_image_count(2, VK_PRESENT_MODE_IMMEDIATE_KHR, 2, 0),
+            4
+        );
+        assert_eq!(
+            select_swapchain_image_count(3, VK_PRESENT_MODE_IMMEDIATE_KHR, 2, 0),
+            4
+        );
+        assert_eq!(
+            select_swapchain_image_count(2, VK_PRESENT_MODE_FIFO_KHR, 2, 0),
+            2
+        );
+
+        // Tight maxImageCount == 2 must never exceed maxImageCount (VUID).
+        assert_eq!(
+            select_swapchain_image_count(2, VK_PRESENT_MODE_MAILBOX_KHR, 2, 2),
+            2
+        );
+        assert_eq!(
+            select_swapchain_image_count(2, VK_PRESENT_MODE_IMMEDIATE_KHR, 2, 2),
+            2
+        );
+        // Tight maxImageCount == 3 clamps IMMEDIATE cleanly to 3.
+        assert_eq!(
+            select_swapchain_image_count(2, VK_PRESENT_MODE_IMMEDIATE_KHR, 2, 3),
+            3
+        );
+
+        // Never lower a valid caller request above target when allowed.
+        assert_eq!(
+            select_swapchain_image_count(5, VK_PRESENT_MODE_MAILBOX_KHR, 2, 0),
+            5
+        );
+        assert_eq!(
+            select_swapchain_image_count(5, VK_PRESENT_MODE_IMMEDIATE_KHR, 2, 6),
+            5
+        );
+        // Enforce caps_min and clamp caller overshoots above caps_max.
+        assert_eq!(
+            select_swapchain_image_count(1, VK_PRESENT_MODE_FIFO_KHR, 2, 4),
+            2
+        );
+        assert_eq!(
+            select_swapchain_image_count(6, VK_PRESENT_MODE_FIFO_KHR, 2, 4),
+            4
+        );
+    }
+
+    #[test]
+    fn composite_alpha_prefers_opaque_only_when_surface_supports_it() {
+        const PRE_MULTIPLIED: u32 = 0x2;
+        const INHERIT: u32 = 0x8;
+
+        // Surface supports OPAQUE -> force OPAQUE even when engine asks INHERIT/PRE_MULTIPLIED.
+        assert_eq!(
+            select_composite_alpha(INHERIT, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR | INHERIT),
+            VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+        );
+        assert_eq!(
+            select_composite_alpha(PRE_MULTIPLIED, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR | PRE_MULTIPLIED),
+            VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+        );
+
+        // Surface does NOT support OPAQUE -> preserve caller's bit (never violate VUID).
+        assert_eq!(
+            select_composite_alpha(PRE_MULTIPLIED, PRE_MULTIPLIED | INHERIT),
+            PRE_MULTIPLIED
+        );
+        assert_eq!(select_composite_alpha(INHERIT, INHERIT), INHERIT);
+    }
+
+    #[test]
+    fn submit_dispatch_isolates_etc_wrapper_from_instance_and_non_emulating_lookups() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static ETC_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static DIRECT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static INST_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        extern "C" fn fake_etc(_q: *mut c_void, _c: u32, _s: *const c_void, _f: u64) -> i32 {
+            ETC_CALLS.fetch_add(1, Ordering::Relaxed);
+            11
+        }
+        extern "C" fn fake_direct(_q: *mut c_void, _c: u32, _s: *const c_void, _f: u64) -> i32 {
+            DIRECT_CALLS.fetch_add(1, Ordering::Relaxed);
+            22
+        }
+        extern "C" fn fake_inst(_q: *mut c_void, _c: u32, _s: *const c_void, _f: u64) -> i32 {
+            INST_CALLS.fetch_add(1, Ordering::Relaxed);
+            33
+        }
+
+        static TEST_DEV_DIRECT: AtomicUsize = AtomicUsize::new(0);
+        static TEST_DEV_ETC: AtomicUsize = AtomicUsize::new(0);
+        static TEST_INST_DIRECT: AtomicUsize = AtomicUsize::new(0);
+        static TEST_INST_ETC: AtomicUsize = AtomicUsize::new(0);
+
+        extern "C" fn tramp_dev_direct(q: *mut c_void, c: u32, s: *const c_void, f: u64) -> i32 {
+            dispatch_queue_submit(&TEST_DEV_DIRECT, "test_direct", q, c, s, f)
+        }
+        extern "C" fn tramp_dev_etc(q: *mut c_void, c: u32, s: *const c_void, f: u64) -> i32 {
+            dispatch_queue_submit(&TEST_DEV_ETC, "test_etc", q, c, s, f)
+        }
+        extern "C" fn tramp_inst_direct(q: *mut c_void, c: u32, s: *const c_void, f: u64) -> i32 {
+            dispatch_queue_submit(&TEST_INST_DIRECT, "test_inst", q, c, s, f)
+        }
+        extern "C" fn tramp_inst_etc(q: *mut c_void, c: u32, s: *const c_void, f: u64) -> i32 {
+            dispatch_queue_submit(&TEST_INST_ETC, "test_inst_etc", q, c, s, f)
+        }
+
+        // Null host pointer must return null WITHOUT invoking the ETC hook.
+        let mut hook_called_on_null = false;
+        let null_res = resolve_submit_dispatch(
+            std::ptr::null_mut(),
+            |_| {
+                hook_called_on_null = true;
+                Some(fake_etc as *const () as *mut c_void)
+            },
+            &TEST_DEV_DIRECT,
+            &TEST_DEV_ETC,
+            tramp_dev_direct as *const () as *mut c_void,
+            tramp_dev_etc as *const () as *mut c_void,
+        );
+        assert!(null_res.is_null());
+        assert!(!hook_called_on_null);
+
+        // 1. Emulating device resolves `vkQueueSubmit` -> gets ETC trampoline.
+        let emulating_fn_ptr = resolve_submit_dispatch(
+            fake_direct as *const () as *mut c_void,
+            |_| Some(fake_etc as *const () as *mut c_void),
+            &TEST_DEV_DIRECT,
+            &TEST_DEV_ETC,
+            tramp_dev_direct as *const () as *mut c_void,
+            tramp_dev_etc as *const () as *mut c_void,
+        );
+        assert_eq!(emulating_fn_ptr, tramp_dev_etc as *const () as *mut c_void);
+
+        // 2. Subsequent instance lookup (unhooked) must NOT clobber ETC slot.
+        let instance_fn_ptr = resolve_submit_dispatch(
+            fake_inst as *const () as *mut c_void,
+            |_| None,
+            &TEST_INST_DIRECT,
+            &TEST_INST_ETC,
+            tramp_inst_direct as *const () as *mut c_void,
+            tramp_inst_etc as *const () as *mut c_void,
+        );
+        assert_eq!(instance_fn_ptr, tramp_inst_direct as *const () as *mut c_void);
+
+        // 3. Subsequent non-emulating device lookup must NOT clobber ETC slot.
+        let non_emulating_fn_ptr = resolve_submit_dispatch(
+            fake_direct as *const () as *mut c_void,
+            |_| None,
+            &TEST_DEV_DIRECT,
+            &TEST_DEV_ETC,
+            tramp_dev_direct as *const () as *mut c_void,
+            tramp_dev_etc as *const () as *mut c_void,
+        );
+        assert_eq!(non_emulating_fn_ptr, tramp_dev_direct as *const () as *mut c_void);
+
+        type SubmitFn = extern "C" fn(*mut c_void, u32, *const c_void, u64) -> i32;
+        // SAFETY: all three pointers are `extern "C"` trampolines defined above.
+        unsafe {
+            let emulating_fn: SubmitFn = std::mem::transmute(emulating_fn_ptr);
+            let instance_fn: SubmitFn = std::mem::transmute(instance_fn_ptr);
+            let non_emulating_fn: SubmitFn = std::mem::transmute(non_emulating_fn_ptr);
+            assert_eq!(emulating_fn(std::ptr::null_mut(), 0, std::ptr::null(), 0), 11);
+            assert_eq!(instance_fn(std::ptr::null_mut(), 0, std::ptr::null(), 0), 33);
+            assert_eq!(non_emulating_fn(std::ptr::null_mut(), 0, std::ptr::null(), 0), 22);
+        }
+        assert_eq!(ETC_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(INST_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(DIRECT_CALLS.load(Ordering::Relaxed), 1);
     }
 }

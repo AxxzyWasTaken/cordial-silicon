@@ -177,7 +177,12 @@ fn pthread_create_guest() -> Handler {
         // thread until the guest stack ran out (§9.3).
         // SAFETY: `thread_start` takes ownership of `s` if and only if
         // creation succeeds; the guest's pthread_t* is 8 bytes, as glibc's.
-        let r = unsafe { pthread_create(c.x(0) as *mut u64, ha, thread_start, s as *mut c_void) };
+        // Temporarily unpin the spawning thread so new guest threads always
+        // inherit the process's full allowed CPU mask instead of a P-core-only
+        // mask from a pinned parent.
+        let r = crate::bionic::affinity::with_unpinned_affinity(|| unsafe {
+            pthread_create(c.x(0) as *mut u64, ha, thread_start, s as *mut c_void)
+        });
         // SAFETY: initialised above.
         unsafe { pthread_attr_destroy(ha) };
         if r != 0 {

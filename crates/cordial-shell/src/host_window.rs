@@ -380,6 +380,16 @@ pub struct HostWindow {
     /// `after-paint` has fired since. `None` when no lowering is being
     /// prepared. See [`HostWindow::arm_present_probe`].
     present_probe: std::cell::RefCell<Option<PresentProbe>>,
+    /// The 1 px bottom bar used on non-Hyprland compositors (or when
+    /// `CORDIAL_VISIBILITY_ANCHOR=on`) to keep GTK's toplevel frame clock alive
+    /// when the header bar is hidden (ADR-056).
+    visibility_anchor: gtk::Box,
+    /// Whether the live Wayland compositor advertised a `hyprland_*` global.
+    /// Defaults to `false` (preserving ADR-056 on nested sway/gamescope even if
+    /// `HYPRLAND_INSTANCE_SIGNATURE` leaked into the environment) until
+    /// `wayland::open` reports the registry result via
+    /// [`Self::set_compositor_is_hyprland`].
+    compositor_is_hyprland: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 /// What [`HostWindow::arm_present_probe`] remembers between ticks.
@@ -818,12 +828,17 @@ impl HostWindow {
     /// rather than that minus a titlebar.
     pub fn with_canvas(title: &str, width: i32, height: i32) -> Self {
         let title_bar = crate::title_bar::TitleBar::from_env();
-        // With no header bar the window carries the visibility anchor instead,
-        // so the content still comes out the size the caller asked for.
+        // With no header bar the window carries the visibility anchor by
+        // default until the Wayland registry confirms Hyprland (where the
+        // anchor is hidden before mapping for fullscreen direct scanout).
         let chrome_height = if title_bar.revealed(false) {
             header_height_hint(title_bar)
         } else {
-            anchor_height(false)
+            anchor_height_for(
+                false,
+                std::env::var("CORDIAL_VISIBILITY_ANCHOR").ok().as_deref(),
+                false,
+            )
         };
         // A `GtkDrawingArea` with no draw function paints nothing at all, so
         // what shows through is the themed window background — which is
@@ -995,7 +1010,8 @@ impl HostWindow {
         let header = adw::HeaderBar::new();
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
-        install_visibility_anchor(&toolbar);
+        let compositor_is_hyprland = std::rc::Rc::new(std::cell::Cell::new(false));
+        let visibility_anchor = install_visibility_anchor(&toolbar, compositor_is_hyprland.clone());
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(content));
         let text_layer = gtk::Fixed::new();
@@ -1193,6 +1209,8 @@ impl HostWindow {
             dialog_up: std::cell::Cell::new(false),
             canvas_in_input_region: std::cell::Cell::new(false),
             present_probe: std::cell::RefCell::new(None),
+            visibility_anchor,
+            compositor_is_hyprland,
             editor_seeding,
             editor_changed,
             editor_activated,
@@ -1210,6 +1228,33 @@ impl HostWindow {
 
     pub fn toolbar(&self) -> &adw::ToolbarView {
         &self.toolbar
+    }
+
+    /// Realize the GTK toplevel widget so its Wayland `wl_surface` exists
+    /// before [`Self::present`] maps it on the compositor.
+    pub fn realize(&self) {
+        WidgetExt::realize(&self.window);
+    }
+
+    /// Record whether the live Wayland registry advertised a `hyprland_*`
+    /// global, updating the ADR-056 visibility anchor accordingly.
+    ///
+    /// Relying on the live Wayland registry rather than
+    /// `HYPRLAND_INSTANCE_SIGNATURE` prevents nested sway or gamescope sessions
+    /// launched from Hyprland from losing the 1 px anchor strip they need.
+    pub fn set_compositor_is_hyprland(&self, is_hyprland: bool) {
+        self.compositor_is_hyprland.set(is_hyprland);
+        let show = anchor_height_for(
+            self.toolbar.reveals_top_bars(),
+            std::env::var("CORDIAL_VISIBILITY_ANCHOR").ok().as_deref(),
+            is_hyprland,
+        ) > 0;
+        self.visibility_anchor.set_visible(show);
+    }
+
+    /// Whether the 1 px ADR-056 visibility anchor bar is currently visible.
+    pub fn visibility_anchor_active(&self) -> bool {
+        self.visibility_anchor.is_visible()
     }
 
     pub fn present(&self) {
@@ -2667,15 +2712,43 @@ pub const fn visibility_anchor_height(top_bars_revealed: bool) -> i32 {
 /// The switch is the control a before-and-after needs from one binary, the same
 /// role `CORDIAL_STACKING_GATE=off` plays for the gate. It is read each time so
 /// a test can flip it, and nothing but a measurement should set it.
+#[cfg(test)]
 fn anchor_height(top_bars_revealed: bool) -> i32 {
-    match std::env::var("CORDIAL_VISIBILITY_ANCHOR").as_deref() {
-        Ok("off") | Ok("0") => 0,
+    anchor_height_for(
+        top_bars_revealed,
+        std::env::var("CORDIAL_VISIBILITY_ANCHOR").ok().as_deref(),
+        false,
+    )
+}
+
+/// Pure anchor-height policy across compositors and explicit overrides.
+///
+/// On wlroots/sway and Mutter, covering 100% of GTK's toplevel stops its frame
+/// callbacks (`ADR-056`), so a 1 px bottom strip keeps GTK alive when no header
+/// bar is shown. On Hyprland, leaving fullscreen always resumes frame delivery
+/// via `sendFrameEventsToWorkspace`, while a 1 px bottom strip shrinks the
+/// canvas subsurface below the toplevel (`surf->extends() != res->extends()`
+/// and `bufferSize != m_pixelSize`), which blocks solitary direct scanout
+/// unconditionally (`SC_SURFACES` / `DS_BLOCK_TRANSFORM`). Defaulting the strip
+/// to 0 on Hyprland (unless `CORDIAL_VISIBILITY_ANCHOR=on|1` explicitly opts
+/// back in) lets fullscreen direct scanout engage at exact native resolution,
+/// while `wayland.rs` nudges the subsurface only while arming `stacking_gate`.
+fn anchor_height_for(
+    top_bars_revealed: bool,
+    env_override: Option<&str>,
+    is_hyprland: bool,
+) -> i32 {
+    match env_override.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("off" | "0" | "false" | "no") => 0,
+        Some("on" | "1" | "true" | "yes") => visibility_anchor_height(top_bars_revealed),
+        _ if is_hyprland => 0,
         _ => visibility_anchor_height(top_bars_revealed),
     }
 }
 
 /// Put the one-pixel strip at the foot of the window, shown exactly while the
-/// header bar is not. See [`visibility_anchor_height`].
+/// header bar is not (unless disabled by Hyprland direct-scanout policy or
+/// `CORDIAL_VISIBILITY_ANCHOR=off`). See [`visibility_anchor_height`].
 ///
 /// A bottom bar rather than a margin on the canvas because the toolbar view
 /// already owns the layout the engine's rectangle is read from
@@ -2683,19 +2756,35 @@ fn anchor_height(top_bars_revealed: bool) -> i32 {
 /// source of truth. It paints black rather than the window's background: the
 /// background is near white under a light theme, and a white line under a game
 /// reads as a defect where a black one reads as the edge of the screen.
-fn install_visibility_anchor(toolbar: &adw::ToolbarView) {
+fn install_visibility_anchor(
+    toolbar: &adw::ToolbarView,
+    compositor_is_hyprland: std::rc::Rc<std::cell::Cell<bool>>,
+) -> gtk::Box {
     let anchor = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     anchor.add_css_class("cordial-visibility-anchor");
     anchor.set_height_request(visibility_anchor_height(false));
     anchor.set_can_target(false);
-    anchor.set_visible(anchor_height(toolbar.reveals_top_bars()) > 0);
+    anchor.set_visible(
+        anchor_height_for(
+            toolbar.reveals_top_bars(),
+            std::env::var("CORDIAL_VISIBILITY_ANCHOR").ok().as_deref(),
+            compositor_is_hyprland.get(),
+        ) > 0,
+    );
     toolbar.add_bottom_bar(&anchor);
     // Every writer of the reveal -- the fullscreen handler, the live
     // title-bar setting, `with_canvas` -- goes through the property, so one
     // notify keeps the strip right for all of them.
+    let anchor_for_notify = anchor.clone();
     toolbar.connect_reveal_top_bars_notify(move |t| {
-        anchor.set_visible(anchor_height(t.reveals_top_bars()) > 0);
+        let show = anchor_height_for(
+            t.reveals_top_bars(),
+            std::env::var("CORDIAL_VISIBILITY_ANCHOR").ok().as_deref(),
+            compositor_is_hyprland.get(),
+        ) > 0;
+        anchor_for_notify.set_visible(show);
     });
+    anchor
 }
 
 /// A first guess at the header bar's height, used only to pick the window's
@@ -3204,5 +3293,23 @@ mod tests {
         let on = (anchor_height(true), anchor_height(false));
         assert_eq!(off, (0, 0));
         assert_eq!(on, (0, 1));
+    }
+
+    #[test]
+    fn hyprland_defaults_visibility_anchor_off_for_direct_scanout_unless_overridden() {
+        // Non-Hyprland compositors keep ADR-056's 1 px strip when bars are hidden.
+        assert_eq!(anchor_height_for(true, None, false), 0);
+        assert_eq!(anchor_height_for(false, None, false), 1);
+        assert_eq!(anchor_height_for(false, Some("off"), false), 0);
+
+        // Hyprland drops the strip by default so fullscreen subsurface extent
+        // equals toplevel extent and matches output pixel size for direct scanout.
+        assert_eq!(anchor_height_for(true, None, true), 0);
+        assert_eq!(anchor_height_for(false, None, true), 0);
+
+        // Explicit opt-in restores the 1 px strip on Hyprland if needed.
+        assert_eq!(anchor_height_for(false, Some("on"), true), 1);
+        assert_eq!(anchor_height_for(false, Some("1"), true), 1);
+        assert_eq!(anchor_height_for(true, Some("on"), true), 0);
     }
 }

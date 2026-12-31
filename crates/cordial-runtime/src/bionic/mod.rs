@@ -19,6 +19,7 @@
 use crate::ffi_util::{borrow_request, lossy_or_null, write_response};
 use std::ffi::{c_char, c_int, c_void, CStr};
 
+pub mod affinity;
 pub mod memory;
 pub mod pthread;
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
@@ -91,6 +92,12 @@ pub fn function_overrides() -> Vec<(&'static str, *mut c_void)> {
     // THP guard (`prctl`), large-arena hugepage advice (`mmap`/`mmap64`), and
     // direct vDSO `clock_gettime`.
     v.extend(memory::overrides());
+    // Eagerly capture the process's initial allowed CPU mask and topology
+    // before any engine thread exists.
+    affinity::init();
+    // Dynamic topology-aware P-core thread affinity on `pthread_setname_np`
+    // (paired with `prctl(PR_SET_NAME)` in `memory::bionic_prctl`).
+    v.extend(affinity::overrides());
     // Android's liblog — Roblox's own account of what it is doing.
     v.extend(liblog_overrides());
     // Android's `/system` tree. These are path-taking libc calls, redirected
@@ -1121,6 +1128,13 @@ pub fn aaudio_overrides() -> Vec<(&'static str, *mut c_void)> {
         fn cordial_aaudio_symbols(count: *mut usize) -> *const Symbol;
     }
     symbol_table(cordial_aaudio_symbols)
+        .into_iter()
+        .map(|(name, addr)| match name {
+            "AAudioStreamBuilder_openStream" => (name, affinity::wrap_aaudio_open_stream(addr)),
+            "AAudioStream_requestStart" => (name, affinity::wrap_aaudio_request_start(addr)),
+            _ => (name, addr),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1210,6 +1224,12 @@ pub fn thread_overrides() -> Vec<(&'static str, *mut c_void)> {
         fn cordial_thread_symbols(count: *mut usize) -> *const Symbol;
     }
     symbol_table(cordial_thread_symbols)
+        .into_iter()
+        .map(|(name, addr)| match name {
+            "pthread_create" => (name, affinity::wrap_pthread_create(addr)),
+            _ => (name, addr),
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------------- netdb
