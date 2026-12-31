@@ -680,7 +680,7 @@ fn resolve_for_device(
 /// Called from `android::vulkan::vk_create_device` immediately after the host
 /// driver creates `device` on `physical_device`.
 pub fn device_created(physical_device: *mut c_void, device: *mut c_void) {
-    if !enabled() || device.is_null() {
+    if (!state_elision_enabled() && !transient_enabled()) || device.is_null() {
         return;
     }
     ensure_atexit_registered();

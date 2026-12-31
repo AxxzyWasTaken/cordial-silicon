@@ -944,25 +944,28 @@ fn run_job(job: &Job, src: &[u8]) -> Result<(), String> {
             etc_decode::decode_region(job.format, &surface, job.width, job.height, out)?;
             continue;
         }
-        let results: Vec<Result<(), String>> = std::thread::scope(|s| {
-            let handles: Vec<_> = out
-                .chunks_mut(band * 4 * job.width * tb)
-                .enumerate()
-                .map(|(i, rows)| {
-                    let first = i * band;
-                    s.spawn(move || {
-                        let height = (job.height - first * 4).min(band * 4);
-                        let surface = Surface {
-                            data: data.get(first * job.row_blocks * bb..).ok_or("band outside the source")?,
-                            row_blocks: job.row_blocks,
-                            rows_of_blocks: job.rows_of_blocks.saturating_sub(first),
-                        };
-                        etc_decode::decode_region(job.format, &surface, job.width, height, rows)
-                    })
+        let results: Vec<Result<(), String>> =
+            crate::bionic::affinity::with_unpinned_affinity(|| {
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = out
+                        .chunks_mut(band * 4 * job.width * tb)
+                        .enumerate()
+                        .map(|(i, rows)| {
+                            let first = i * band;
+                            s.spawn(move || {
+                                let height = (job.height - first * 4).min(band * 4);
+                                let surface = Surface {
+                                    data: data.get(first * job.row_blocks * bb..).ok_or("band outside the source")?,
+                                    row_blocks: job.row_blocks,
+                                    rows_of_blocks: job.rows_of_blocks.saturating_sub(first),
+                                };
+                                etc_decode::decode_region(job.format, &surface, job.width, height, rows)
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("decode thread panicked".into()))).collect()
                 })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("decode thread panicked".into()))).collect()
-        });
+            });
         results.into_iter().collect::<Result<(), String>>()?;
     }
     Ok(())
