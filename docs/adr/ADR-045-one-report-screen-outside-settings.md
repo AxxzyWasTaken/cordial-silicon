@@ -21,9 +21,10 @@
    Plugins and FastFlags. Report was the one page that was not a setting.
    The entry points are the main menu's "Report a Problem", the About dialog,
    and the launcher notice.
-4. **The launcher shows a notice when the game will open on X11.** An
-   `AdwBanner`: "X11 support is buggy. If something goes wrong, try Wayland."
-   with a Report a Problem button. "Will open on X11" is the loader's own rule,
+4. **The launcher shows a notice when the game will open on X11.** A warning
+   icon in the header bar, whose tooltip says X11 support is buggy and which
+   opens Report a Problem. Until 2026-12-24 it was an `AdwBanner`, which took a
+   row of the window on every start. "Will open on X11" is the loader's own rule,
    `cordial_runtime::android::backend()`: `CORDIAL_X11` set, or no
    `WAYLAND_DISPLAY`. `x11_notice::uses_x11` repeats it over the same two
    variables, and the two must be changed together. (Since the doctor states
@@ -53,12 +54,18 @@ Save include them. They are asked on a worker, without the network, so the
 screen opens at once; the text Copy hands over is the block alone until they
 finish. See [`docs/doctor.md`](../doctor.md).
 
+Since 2026-12-24 the block is collected on a worker too, and the screen cannot be
+used until it is there. Its Install line asks the package manager: on a busy PC one
+`pacman -Qo` took 0.9 to 7.8 s for a copy no package owns, and about 40 ms for an
+installed one.
+
 ## Added 2026-10-08: Save logs
 
 The screen has a **Save logs…** row beside Save to a file, and the "Open an
 issue" row asks whether to save the logs before it opens the form. Both write
 one `.zip` ([`log_export.rs`](../../crates/cordial-shell/src/log_export.rs)):
-the diagnostics and checks, the launcher's own output this session, the last
+the diagnostics and checks, the launcher's own output this session and the
+previous one, the last
 client run's output and command line, the last `[cordial] health:` lines, the
 newest `*_last.log` of the active profile's phone and Quest builds (each cut to
 its last 2 MiB), and a note on whether `coredumpctl` knows a dump of
@@ -66,11 +73,30 @@ its last 2 MiB), and a note on whether `coredumpctl` knows a dump of
 session cookie included.
 
 - **The launcher never kept a log.** `session_log.rs` now tees the launcher's
-  stdout and stderr through pipes into a 3,000-line in-memory ring, and keeps
-  the last client's tail buffer (the one the crash page reads) and a health
-  ring. Nothing is written to disk until the user saves. `CORDIAL_NO_LOG_CAPTURE=1`
+  stdout and stderr through pipes, and keeps the last client's tail buffer
+  (the one the crash page reads) and a health ring. `CORDIAL_NO_LOG_CAPTURE=1`
   turns the tee off. A cost: the two streams stop being terminals, so GLib
   stops colouring its warnings.
+- **Amended 2026-12-21: the tee now writes to disk.** It first fed a
+  3,000-line in-memory ring and nothing reached the disk until the user saved,
+  which lost the run being reported whenever the user restarted Cordial after
+  a crash to report it. Each session now writes
+  `$XDG_STATE_HOME/cordial/logs/cordial-<YYYYMMDDTHHMMSS>.log` (mode 0600, the
+  last ten kept, rolled to `.log.1` past 16 MiB), and the archive carries the
+  last 2 MiB of this session's and the previous session's file. Every line is
+  stamped RFC 3339 with milliseconds and offset, and passed through
+  `Redactor::redact_line` before the write, without the learning pass, since a
+  file in the user's home is one they will attach without reading.
+- **Amended 2026-12-22: what a session file keeps.** Each program's first
+  line names its version, commit and log filter, and the client's names the
+  Roblox build. A client's lines carry `[game N]`, since two games can share
+  the file. A line that repeats back to back is written once and counted. The
+  first 256 KiB of a rolled file is kept as `.log.start`, and the archive
+  carries the start as well as the last 2 MiB. The newest ten sessions are
+  always kept, and older ones for a week or up to 200 MiB in all: four launches
+  within a minute had used four of the ten slots.
+- **Session lines are recognised by target** (`cookies`, `identity`), not only
+  by the `[cookies]` marker in the message. Six calls had no marker.
 - **Redaction happens at export, over all sources at once**, so an id first
   seen on the engine's join line is the same `<user-id-1>` everywhere. Rules
   are in the module header: session and chat lines, learned ids and names,
@@ -81,6 +107,12 @@ session cookie included.
   and no new dependency is needed.
 - Why before the form: it opens in a browser, so there is no later moment at
   which this window can tell the user to attach something.
+
+**Added 2026-12-30: a manifest.** `manifest.txt` holds an HMAC-SHA256 of each
+entry's name and content, and one over that list; `cordial --verify-logs
+FILE.zip` prints each file as OK, changed, added or missing. The key is a
+constant in the source, so it catches edits, not a determined forger, and it says
+nothing about source logs edited before saving.
 
 **Not verified:** the redaction against every line a real session prints. It is
 tested on the shapes the repository's own fixtures use; a secret in a shape

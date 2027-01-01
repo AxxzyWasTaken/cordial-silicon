@@ -200,7 +200,7 @@ fn report_mutex_failure(op: &str, ptr: *mut c_void, m: Option<&InlineMutex>, rc:
 
 // ------------------------------------------------------------------- mutexes
 
-extern "C" {
+unsafe extern "C" {
     // POSIX / glibc exposes these attribute getters even where the `libc`
     // crate only wraps the corresponding setters.
     fn pthread_mutexattr_gettype(

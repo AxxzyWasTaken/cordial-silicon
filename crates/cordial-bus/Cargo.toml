@@ -1,0 +1,23 @@
+[package]
+name = "cordial-bus"
+description = "The session and system D-Bus, called without async code, and reachable from a Flatpak on an older host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# `default-rt` is what `zbus::block_on` runs on. Never `tokio`: `block_on` would
+# then share one runtime between threads and could wait on itself.
+zbus = { version = "6.11", default-features = false, features = ["default-rt", "tracing"] }
+# zbus's own runtime, for the socket `flatpak` hands it. Keep it at the version zbus
+# uses: another one builds, and is a second runtime beside zbus's.
+zruntime = { version = "0.3.1", default-features = false, features = ["helper", "unix"] }
+serde = "1"
+# `geteuid`, safely (ADR-036).
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+# Sends a file descriptor over that socket. zbus's own crate for it, so already in the tree.
+zocket = { version = "0.3.0", default-features = false }

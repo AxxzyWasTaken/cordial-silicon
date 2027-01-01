@@ -116,11 +116,17 @@ Licensed under the Apache License, Version 2.0
 
 Full text: `third_party/mocktail-webview/LICENSE`.
 
-**Derived and adapted.** Cordial's `crates/cordial-shell/src/webview_policy.rs`
+**Derived and adapted.** Cordial's `crates/cordial-window/src/webview_policy.rs`
 is derived from mocktail's `webview_helper_policy.cc`;
 `crates/cordial-runtime/src/permissions.rs` follows the discovery pattern in its
 `roblox_permissions_bridge.cc`; and the performance tables in
-`crates/cordial-shell/src/shell_config.rs` are adapted from its own. Those are
+`crates/cordial-shell/src/shell_config.rs` are adapted from its own. `native/quote_interface.cpp` adapts the "no keystore" reply to
+`NativeQuoteInterface.requestResponse` from Nightcap (a Mocktail fork,
+Apache-2.0), without its code, and `crates/cordial-runtime/src/device_integrity.rs`
+does the same with its "unsupported" reply to the device-integrity requests.
+`crates/cordial-runtime/src/android/etc_decode.rs` takes from mocktail's pull
+request 255 the idea of clamping a block's colours once into a small palette,
+without its code. Those are
 adaptations of Apache-2.0 work and are named as such in each file.
 
 **Read, and the reason several things here are right rather than guessed.**
@@ -211,9 +217,9 @@ from.
 
 | Generated file | From | Licence of the source |
 |---|---|---|
-| `crates/cordial-runtime/src/guest_vk_table.rs`, `guest_vk_probe.c` | `vk.xml`, Vulkan-Headers v1.4.341 | Apache-2.0 OR MIT |
-| `crates/cordial-runtime/src/guest_xr_table.rs`, `guest_xr_probe.c` | `xr.xml`, OpenXR-SDK-Source release-1.1.47 | Apache-2.0 OR MIT |
-| `crates/cordial-runtime/src/guest_gl_table.rs` | `gl.xml` (OpenGL-Registry) and `egl.xml` (EGL-Registry) | Apache-2.0 |
+| `crates/cordial-runtime/src/guest/vk/table.rs`, `guest/vk/probe.c` | `vk.xml`, Vulkan-Headers v1.4.341 | Apache-2.0 OR MIT |
+| `crates/cordial-runtime/src/guest/xr/table.rs`, `guest/xr/probe.c` | `xr.xml`, OpenXR-SDK-Source release-1.1.47 | Apache-2.0 OR MIT |
+| `crates/cordial-runtime/src/guest/link/gl_table.rs` | `gl.xml` (OpenGL-Registry) and `egl.xml` (EGL-Registry) | Apache-2.0 |
 
 ```
 Copyright 2013-2026 The Khronos Group Inc.
@@ -235,6 +241,19 @@ others. The other packages use the distribution's loader.
 `openxr_platform_defines.h` from OpenXR-SDK release-1.1.47, unmodified,
 Apache-2.0 OR MIT (each carries its SPDX line; `NOTICE` has the entry). They are
 compiled only by the OpenXR layout test, not into any binary.
+
+---
+
+## DB-IP City Lite — CC BY 4.0
+
+[IP Geolocation by DB-IP](https://db-ip.com). The locations of Roblox's address
+ranges in `crates/cordial-runtime/src/server_place.rs` are taken from the
+2026-12 release of the free DB-IP City Lite database, licensed under the
+[Creative Commons Attribution 4.0 International License](https://creativecommons.org/licenses/by/4.0/).
+Changed: only Roblox's ranges are kept, those a second source contradicted are
+left out, and some places are named by region instead of town
+([ADR-083](docs/adr/ADR-083-the-server-is-placed-from-a-shipped-table.md)).
+The database itself is not included.
 
 ---
 

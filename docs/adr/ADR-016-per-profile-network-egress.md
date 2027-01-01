@@ -1,6 +1,17 @@
 # ADR-016: A profile can refuse to run without a VPN, checked by a command it names
 
-**Status:** accepted, amended 2026-09-08
+**Status:** accepted, amended 2026-09-08 and 2026-12-24
+
+## Amendment, 2026-12-24: a `network.json` that cannot be used refuses
+
+A file that could not be read, was not JSON, named an unknown `mode` or
+misspelt the key `mode` used to count as no requirement, so a damaged or mistyped
+`vpn-required` profile launched without its VPN. Now it refuses, as does any key
+other than `mode` and `check`, the only two ever read. A missing file, or `{}`,
+means no requirement. The refusal names the file and the key, and the file is
+corrected or deleted by hand. The cost is that a key or a `mode` added by a newer
+version stops an older one launching the profile, and so does a comment added as
+a key.
 
 ## Amendment, 2026-09-08: the check is the operator's command, not one project's
 
@@ -59,8 +70,9 @@ requirement the shell would have enforced. A profile with no `network.json`,
 which is every profile that exists today, is unaffected.
 
 The check runs the configured command and reads its exit status, and nothing
-else. Cordial never brings a tunnel up or down — see the amendment above and
-`crates/cordial-shell/src/network.rs` for why
+else. One that has not answered in 30 seconds is killed and counts as not
+passing, because the launcher waits for it. Cordial never brings a tunnel up or down — see the amendment above and
+`crates/cordial-host-core/src/network.rs` for why
 deciding when to connect is left to whoever is running Cordial rather than
 folded into a launch button.
 
@@ -227,7 +239,7 @@ expected only a game to open.
 **Accepted:** no mid-session monitoring. A tunnel that drops after launch is
 not detected by this change; the profile that was checked at launch keeps
 running on whatever route is left. Watching for that would need a background
-poller this pass did not build — see HANDOVER.md.
+poller this pass did not build.
 
 **Rejected: a network namespace this pass.** Ruled out analytically rather
 than attempted and abandoned — see "Why not a network namespace, yet," above.

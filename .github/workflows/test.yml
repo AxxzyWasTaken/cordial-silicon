@@ -1,40 +1,86 @@
-# The 792 tests, on every push and pull request.
+# The workspace's tests, on every push to main and every pull request that
+# changes more than documentation.
 #
-# **They ran nowhere before this.** `just test` runs them and CI did not, so the
-# only thing standing between a broken test and `main` was somebody remembering
-# — and this repository's own rule is that a check which only runs when asked
-# for is a check that has silently stopped running.
+# Fedora 44 in a container rather than `ubuntu-latest`. Ubuntu 24.04's GTK is
+# new enough for the workspace (ADR-032), but nobody has run this job there. When
+# GTK is too old, three `*-sys` build scripts die with a pkg-config hint that
+# reads as a missing package rather than an old one.
 #
-# Fedora 44 in a container rather than `ubuntu-latest`. **The reason given here
-# was that the workspace pins gtk4 4.22 and libadwaita 1.9, and that is no
-# longer true** -- ADR-032 brought the floor down to `v4_12`/`v1_5`, which
-# Ubuntu 24.04's 4.14.5 already clears. What has not been established is
-# whether anything else in the workspace needs a newer base, so the container
-# stays until somebody watches this job go green on an older one. The failure
-# when the toolchain is too old is still worth knowing: three `*-sys` build
-# scripts die with a pkg-config hint that reads as a missing package rather
-# than an old one, which is a bad hour for whoever meets it first.
-# `justfile`'s `build toolbox` recipe carries the same list.
-#
-# **Matrixed over x86_64 and aarch64, both on real hardware.** GitHub gives an
-# arm64 runner (`ubuntu-24.04-arm`) free on a public repository, and
-# `registry.fedoraproject.org/fedora:44` is confirmed multi-arch, so this
-# costs nothing to add and is worth more than the emulated smoke test
-# elsewhere in this project's toolchain: it is `cargo test` actually executing
-# aarch64 code on an aarch64 CPU, not qemu standing in for one. This is
-# separate from whether *Cordial itself* runs on aarch64 -- see
-# docs/multiarch.md and packaging/rpm/cordial.spec's `ExclusiveArch` for that
-# question, which this test matrix does not answer by itself, only exercises
-# the workspace's own Rust and native code on the architecture.
+# Both architectures run on real hardware, so `cargo test` executes aarch64 code
+# rather than emulating it. Whether *Cordial itself* runs on aarch64 is another
+# question: docs/multiarch.md.
 name: test
 
 on:
   push:
     branches: [main]
+    # Everything but documentation. A six-line edit to CLAUDE.md used to run
+    # this whole matrix. Order matters, the last match wins: the lines after the
+    # `!` ones put back the files under docs/ that a build script and a test
+    # read, and the README that is cordial-protocol's crate documentation.
+    paths:
+      - '**'
+      - '!**/*.md'
+      - '!docs/**'
+      - 'crates/**'
+      - 'docs/analysis/undefined-symbols.tsv'
+      - 'docs/traces/**'
   pull_request:
+    paths:
+      - '**'
+      - '!**/*.md'
+      - '!docs/**'
+      - 'crates/**'
+      - 'docs/analysis/undefined-symbols.tsv'
+      - 'docs/traces/**'
+  workflow_dispatch:
+
+# A push to a pull request cancels the run for the commit it replaced. Only
+# there: every other run gets a group of its own, because GitHub drops a
+# *pending* run when a newer one joins its group even with cancelling off
+# (ADR-104 tells how that lost two releases their Flatpak). Why: ADR-069.
+concurrency:
+  group: test-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+# Tests read the tree and nothing else. Without this block the token takes
+# the repository default, which an admin can raise without touching a workflow.
+permissions:
+  contents: read
 
 jobs:
+  # The Rust jobs take 16 runner minutes, so a pull request skips them when all
+  # it changes is in folders that no build and no Rust test reads. Name such
+  # folders one by one: tests do read other files under packaging/, the desktop
+  # entry and the Flatpak manifest among them. main and manual runs test always.
+  scope:
+    name: Is there code to test?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          code=true
+          if [ -n "$PR" ]; then
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)')
+            grep -vE '^(\.github/|tools/discord-bridge/|packaging/(aur|appimage|apt|container|deb|pacman|rpm)/|docs/(adr|agents|design|releases)/|[^/]+\.md$)' <<<"$files" ||
+              grep -xF .github/workflows/test.yml <<<"$files" || code=false
+          fi
+          echo "code to test: $code"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -44,7 +90,22 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    # About 7 minutes, or 11 with an empty compiler cache. Without a limit a test
+    # that hung held this job for 95 minutes, and GitHub's own limit is six hours.
+    timeout-minutes: 30
     container: registry.fedoraproject.org/fedora:44
+    env:
+      # sccache refuses incremental compilations, and a fresh runner has
+      # nothing to be incremental from.
+      CARGO_INCREMENTAL: 0
+      # The native tree finds sccache by itself (cmake/CompilerCache.cmake).
+      RUSTC_WRAPPER: sccache
+      # Without this the x86_64 job links with GNU ld. On a busy desktop that took
+      # 9 s for cordial-runtime's test binary and lld about 1 s.
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
+      # A cache that cannot start compiles instead of failing the job.
+      SCCACHE_IGNORE_SERVER_IO_ERROR: 1
+      SCCACHE_CACHE_SIZE: 1G
     steps:
       - name: Install the toolchain
         # `binutils` is not optional and not obvious: clang arrives without
@@ -60,27 +121,123 @@ jobs:
         # `boost-devel` is for dynarmic (crates/cordial-guest, behind
         # `cordial-runtime/vr`), which find_package()s Boost's headers on
         # x86-64; `llvm` and `lld` also build that crate's arm64 test image.
+        #
+        # `unzip` is for setup-deno, below, and `gdb` for tools/display-tests.sh.
+        #
+        # The download has a limit and a second try because a Fedora mirror can
+        # stall: one held this step for 17 minutes. Finished packages are kept.
         run: |
-          dnf install -y --setopt=install_weak_deps=False \
-            git rust cargo clang cmake gcc-c++ binutils llvm lld boost-devel \
+          set -- git rust cargo clang cmake gcc-c++ binutils llvm lld boost-devel \
             pkgconf-pkg-config openssl-devel \
             gtk4-devel libadwaita-devel webkitgtk6.0-devel \
             pipewire-devel pulseaudio-libs-devel alsa-lib-devel \
-            wayland-devel vulkan-loader-devel libxkbcommon-devel
-      - uses: actions/checkout@v4
+            wayland-devel vulkan-loader-devel libxkbcommon-devel \
+            sccache unzip weston dbus-daemon gdb gettext
+          for limit in 4m 4m; do
+            timeout "$limit" dnf install -y --downloadonly --setopt=install_weak_deps=False "$@" && break
+            dnf clean metadata
+          done
+          dnf install -y --setopt=install_weak_deps=False "$@"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - name: cargo test --workspace
-        # The default features, as a checkout builds: no web view and no VR,
-        # so neither dynarmic nor its arm64 test image is built here.
-        #
-        # Not `--all-features`: the `webview` feature is exercised separately
-        # below, because enabling only one crate's half leaves the caller
-        # cfg'd out and the linker collects the whole web view — the dead-code
-        # shape that hid this feature being absent for months.
-        run: cargo test --workspace
+      # **The plugin tests need a real Deno and pass without one.** They print
+      # "skipping: deno is not installed" and return, which is right on a
+      # contributor's machine and meant none of them ran here until this step.
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.x
+      # A text that is not translated is fine and is shown in English. A file that
+      # does not compile, or a `{name}` that got lost, is not.
+      - name: Are the translations well formed?
+        run: for po in po/*.po; do msgfmt --check --statistics -o /dev/null "$po" || exit 1; done
+      - name: Restore the compiler cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: test-sccache-${{ matrix.arch }}-${{ github.sha }}
+          restore-keys: test-sccache-${{ matrix.arch }}-
       - name: cargo test with the web view and VR
-        run: cargo test --workspace --features cordial-shell/webview,cordial-runtime/webview,cordial-runtime/vr
+        # What every package ships, so what is tested. Not `--all-features`,
+        # and both crates' `webview`: enabling only one crate's half leaves the
+        # caller cfg'd out and the linker collects the whole web view — the
+        # dead-code shape that hid this feature being absent for months.
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --features cordial-shell/webview,cordial-runtime/webview,cordial-runtime/vr \
+            -- --show-output 2>&1 | tee test.log
+      - name: Which tests skipped themselves?
+        # A test that returns early is counted as passed, so name them. Deno is
+        # installed above, so a test that missed it is a failure here.
+        shell: bash
+        run: |
+          { echo '### Tests that skipped themselves'
+            grep -hE '^(skipping|skipped|.*layout gate skipped):' test.log | sort | uniq -c || echo none
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          ! grep -q '^skipping: deno' test.log
+      - name: The tests that need a display
+        # `#[ignore]`d, so cargo does not run them; the script says which.
+        run: tools/display-tests.sh --workspace --features cordial-shell/webview,cordial-runtime/webview,cordial-runtime/vr
+      - name: cargo build with the default features
+        # As a checkout builds: no web view and no VR. Built and linked, not
+        # tested again: every test in a default-feature run is also in the one
+        # above (ADR-069).
+        run: cargo build --workspace
+      - name: How well did the compiler cache do?
+        run: sccache --show-stats
+      # Only from main. A pull request can read main's cache and nobody else's,
+      # so one it saved would serve only its own next push and push main's out
+      # of the repository's 10 GB.
+      - name: Save the compiler cache
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: test-sccache-${{ matrix.arch }}-${{ github.sha }}
+
+  # Its own job so a lint failure does not hide a test failure. The Rust version is
+  # pinned: a new release adds lints, and those must not turn unrelated pull
+  # requests red. To move it, change the number and fix what the new one finds.
+  clippy:
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: registry.fedoraproject.org/fedora:44
+    env:
+      CARGO_INCREMENTAL: 0
+      RUSTUP_TOOLCHAIN: 1.100.1
+      SCCACHE_IGNORE_SERVER_IO_ERROR: 1
+      SCCACHE_CACHE_SIZE: 1G
+    steps:
+      - name: Install the toolchain
+        # The `test` job's list without Fedora's Rust and what only running tests needs.
+        run: |
+          set -- git just rustup clang cmake gcc-c++ binutils llvm lld boost-devel \
+            pkgconf-pkg-config openssl-devel \
+            gtk4-devel libadwaita-devel webkitgtk6.0-devel \
+            pipewire-devel pulseaudio-libs-devel alsa-lib-devel \
+            wayland-devel vulkan-loader-devel libxkbcommon-devel sccache
+          for limit in 4m 4m; do
+            timeout "$limit" dnf install -y --downloadonly --setopt=install_weak_deps=False "$@" && break
+            dnf clean metadata
+          done
+          dnf install -y --setopt=install_weak_deps=False "$@"
+          rustup-init -y --no-modify-path --profile minimal --component clippy --default-toolchain "$RUSTUP_TOOLCHAIN"
+          echo "$HOME/.cargo/bin" >>"$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+      # Read only, for the native code that build scripts compile.
+      - name: Restore the test job's compiler cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: test-sccache-x86_64-${{ github.sha }}
+          restore-keys: test-sccache-x86_64-
+      - name: cargo clippy, default and shipped features
+        run: just clippy
 
   # The Discord issue bridge generates its modals from `.github/ISSUE_TEMPLATE/`
   # and fetches them at *runtime*, so an edit to a template needs no redeploy.
@@ -93,12 +250,13 @@ jobs:
   # Rust toolchain, and there is no reason for it to queue behind a build.
   issue-forms:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: denoland/setup-deno@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
           deno-version: v2.x
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       # The bridge's `yaml` comes from npm so the same import resolves under
@@ -118,13 +276,18 @@ jobs:
         run: deno lint && deno fmt --check
 
   # The scripts the workflows run are Python with no build step, so they get
-  # their own cheap job rather than waiting behind the Rust build. The Discord
-  # release announcer lives here: a release nobody is told about is the
-  # failure CLAUDE.md names, and this is what stands between a bad edit to it
-  # and the next release.
+  # their own cheap job rather than waiting behind the Rust build. One of them
+  # announces releases, and a mistake in it would otherwise show at the next one.
   scripts:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Here rather than in `test`: it needs no build and no submodules, the
+      # runner image already has rustfmt, and it fails in seconds.
+      - name: Is the Rust formatted?
+        run: cargo fmt --all -- --check
       - name: Unit tests for .github/scripts
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      - name: Unit tests for tools
+        run: python3 -m unittest discover -s tools -p 'test_*.py' -v

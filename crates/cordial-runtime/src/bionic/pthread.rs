@@ -1,112 +1,38 @@
 //! bionic's pthread surface, answered here rather than by a host library or a
-//! stub.
+//! stub. A type laid out differently in the two libcs is *wrapped* (the bionic
+//! object becomes a handle to a real glibc object on the heap); one laid out the
+//! same is *forwarded* to the host, because a generated stub would be fatal for
+//! `pthread_once` and thread-specific data.
 //!
-//! Two opposite reasons to be in this file. A type whose layout differs between
-//! the libcs is *wrapped*: the bionic-sized object becomes a handle and the real
-//! glibc object lives on the heap behind it. A type that is laid out the same is
-//! *forwarded* straight to the host — those entry points are here only because
-//! the alternative was a generated stub, and for `pthread_once` and
-//! thread-specific data a stub is fatal.
-//!
-//! Sizes in bytes, measured rather than read off. One probe translation unit
-//! declaring `char sz_x[sizeof(x)];` per type, compiled once per libc and the
-//! symbol sizes read back with `nm -S`. The bionic columns are against this
-//! tree's `third_party/mcpelauncher-linker/bionic/libc/include` at
-//! `-D__ANDROID_API__=33` and the architecture's own `-target *-linux-android`
-//! triple; the glibc columns are against that architecture's own real glibc
-//! (2.43, both times this was written). The x86_64 pair was the original
-//! measurement; the aarch64 pair was added on 2026-09-23, compiled x86_64
-//! natively and aarch64 inside a Fedora 44 container under qemu emulation,
-//! since this host has no aarch64 glibc-devel of its own — cross-checked
-//! against `grep __SIZEOF_PTHREAD_MUTEX_T /usr/include/bits/pthreadtypes-arch.h`
-//! inside that container, which agrees with the `nm` reading exactly.
+//! Sizes in bytes, from this tree's bionic headers and glibc 2.43:
 //!
 //! | type                  | bionic (x86_64) | glibc (x86_64) | bionic (aarch64) | glibc (aarch64) | treatment |
 //! |-----------------------|----------------:|---------------:|------------------:|------------------:|-|
-//! | `pthread_mutex_t`     |              40 |             40 |                 40 |         **48** | passthrough on x86_64, **inline futex on aarch64** — see `pthread_futex.rs` |
+//! | `pthread_mutex_t`     |              40 |             40 |                 40 |         **48** | passthrough on x86_64, **wrapped on aarch64** |
 //! | `pthread_rwlock_t`    |              56 |             56 |                 56 |             56 | passthrough |
-//! | `pthread_attr_t`      |              56 |             56 |                 56 |         **64** | passthrough on x86_64, **wrapped on aarch64** — see below |
+//! | `pthread_attr_t`      |              56 |             56 |                 56 |         **64** | passthrough on x86_64, **wrapped on aarch64** |
 //! | `pthread_once_t`      |               4 |              4 |                  4 |              4 | forwarded |
 //! | `pthread_key_t`       |               4 |              4 |                  4 |              4 | forwarded |
-//! | `pthread_cond_t`      |              48 |             48 |                 48 |             48 | wrapped, on a size that was wrong — see below |
+//! | `pthread_cond_t`      |              48 |             48 |                 48 |             48 | wrapped, though the sizes agree |
 //! | **`sem_t`**           |          **16** |         **32** |             **16** |         **32** | **wrapped** |
 //!
-//! `sem_t` is a real mismatch on both architectures: glibc's `sem_init` writes
-//! 32 bytes into a 16-byte object, so the 16 bytes after it belong to whatever
-//! was adjacent. The wrapper is what stops that.
+//! The engine allocates at bionic's size, so glibc would write past the end of a
+//! mismatched object. glibc's sizes vary by architecture, so measuring x86_64
+//! says nothing about aarch64.
 //!
-//! **bionic's own sizes are identical across architectures**, and that is not
-//! a coincidence worth reading much into: every one of these types is declared
-//! in terms of `__LP64__` in
-//! `third_party/mcpelauncher-linker/bionic/libc/include/bits/pthread_types.h`,
-//! not the specific processor, and both `x86_64-android` and `aarch64-android`
-//! are LP64. What varies by architecture is glibc, and on x86_64 it happened
-//! to agree with bionic for `pthread_mutex_t` and `pthread_attr_t` — which is
-//! exactly what made the x86_64-only measurement look more reassuring than it
-//! was; nothing here had ever checked whether that agreement was structural or
-//! a coincidence of one architecture's glibc.
+//! A bionic static initialiser means `init` may never be called, so wrappers
+//! initialise lazily; see `resolve_mutex` for the three mutex ones. On aarch64
+//! `native/thread_trace.cpp`'s `cordial_pthread_create` calls back here to
+//! translate `attr`. The pthread tests also run natively on aarch64 (Apple M2).
 //!
-//! **It was a coincidence. `pthread_mutex_t` and `pthread_attr_t` were a real
-//! size mismatch on aarch64, and this was found before either was wrapped.**
-//! glibc's aarch64 `pthread_mutex_t` is 48 bytes against bionic's 40; its
-//! `pthread_attr_t` is 64 against bionic's 56. Roblox's engine allocates
-//! these objects at bionic's size, because that is the only size it knows,
-//! so handing either straight to glibc's `pthread_mutex_init` /
-//! `pthread_mutex_lock` / … or `pthread_attr_init` / … meant the host libc
-//! read and wrote past the end of an object the engine allocated smaller —
-//! the same class of overrun `sem_t` already needed a wrapper for, just one
-//! that happened not to bite on x86_64. `pthread_mutex_t` is the engine's
-//! most heavily used pthread primitive, so this was never a corner case; it
-//! was whichever mutex got locked first.
-//!
-//! **Both are handled on aarch64 now**: `pthread_mutex_t` and `pthread_cond_t`
-//! use inline futex state in `pthread_futex.rs` (40 B and 48 B, zero heap
-//! indirection), while `pthread_attr_t` uses `BionicAttr` further down this
-//! file — on x86_64 neither mutexes nor attrs are in [`overrides`] at all,
-//! and `pthread_mutex_*`/`pthread_attr_*` keep resolving straight from the
-//! host exactly as before this paragraph existed. The inline mutex handles
-//! static initialisers directly: bionic spells `PTHREAD_MUTEX_INITIALIZER`,
-//! `_RECURSIVE_MUTEX_INITIALIZER_NP` and `_ERRORCHECK_MUTEX_INITIALIZER_NP` as
-//! three bit patterns in word 0, matching `InlineMutex::state` without any
-//! lazy allocation. The attr
-//! wrapper also has to follow `attr` through to `pthread_create` (there is
-//! no POSIX static initialiser for an attr, so it has no equivalent
-//! complication) — `native/thread_trace.cpp`'s `cordial_pthread_create` calls
-//! back into this file, on aarch64 only, to resolve `attr` before forwarding
-//! it to the host's own `pthread_create`.
-//!
-//! **Run, not just typechecked, as of 2026-09-23**: `cargo test --release -p
-//! cordial-runtime --lib bionic::pthread::` inside the same emulated aarch64
-//! container the size measurement used, natively (the container is aarch64;
-//! nothing here is cross-compiled) -- 14 passed, 0 failed, covering a
-//! statically-initialised normal/recursive/errorcheck mutex each, a mutex
-//! locked and unlocked by eight threads at once, an attr's stack size read
-//! back through its own getter, and the same value read back on the far side
-//! of a real `pthread_create`/`pthread_getattr_np` round trip through
-//! `native/thread_trace.cpp`. **Still not run**: against real ARM64
-//! hardware, or against Roblox's own engine -- an emulated qemu-user
-//! container proves the ABI translation is right, not that the engine's
-//! actual lock usage pattern is.
-//!
-//! **The `pthread_cond_t` row used to read 32 against 48, and it was wrong.**
-//! 32 bytes is `pthread_barrier_t`, which is `int64_t __private[4]`;
-//! `pthread_cond_t` is `int32_t __private[12]`, a few declarations further down
-//! the same header, and comes to 48 on LP64 — the same as glibc's. The commit
-//! that introduced this module recorded the overrun as one of three ABI
-//! divergences found, and the measurement above says there was no overrun to
-//! find. The wrapper stays for now: it is harmless either way, since it only
-//! ever writes the first 12 bytes of the caller's object, and taking it out
-//! changes what runs at every `pthread_cond_wait` in the engine — a behaviour
-//! change that wants its own measurement rather than a free ride on this one.
-//!
-//! Initialisation of a wrapper is lazy because bionic's
-//! `PTHREAD_COND_INITIALIZER` is all zeroes, so a statically-initialised
-//! condition variable can reach `wait` without `init` ever being called.
+//! The `pthread_cond_t` wrapper is not needed for size. It stays because it is
+//! harmless (it writes only 12 bytes) and removing it changes every engine
+//! `pthread_cond_wait`, which wants its own measurement.
 
 use crate::ffi_util::{overlay_ref, store_out};
-use std::ffi::{c_int, c_uint, c_void};
 #[cfg(target_arch = "aarch64")]
 use std::ffi::c_ulong;
+use std::ffi::{c_int, c_uint, c_void};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 /// Marks a wrapper whose backing object exists. Arbitrary, but distinctive in a
@@ -116,16 +42,9 @@ const READY: u32 = 0xC0D1_A1FF;
 const UNINIT: u32 = 0;
 const INITIALISING: u32 = 1;
 
-/// An overlay on all 48 bytes of bionic's `pthread_cond_t`, which is
-/// `int32_t __private[12]` and so only promises four-byte alignment. Only the
-/// first 12 bytes -- `state` and the pointer split across `real_lo` and
-/// `real_hi` -- are ours; the reserved words are never touched. The fields are
-/// `u32` rather than `u64`/`usize` because reading an eight-byte atomic out of
-/// four-byte-aligned storage is undefined behaviour.
-///
-/// Used on non-aarch64 hosts; on aarch64 both `pthread_mutex_t` and
-/// `pthread_cond_t` use the inline futex implementation in `pthread_futex`.
-#[cfg(not(target_arch = "aarch64"))]
+/// An overlay on bionic's 48-byte `pthread_cond_t`, which promises only four-byte
+/// alignment, hence `u32` halves rather than a `u64` atomic (that would be
+/// undefined behaviour). Only the first 12 bytes are ours.
 #[repr(C)]
 struct BionicCond {
     state: AtomicU32,
@@ -145,18 +64,12 @@ struct BionicSem {
 
 // glibc's implementations. These resolve to the host's libc at link time; our
 // own wrappers are never exported, so there is no recursion.
-extern "C" {
-    #[cfg(not(target_arch = "aarch64"))]
+unsafe extern "C" {
     fn pthread_cond_init(cond: *mut c_void, attr: *const c_void) -> c_int;
-    #[cfg(not(target_arch = "aarch64"))]
     fn pthread_cond_destroy(cond: *mut c_void) -> c_int;
-    #[cfg(not(target_arch = "aarch64"))]
     fn pthread_cond_wait(cond: *mut c_void, mutex: *mut c_void) -> c_int;
-    #[cfg(not(target_arch = "aarch64"))]
     fn pthread_cond_timedwait(cond: *mut c_void, mutex: *mut c_void, ts: *const c_void) -> c_int;
-    #[cfg(not(target_arch = "aarch64"))]
     fn pthread_cond_signal(cond: *mut c_void) -> c_int;
-    #[cfg(not(target_arch = "aarch64"))]
     fn pthread_cond_broadcast(cond: *mut c_void) -> c_int;
 
     fn sem_init(sem: *mut c_void, pshared: c_int, value: u32) -> c_int;
@@ -166,12 +79,21 @@ extern "C" {
     fn sem_trywait(sem: *mut c_void) -> c_int;
 }
 
-// glibc's attr implementations, needed only on aarch64 -- see the module doc
-// comment's table. Cfg'd out entirely on x86_64, where none of this is linked
-// or called. Mutexes and condition variables on aarch64 live inline in
-// `super::pthread_futex` with zero heap indirection.
+// Needed only on aarch64 (module doc). On x86_64 `overrides()` never registers
+// these, so the host's own keep resolving directly.
 #[cfg(target_arch = "aarch64")]
-extern "C" {
+unsafe extern "C" {
+    fn pthread_mutex_init(mutex: *mut c_void, attr: *const c_void) -> c_int;
+    fn pthread_mutex_destroy(mutex: *mut c_void) -> c_int;
+    fn pthread_mutex_lock(mutex: *mut c_void) -> c_int;
+    fn pthread_mutex_trylock(mutex: *mut c_void) -> c_int;
+    fn pthread_mutex_unlock(mutex: *mut c_void) -> c_int;
+    fn pthread_mutex_timedlock(mutex: *mut c_void, abstime: *const c_void) -> c_int;
+
+    fn pthread_mutexattr_init(attr: *mut c_void) -> c_int;
+    fn pthread_mutexattr_destroy(attr: *mut c_void) -> c_int;
+    fn pthread_mutexattr_settype(attr: *mut c_void, kind: c_int) -> c_int;
+
     fn pthread_attr_init(attr: *mut c_void) -> c_int;
     fn pthread_attr_destroy(attr: *mut c_void) -> c_int;
     fn pthread_attr_setstacksize(attr: *mut c_void, stacksize: usize) -> c_int;
@@ -183,11 +105,7 @@ extern "C" {
     fn pthread_attr_setschedparam(attr: *mut c_void, param: *const c_void) -> c_int;
     fn pthread_attr_getschedparam(attr: *const c_void, param: *mut c_void) -> c_int;
     fn pthread_attr_setstack(attr: *mut c_void, stackaddr: *mut c_void, stacksize: usize) -> c_int;
-    fn pthread_attr_getstack(
-        attr: *const c_void,
-        stackaddr: *mut *mut c_void,
-        stacksize: *mut usize,
-    ) -> c_int;
+    fn pthread_attr_getstack(attr: *const c_void, stackaddr: *mut *mut c_void, stacksize: *mut usize) -> c_int;
     fn pthread_getattr_np(thread: c_ulong, attr: *mut c_void) -> c_int;
 }
 
@@ -196,13 +114,8 @@ extern "C" {
 /// this module fixes if a libc grows its type.
 const BACKING_SIZE: usize = 128;
 
-/// Aligned as glibc's own objects are. A bare byte array asks the allocator
-/// for alignment 1, and only worked because malloc happens to hand out 16.
-#[repr(C, align(16))]
-struct Backing([u8; BACKING_SIZE]);
-
 fn alloc_backing() -> *mut c_void {
-    let boxed = Box::new(Backing([0u8; BACKING_SIZE]));
+    let boxed: Box<[u8; BACKING_SIZE]> = Box::new([0u8; BACKING_SIZE]);
     Box::into_raw(boxed) as *mut c_void
 }
 
@@ -210,20 +123,12 @@ fn alloc_backing() -> *mut c_void {
 unsafe fn free_backing(ptr: *mut c_void) {
     // SAFETY: `ptr` came from `alloc_backing` and has not been freed, per
     // this function's own contract, stated above.
-    drop(unsafe { Box::from_raw(ptr as *mut Backing) });
+    drop(unsafe { Box::from_raw(ptr as *mut [u8; BACKING_SIZE]) });
 }
 
-/// What `resolve` and `destroy_backing` need to know about a wrapper: the three
-/// words that carry its lazy-init protocol, and the glibc destructor for the
-/// object those words end up pointing at.
-///
-/// Both functions used to take the three words as separate arguments, and
-/// `destroy_backing` took the destructor as another, all under a comment saying
-/// the caller must pass words from the same wrapper and the destructor that
-/// matched what had been created behind it. Nothing checked either. Putting the
-/// pairing in the type means the only way to get it wrong is a wrong `impl`
-/// below, of which there are four, and it is what lets the two functions be
-/// ordinary safe functions.
+/// What `resolve` and `destroy_backing` need to know about a wrapper: its three
+/// lazy-init words and the glibc destructor for the object behind them. In a
+/// trait so the words and destructor cannot be mismatched at a call site.
 trait Wrapper {
     fn state(&self) -> &AtomicU32;
     fn real_lo(&self) -> &AtomicU32;
@@ -249,7 +154,6 @@ macro_rules! wrapper {
     };
 }
 
-#[cfg(not(target_arch = "aarch64"))]
 wrapper!(BionicCond, pthread_cond_destroy);
 wrapper!(BionicSem, sem_destroy);
 
@@ -259,14 +163,10 @@ wrapper!(BionicSem, sem_destroy);
 /// Returns null if the wrapper's state is a value this file never wrote.
 fn resolve<W: Wrapper>(w: &W, init: impl FnOnce(*mut c_void)) -> *mut c_void {
     let (state, real_lo, real_hi) = (w.state(), w.real_lo(), w.real_hi());
-    // Every signal, broadcast and wait on every engine condition variable
-    // comes through here, and all but the first find it ready. A plain load
-    // answers those; the compare-exchange below is a locked write to a cache
-    // line every waiter shares. Measured in a standalone loop: 9.3 ns against
-    // 1.4 on one thread, 142 ns against 2.1 with four on one variable.
+    // Fast path: a shared Acquire load avoids a write-intent LOCK CMPXCHG and
+    // inter-core cache-line bouncing on every already-initialised cond/sem op.
     if state.load(Ordering::Acquire) == READY {
-        let address = (real_lo.load(Ordering::Relaxed) as u64)
-            | ((real_hi.load(Ordering::Relaxed) as u64) << 32);
+        let address = (real_lo.load(Ordering::Relaxed) as u64) | ((real_hi.load(Ordering::Relaxed) as u64) << 32);
         return address as usize as *mut c_void;
     }
     loop {
@@ -281,8 +181,8 @@ fn resolve<W: Wrapper>(w: &W, init: impl FnOnce(*mut c_void)) -> *mut c_void {
                 return backing;
             }
             Err(READY) => {
-                let address = (real_lo.load(Ordering::Relaxed) as u64)
-                    | ((real_hi.load(Ordering::Relaxed) as u64) << 32);
+                let address =
+                    (real_lo.load(Ordering::Relaxed) as u64) | ((real_hi.load(Ordering::Relaxed) as u64) << 32);
                 return address as usize as *mut c_void;
             }
             Err(INITIALISING) => {
@@ -339,43 +239,6 @@ fn status_of(backing: *mut c_void) -> c_int {
 
 // ---------------------------------------------------------------- condition vars
 
-#[cfg(target_arch = "aarch64")]
-pub unsafe extern "C" fn cond_init(cond: *mut c_void, attr: *const c_void) -> c_int {
-    // SAFETY: forwarded with the identical contract to `pthread_futex::cond_init`.
-    unsafe { super::pthread_futex::cond_init(cond, attr) }
-}
-
-#[cfg(target_arch = "aarch64")]
-pub extern "C" fn cond_destroy(cond: *mut c_void) -> c_int {
-    super::pthread_futex::cond_destroy(cond)
-}
-
-#[cfg(target_arch = "aarch64")]
-pub extern "C" fn cond_signal(cond: *mut c_void) -> c_int {
-    super::pthread_futex::cond_signal(cond)
-}
-
-#[cfg(target_arch = "aarch64")]
-pub extern "C" fn cond_broadcast(cond: *mut c_void) -> c_int {
-    super::pthread_futex::cond_broadcast(cond)
-}
-
-#[cfg(target_arch = "aarch64")]
-pub unsafe extern "C" fn cond_wait(cond: *mut c_void, mutex: *mut c_void) -> c_int {
-    // SAFETY: forwarded with the identical contract to `pthread_futex::cond_wait`.
-    unsafe { super::pthread_futex::cond_wait(cond, mutex) }
-}
-
-#[cfg(target_arch = "aarch64")]
-pub unsafe extern "C" fn cond_timedwait(
-    cond: *mut c_void,
-    mutex: *mut c_void,
-    abstime: *const c_void,
-) -> c_int {
-    // SAFETY: forwarded with the identical contract to `pthread_futex::cond_timedwait`.
-    unsafe { super::pthread_futex::cond_timedwait(cond, mutex, abstime) }
-}
-
 /// # Safety
 ///
 /// `cond` must point at storage at least as large as bionic's
@@ -383,7 +246,6 @@ pub unsafe extern "C" fn cond_timedwait(
 /// point at a `pthread_condattr_t` the host's `pthread_cond_init` can read.
 /// Both hold here: bionic code only ever hands this its own statically- or
 /// explicitly-declared `pthread_cond_t` and `pthread_condattr_t`.
-#[cfg(not(target_arch = "aarch64"))]
 pub unsafe extern "C" fn cond_init(cond: *mut c_void, attr: *const c_void) -> c_int {
     // SAFETY: bionic's contract is a pointer to a 48-byte pthread_cond_t.
     let Some(c) = (unsafe { overlay_ref::<BionicCond>(cond) }) else {
@@ -392,7 +254,6 @@ pub unsafe extern "C" fn cond_init(cond: *mut c_void, attr: *const c_void) -> c_
     cond_init_on(c, attr)
 }
 
-#[cfg(not(target_arch = "aarch64"))]
 fn cond_init_on(c: &BionicCond, attr: *const c_void) -> c_int {
     status_of(reinit(c, |p| {
         // SAFETY: `p` is a fresh BACKING_SIZE block, far larger than glibc's
@@ -402,8 +263,9 @@ fn cond_init_on(c: &BionicCond, attr: *const c_void) -> c_int {
     }))
 }
 
-#[cfg(not(target_arch = "aarch64"))]
-pub extern "C" fn cond_destroy(cond: *mut c_void) -> c_int {
+/// # Safety
+/// `cond` is null or the caller's live bionic `pthread_cond_t`.
+pub unsafe extern "C" fn cond_destroy(cond: *mut c_void) -> c_int {
     // SAFETY: as above.
     let Some(c) = (unsafe { overlay_ref::<BionicCond>(cond) }) else {
         return libc_einval();
@@ -412,10 +274,11 @@ pub extern "C" fn cond_destroy(cond: *mut c_void) -> c_int {
     0
 }
 
-#[cfg(not(target_arch = "aarch64"))]
 macro_rules! cond_op {
     ($name:ident, $glibc:ident) => {
-        pub extern "C" fn $name(cond: *mut c_void) -> c_int {
+        /// # Safety
+        /// `cond` is null or the caller's live bionic `pthread_cond_t`.
+        pub unsafe extern "C" fn $name(cond: *mut c_void) -> c_int {
             // SAFETY: bionic's contract is a pointer to a 48-byte pthread_cond_t.
             let Some(c) = (unsafe { overlay_ref::<BionicCond>(cond) }) else {
                 return libc_einval();
@@ -425,13 +288,10 @@ macro_rules! cond_op {
     };
 }
 
-#[cfg(not(target_arch = "aarch64"))]
 cond_op!(cond_signal, pthread_cond_signal);
-#[cfg(not(target_arch = "aarch64"))]
 cond_op!(cond_broadcast, pthread_cond_broadcast);
 
 /// Run a glibc condition-variable operation on the real object behind `c`.
-#[cfg(not(target_arch = "aarch64"))]
 fn on_cond(c: &BionicCond, op: unsafe extern "C" fn(*mut c_void) -> c_int) -> c_int {
     let Some(backing) = cond_backing(c) else {
         return libc_einval();
@@ -447,7 +307,6 @@ fn on_cond(c: &BionicCond, op: unsafe extern "C" fn(*mut c_void) -> c_int) -> c_
 /// (statically- or explicitly-initialised); `mutex` must point at a bionic
 /// `pthread_mutex_t` (40 bytes). See [`wait_mutex`] for which object glibc is
 /// actually handed.
-#[cfg(not(target_arch = "aarch64"))]
 pub unsafe extern "C" fn cond_wait(cond: *mut c_void, mutex: *mut c_void) -> c_int {
     // SAFETY: bionic's contract is a pointer to a 48-byte pthread_cond_t.
     let Some(c) = (unsafe { overlay_ref::<BionicCond>(cond) }) else {
@@ -456,7 +315,6 @@ pub unsafe extern "C" fn cond_wait(cond: *mut c_void, mutex: *mut c_void) -> c_i
     cond_wait_on(c, mutex)
 }
 
-#[cfg(not(target_arch = "aarch64"))]
 fn cond_wait_on(c: &BionicCond, mutex: *mut c_void) -> c_int {
     let Some(backing) = cond_backing(c) else {
         return libc_einval();
@@ -465,25 +323,34 @@ fn cond_wait_on(c: &BionicCond, mutex: *mut c_void) -> c_int {
         return libc_einval();
     };
     // SAFETY: `backing` is the live glibc condvar behind `c`, and `mutex` is
-    // glibc's own mutex on x86-64, where the two layouts agree.
+    // glibc's own mutex: the bionic object itself on x86-64, where the two
+    // layouts agree, and its backing object on aarch64.
     unsafe { pthread_cond_wait(backing, mutex) }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+/// The mutex glibc's condition-variable wait should release and retake.
+///
+/// On aarch64 this must be the wrapper's backing object, never the bionic
+/// `pthread_mutex_t`: glibc would unlock memory nobody locked while the real
+/// mutex stayed held, the next wrapped operation would fail with EINVAL, and
+/// libc++ would abort on an uncaught `system_error`.
 fn wait_mutex(mutex: *mut c_void) -> Option<*mut c_void> {
-    (!mutex.is_null()).then_some(mutex)
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: bionic's contract is a pointer to a 40-byte pthread_mutex_t.
+        unsafe { overlay_ref::<BionicMutex>(mutex) }.and_then(mutex_backing)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        (!mutex.is_null()).then_some(mutex)
+    }
 }
 
 /// # Safety
 ///
 /// As [`cond_wait`], plus `abstime`, if non-null, must point at a
 /// `struct timespec`, which is identical between the two libcs.
-#[cfg(not(target_arch = "aarch64"))]
-pub unsafe extern "C" fn cond_timedwait(
-    cond: *mut c_void,
-    mutex: *mut c_void,
-    abstime: *const c_void,
-) -> c_int {
+pub unsafe extern "C" fn cond_timedwait(cond: *mut c_void, mutex: *mut c_void, abstime: *const c_void) -> c_int {
     // SAFETY: bionic's contract is a pointer to a 48-byte pthread_cond_t.
     let Some(c) = (unsafe { overlay_ref::<BionicCond>(cond) }) else {
         return libc_einval();
@@ -491,7 +358,6 @@ pub unsafe extern "C" fn cond_timedwait(
     cond_timedwait_on(c, mutex, abstime)
 }
 
-#[cfg(not(target_arch = "aarch64"))]
 fn cond_timedwait_on(c: &BionicCond, mutex: *mut c_void, abstime: *const c_void) -> c_int {
     let Some(backing) = cond_backing(c) else {
         return libc_einval();
@@ -504,7 +370,6 @@ fn cond_timedwait_on(c: &BionicCond, mutex: *mut c_void, abstime: *const c_void)
     unsafe { pthread_cond_timedwait(backing, mutex, abstime) }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
 fn cond_backing(c: &BionicCond) -> Option<*mut c_void> {
     let backing = resolve(c, |p| {
         // SAFETY: `p` is a fresh BACKING_SIZE block; null selects the default attributes.
@@ -515,7 +380,9 @@ fn cond_backing(c: &BionicCond) -> Option<*mut c_void> {
 
 // ------------------------------------------------------------------ semaphores
 
-pub extern "C" fn semaphore_init(sem: *mut c_void, pshared: c_int, value: u32) -> c_int {
+/// # Safety
+/// `sem` is null or the caller's live bionic `sem_t`.
+pub unsafe extern "C" fn semaphore_init(sem: *mut c_void, pshared: c_int, value: u32) -> c_int {
     // SAFETY: bionic's contract is a pointer to a 16-byte sem_t.
     let Some(s) = (unsafe { overlay_ref::<BionicSem>(sem) }) else {
         return libc_einval();
@@ -530,7 +397,9 @@ fn semaphore_init_on(s: &BionicSem, pshared: c_int, value: u32) -> c_int {
     }))
 }
 
-pub extern "C" fn semaphore_destroy(sem: *mut c_void) -> c_int {
+/// # Safety
+/// `sem` is null or the caller's live bionic `sem_t`.
+pub unsafe extern "C" fn semaphore_destroy(sem: *mut c_void) -> c_int {
     // SAFETY: as above.
     let Some(s) = (unsafe { overlay_ref::<BionicSem>(sem) }) else {
         return libc_einval();
@@ -541,7 +410,9 @@ pub extern "C" fn semaphore_destroy(sem: *mut c_void) -> c_int {
 
 macro_rules! sem_op {
     ($name:ident, $glibc:ident) => {
-        pub extern "C" fn $name(sem: *mut c_void) -> c_int {
+        /// # Safety
+        /// `sem` is null or the caller's live bionic `sem_t`.
+        pub unsafe extern "C" fn $name(sem: *mut c_void) -> c_int {
             // SAFETY: bionic's contract is a pointer to a 16-byte sem_t.
             let Some(s) = (unsafe { overlay_ref::<BionicSem>(sem) }) else {
                 return libc_einval();
@@ -573,22 +444,34 @@ fn on_sem(s: &BionicSem, op: unsafe extern "C" fn(*mut c_void) -> c_int) -> c_in
 
 // ------------------------------------------------------------------- mutexes
 //
-// aarch64 only. glibc's `pthread_mutex_t` is 48 bytes there against bionic's
-// 40 (see the size table above); on x86_64 the two agree and this section
-// does not exist -- `pthread_mutex_*` is not in `overrides()` there, so the
-// host's own implementation keeps resolving directly. On aarch64, mutexes and
-// condition variables are stored inline inside bionic's 40/48-byte storage via
-// `super::pthread_futex` to avoid heap indirection and pointer chasing on
-// every lock/unlock.
+// aarch64 only: glibc's `pthread_mutex_t` is 48 bytes against bionic's 40. On
+// x86_64 the host's implementation keeps resolving directly for this, the
+// engine's hottest lock.
 
-/// glibc's own mutex-type numbering, kept for the unit test confirming bionic
-/// and glibc's type constants agree.
-#[allow(dead_code)]
+/// An overlay on bionic's 40-byte `pthread_mutex_t` (`int32_t __private[10]`),
+/// shaped like `BionicCond`.
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+struct BionicMutex {
+    state: AtomicU32,
+    real_lo: AtomicU32,
+    real_hi: AtomicU32,
+    _reserved: [u32; 7],
+}
+
+#[cfg(target_arch = "aarch64")]
+wrapper!(BionicMutex, pthread_mutex_destroy);
+
+/// glibc's own mutex-type numbering. That bionic's uses the same integers is a
+/// coincidence nothing relies on.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 const GLIBC_MUTEX_RECURSIVE: c_int = 1;
-#[allow(dead_code)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 const GLIBC_MUTEX_ERRORCHECK: c_int = 2;
 
-#[allow(dead_code)]
+/// Which mutex type a bionic mutex's *untouched* `state` word asks for. Not
+/// cfg'd to aarch64, so the translation can be tested on x86_64.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StaticMutexKind {
     Normal,
@@ -597,7 +480,9 @@ enum StaticMutexKind {
 }
 
 impl StaticMutexKind {
-    #[allow(dead_code)]
+    /// glibc's `PTHREAD_MUTEX_*` for this kind, or `None` for the default,
+    /// which needs no attribute object at all.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     fn glibc_type(self) -> Option<c_int> {
         match self {
             StaticMutexKind::Normal => None,
@@ -607,7 +492,10 @@ impl StaticMutexKind {
     }
 }
 
-#[allow(dead_code)]
+/// bionic's three static initialisers, from `pthread_mutex.cpp`:
+/// `(type & 3) << 14` for normal, recursive and error-checking. Nothing else can
+/// be in this word before our wrapper has touched it.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 fn static_mutex_kind(raw: u32) -> Option<StaticMutexKind> {
     match raw {
         0 => Some(StaticMutexKind::Normal),
@@ -617,58 +505,188 @@ fn static_mutex_kind(raw: u32) -> Option<StaticMutexKind> {
     }
 }
 
-#[allow(dead_code)]
-fn format_words(words: &[u32]) -> String {
-    words.iter().map(|x| format!("{x:#010x}")).collect::<Vec<_>>().join(" ")
+/// Resolve a mutex's backing object, creating it from bionic's static pattern on
+/// first touch. Like [`resolve`] but with three "not yet created" values, so that
+/// a statically declared recursive mutex is recursive on its first lock.
+#[cfg(target_arch = "aarch64")]
+fn resolve_mutex(m: &BionicMutex) -> *mut c_void {
+    loop {
+        let raw = m.state.load(Ordering::Acquire);
+        if raw == READY {
+            let low = m.real_lo.load(Ordering::Relaxed) as u64;
+            let high = m.real_hi.load(Ordering::Relaxed) as u64;
+            return (low | (high << 32)) as usize as *mut c_void;
+        }
+        if raw == INITIALISING {
+            // Another thread is between allocation and publication.
+            std::hint::spin_loop();
+            continue;
+        }
+        let Some(kind) = static_mutex_kind(raw) else {
+            // Not one of the three static patterns and not our own
+            // INITIALISING/READY markers -- either genuine corruption or a
+            // caller that hand-wrote a bit pattern this shim was never told
+            // about. Refuse rather than guess a type, the same posture
+            // `resolve`'s own catch-all takes for cond/sem.
+            return std::ptr::null_mut();
+        };
+        if m.state.compare_exchange(raw, INITIALISING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            // Lost a race with another thread also resolving this mutex for
+            // the first time; reobserve rather than assume who won.
+            continue;
+        }
+        let backing = alloc_backing();
+        // SAFETY: `backing` is BACKING_SIZE (128) bytes, comfortably larger
+        // than glibc's real `pthread_mutex_t` (48 on aarch64) and its
+        // `pthread_mutexattr_t` (a `long`-sized union on any LP64 host).
+        unsafe {
+            match kind.glibc_type() {
+                None => {
+                    pthread_mutex_init(backing, std::ptr::null());
+                }
+                Some(glibc_kind) => {
+                    let mut attr_storage = [0u8; BACKING_SIZE];
+                    let attr = attr_storage.as_mut_ptr() as *mut c_void;
+                    pthread_mutexattr_init(attr);
+                    pthread_mutexattr_settype(attr, glibc_kind);
+                    pthread_mutex_init(backing, attr);
+                    pthread_mutexattr_destroy(attr);
+                }
+            }
+        }
+        let address = backing as usize as u64;
+        m.real_lo.store(address as u32, Ordering::Relaxed);
+        m.real_hi.store((address >> 32) as u32, Ordering::Relaxed);
+        m.state.store(READY, Ordering::Release);
+        return backing;
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
 pub extern "C" fn mutex_init(mutex: *mut c_void, attr: *const c_void) -> c_int {
-    super::pthread_futex::mutex_init(mutex, attr)
+    // SAFETY: bionic's contract is a pointer to a 40-byte pthread_mutex_t.
+    let Some(m) = (unsafe { overlay_ref::<BionicMutex>(mutex) }) else {
+        return libc_einval();
+    };
+    mutex_init_on(m, attr)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn mutex_init_on(m: &BionicMutex, attr: *const c_void) -> c_int {
+    // An explicit init replaces what we already wrapped. `attr` passes straight
+    // through: the engine built it with the host's unintercepted
+    // `pthread_mutexattr_*`, so it already holds glibc's encoding.
+    status_of(reinit(m, |p| {
+        // SAFETY: `p` is a fresh BACKING_SIZE block, far larger than glibc's
+        // `pthread_mutex_t`; `attr` is null or the caller's mutexattr.
+        unsafe { pthread_mutex_init(p, attr) };
+    }))
 }
 
 #[cfg(target_arch = "aarch64")]
 pub extern "C" fn mutex_destroy(mutex: *mut c_void) -> c_int {
-    super::pthread_futex::mutex_destroy(mutex)
+    // SAFETY: as above.
+    let Some(m) = (unsafe { overlay_ref::<BionicMutex>(mutex) }) else {
+        return libc_einval();
+    };
+    destroy_backing(m);
+    0
 }
 
 #[cfg(target_arch = "aarch64")]
-pub extern "C" fn mutex_lock(mutex: *mut c_void) -> c_int {
-    super::pthread_futex::mutex_lock(mutex)
+fn mutex_backing(m: &BionicMutex) -> Option<*mut c_void> {
+    let backing = resolve_mutex(m);
+    (!backing.is_null()).then_some(backing)
+}
+
+/// The ten words of a mutex, as `report_mutex_failure` prints them.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+fn format_words(words: &[u32]) -> String {
+    words.iter().map(|x| format!("{x:#010x}")).collect::<Vec<_>>().join(" ")
+}
+
+/// Say what a failing mutex operation saw, on stderr, every time. libc++ turns
+/// any nonzero return into an uncaught `std::system_error` and a bare `abort()`,
+/// so this is the only message. It costs nothing on the success path.
+#[cfg(target_arch = "aarch64")]
+fn report_mutex_failure(op: &str, mutex: *mut c_void, m: Option<&BionicMutex>, rc: c_int) {
+    let words = m.map_or_else(
+        || String::from("null"),
+        |m| {
+            let mut w = [0u32; 10];
+            w[0] = m.state.load(Ordering::Relaxed);
+            w[1] = m.real_lo.load(Ordering::Relaxed);
+            w[2] = m.real_hi.load(Ordering::Relaxed);
+            w[3..].copy_from_slice(&m._reserved);
+            format_words(&w)
+        },
+    );
+    eprintln!("[pthread] {op}({mutex:p}) -> {rc}; bionic words: {words}");
 }
 
 #[cfg(target_arch = "aarch64")]
-pub extern "C" fn mutex_trylock(mutex: *mut c_void) -> c_int {
-    super::pthread_futex::mutex_trylock(mutex)
+macro_rules! mutex_op {
+    ($name:ident, $glibc:ident) => {
+        pub extern "C" fn $name(mutex: *mut c_void) -> c_int {
+            // SAFETY: bionic's contract is a pointer to a 40-byte pthread_mutex_t.
+            let m = unsafe { overlay_ref::<BionicMutex>(mutex) };
+            on_mutex(m, mutex, stringify!($glibc), $glibc)
+        }
+    };
+}
+
+/// Run a glibc mutex operation on the real object behind `m`, reporting a
+/// refusal or an error to stderr. `ptr` is the caller's pointer, only for the
+/// report.
+#[cfg(target_arch = "aarch64")]
+fn on_mutex(
+    m: Option<&BionicMutex>,
+    ptr: *mut c_void,
+    name: &str,
+    op: unsafe extern "C" fn(*mut c_void) -> c_int,
+) -> c_int {
+    let Some(backing) = m.and_then(mutex_backing) else {
+        report_mutex_failure(name, ptr, m, libc_einval());
+        return libc_einval();
+    };
+    // SAFETY: `backing` is the live glibc `pthread_mutex_t` behind `m`, which
+    // is what every `op` passed here takes.
+    let rc = unsafe { op(backing) };
+    // EBUSY is trylock's ordinary answer, not a failure.
+    if rc != 0 && rc != 16 {
+        report_mutex_failure(name, ptr, m, rc);
+    }
+    rc
 }
 
 #[cfg(target_arch = "aarch64")]
-pub extern "C" fn mutex_unlock(mutex: *mut c_void) -> c_int {
-    super::pthread_futex::mutex_unlock(mutex)
-}
+mutex_op!(mutex_lock, pthread_mutex_lock);
+#[cfg(target_arch = "aarch64")]
+mutex_op!(mutex_trylock, pthread_mutex_trylock);
+#[cfg(target_arch = "aarch64")]
+mutex_op!(mutex_unlock, pthread_mutex_unlock);
 
 #[cfg(target_arch = "aarch64")]
 pub extern "C" fn mutex_timedlock(mutex: *mut c_void, abstime: *const c_void) -> c_int {
-    super::pthread_futex::mutex_timedlock(mutex, abstime)
+    // SAFETY: bionic's contract is a pointer to a 40-byte pthread_mutex_t.
+    let Some(backing) = (unsafe { overlay_ref::<BionicMutex>(mutex) }).and_then(mutex_backing) else {
+        return libc_einval();
+    };
+    // SAFETY: `backing` is the live glibc mutex behind the caller's; `struct
+    // timespec` is identical between the two libcs, the same assumption
+    // `cond_timedwait` already makes above.
+    unsafe { pthread_mutex_timedlock(backing, abstime) }
 }
 
 // -------------------------------------------------------------- thread attrs
 //
-// aarch64 only -- 56 bytes in bionic against 64 in glibc; see the module doc
-// comment. Unlike a mutex there is no POSIX static initialiser for an attr
-// object, so this reuses [`resolve`]/[`destroy_backing`] exactly as `cond`
-// and `sem` do, with one addition: `pthread_getattr_np` fills in an attr
-// describing an *existing* thread rather than one the caller initialised, so
-// it gets its own path below rather than going through `attr_backing`.
+// aarch64 only: 56 bytes in bionic against 64 in glibc. There is no static
+// initialiser, so this reuses [`resolve`]/[`destroy_backing`].
+// `pthread_getattr_np` describes an *existing* thread, so it has its own path.
 //
-// This also means `pthread_create` needs to translate whatever `attr` it is
-// given before handing it to the host's own `pthread_create` --
-// `cordial_pthread_attr_real` below is exported for exactly that, and
-// `native/thread_trace.cpp`'s `cordial_pthread_create` calls it on aarch64.
-// Missing that call site would leave every other fix in this file correct
-// and this one path -- thread creation with a non-default attr, which is
-// what a set stack size goes through -- still handing glibc a 56-byte object
-// it reads as its own 64-byte one.
+// `pthread_create` must translate `attr` too, through
+// `cordial_pthread_attr_real` below, or a non-default attr (a set stack size)
+// hands glibc a 56-byte object it reads as 64.
 
 /// An overlay on all 56 bytes of bionic's `pthread_attr_t`.
 #[cfg(target_arch = "aarch64")]
@@ -683,15 +701,35 @@ struct BionicAttr {
 #[cfg(target_arch = "aarch64")]
 wrapper!(BionicAttr, pthread_attr_destroy);
 
+/// Both pthread_attr_init and pthread_getattr_np take uninitialised output.
+/// A reused stack slot can still say READY but no longer hold a valid pointer.
+/// Initialise the bytes before borrowing them, without destroying old contents.
+///
+/// # Safety
+/// A non-null pointer must give exclusive access to a writable, aligned
+/// bionic pthread_attr_t for the duration of the borrow.
+#[cfg(target_arch = "aarch64")]
+unsafe fn fresh_attr<'a>(attr: *mut c_void) -> Option<&'a BionicAttr> {
+    if attr.is_null() {
+        return None;
+    }
+    let slot = attr.cast::<BionicAttr>();
+    // SAFETY: the caller provides the full slot. All-zero is a valid
+    // BionicAttr with state UNINIT and no backing object.
+    unsafe {
+        slot.write_bytes(0, 1);
+        Some(&*slot)
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 pub extern "C" fn attr_init(attr: *mut c_void) -> c_int {
-    // SAFETY: bionic's contract is a pointer to a 56-byte pthread_attr_t.
-    let Some(a) = (unsafe { overlay_ref::<BionicAttr>(attr) }) else {
+    // SAFETY: bionic supplies a writable 56-byte pthread_attr_t output.
+    let Some(a) = (unsafe { fresh_attr(attr) }) else {
         return libc_einval();
     };
-    status_of(reinit(a, |p| {
-        // SAFETY: `p` is a fresh BACKING_SIZE block, far larger than glibc's
-        // `pthread_attr_t`.
+    status_of(resolve(a, |p| {
+        // SAFETY: the new backing block fits glibc's pthread_attr_t.
         unsafe { pthread_attr_init(p) };
     }))
 }
@@ -706,11 +744,8 @@ pub extern "C" fn attr_destroy(attr: *mut c_void) -> c_int {
     0
 }
 
-/// Resolve an attr's backing object, auto-initialising on first touch if a
-/// setter or getter is reached with no explicit `pthread_attr_init` --
-/// undefined behaviour under POSIX regardless of libc, so this is the same
-/// permissive fallback `cond`/`sem` already take rather than a third
-/// behaviour introduced just for this type.
+/// Resolve an attr's backing object, auto-initialising if a setter or getter is
+/// reached with no `pthread_attr_init`, as `cond` and `sem` do.
 #[cfg(target_arch = "aarch64")]
 fn attr_backing(a: &BionicAttr) -> Option<*mut c_void> {
     let backing = resolve(a, |p| {
@@ -738,8 +773,28 @@ unsafe fn with_attr(attr: *const c_void, op: impl FnOnce(*mut c_void) -> c_int) 
     }
 }
 
+/// bionic's `PTHREAD_STACK_MIN` on LP64, four pages.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+const BIONIC_STACK_MIN: usize = 16 * 1024;
+
+/// The stack size to hand glibc for one bionic was asked for, or `None` where
+/// bionic would refuse it too.
+///
+/// glibc on aarch64 refuses anything under 128 KiB. The engine's FMOD answers
+/// `FMOD_ERR_INTERNAL` (28) when refused, and by its default sizes asks for
+/// 96 KiB for its file thread, so a refusal is raised to the host's minimum
+/// instead. `pthread_attr_getstacksize` then reports the raised size. INFERRED:
+/// not seen in a running game that this is what failed the sounds in #117.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+fn host_stack_size(requested: usize, host_min: usize) -> Option<usize> {
+    (requested >= BIONIC_STACK_MIN).then(|| requested.max(host_min))
+}
+
 #[cfg(target_arch = "aarch64")]
 pub extern "C" fn attr_setstacksize(attr: *mut c_void, stacksize: usize) -> c_int {
+    let Some(stacksize) = host_stack_size(stacksize, libc::PTHREAD_STACK_MIN) else {
+        return libc_einval();
+    };
     // SAFETY: bionic's contract is a 56-byte pthread_attr_t, and the closure
     // hands the backing object to a glibc attr function.
     unsafe { with_attr(attr, |b| pthread_attr_setstacksize(b, stacksize)) }
@@ -778,10 +833,8 @@ pub extern "C" fn attr_getguardsize(attr: *const c_void, out: *mut usize) -> c_i
 #[cfg(target_arch = "aarch64")]
 pub extern "C" fn attr_setschedparam(attr: *mut c_void, param: *const c_void) -> c_int {
     // SAFETY: as above; `struct sched_param` is `{ int sched_priority; }` in
-    // both libcs on Linux -- INFERRED from the POSIX-mandated field and
-    // confirmed against this tree's own vendored bionic header, not
-    // independently measured against glibc's the way the pthread types above
-    // were.
+    // both libcs. INFERRED: checked against bionic's header, not measured
+    // against glibc.
     unsafe { with_attr(attr, |b| pthread_attr_setschedparam(b, param)) }
 }
 
@@ -798,19 +851,15 @@ pub extern "C" fn attr_setstack(attr: *mut c_void, stackaddr: *mut c_void, stack
 }
 
 #[cfg(target_arch = "aarch64")]
-pub extern "C" fn attr_getstack(
-    attr: *const c_void,
-    stackaddr: *mut *mut c_void,
-    stacksize: *mut usize,
-) -> c_int {
+pub extern "C" fn attr_getstack(attr: *const c_void, stackaddr: *mut *mut c_void, stacksize: *mut usize) -> c_int {
     // SAFETY: as above.
     unsafe { with_attr(attr, |b| pthread_attr_getstack(b, stackaddr, stacksize)) }
 }
 
 #[cfg(target_arch = "aarch64")]
 pub extern "C" fn getattr_np(thread: c_ulong, attr: *mut c_void) -> c_int {
-    // SAFETY: bionic's contract is a pointer to a 56-byte pthread_attr_t.
-    let Some(a) = (unsafe { overlay_ref::<BionicAttr>(attr) }) else {
+    // SAFETY: bionic supplies a writable 56-byte pthread_attr_t output.
+    let Some(a) = (unsafe { fresh_attr(attr) }) else {
         return libc_einval();
     };
     getattr_np_on(a, thread)
@@ -818,12 +867,8 @@ pub extern "C" fn getattr_np(thread: c_ulong, attr: *mut c_void) -> c_int {
 
 #[cfg(target_arch = "aarch64")]
 fn getattr_np_on(a: &BionicAttr, thread: c_ulong) -> c_int {
-    // Unlike every other attr function, this one *writes* the attr rather
-    // than reading one the caller built -- so any existing backing is
-    // replaced, the same posture `mutex_init`/`cond_init` take on an
-    // explicit re-init, rather than reused.
     let mut result: c_int = 0;
-    let backing = reinit(a, |p| {
+    let backing = resolve(a, |p| {
         // SAFETY: `p` is a fresh BACKING_SIZE block, far larger than glibc's
         // `pthread_attr_t`; `thread` is a handle the caller obtained.
         result = unsafe { pthread_getattr_np(thread, p) };
@@ -835,24 +880,11 @@ fn getattr_np_on(a: &BionicAttr, thread: c_ulong) -> c_int {
     }
 }
 
-/// Resolve a `pthread_attr_t*` handed to `pthread_create` to its real glibc
-/// backing object -- exported for `native/thread_trace.cpp`'s
-/// `cordial_pthread_create`, which otherwise forwards `attr` straight to the
-/// host's own `pthread_create`. Correct on x86_64, where bionic's and
-/// glibc's `pthread_attr_t` agree in size and this function does not even
-/// exist; wrong on aarch64, where that would hand glibc a 56-byte object it
-/// reads as its own 64-byte one -- the same overrun class `BionicMutex`
-/// exists to stop for the hottest lock, one call site later.
-///
-/// A null `attr` (by far the common case -- most `pthread_create` calls pass
-/// none) is returned unchanged rather than resolved into anything, matching
-/// glibc's own "use the default attributes" reading of null. A resolution
-/// failure also falls back to the original pointer rather than null: neither
-/// is right for the anomalous state that would cause it, and this at least
-/// reproduces the pre-fix behaviour rather than guaranteeing a crash on top
-/// of whatever corrupted the attr.
+/// The glibc backing object for a `pthread_attr_t*` handed to `pthread_create`,
+/// for `native/thread_trace.cpp`. A null `attr`, the common case, or one that
+/// cannot be resolved is returned unchanged.
 #[cfg(target_arch = "aarch64")]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn cordial_pthread_attr_real(attr: *const c_void) -> *const c_void {
     // SAFETY: as `attr_backing` above: null, or a live 56-byte attr.
     match unsafe { overlay_ref::<BionicAttr>(attr) }.and_then(attr_backing) {
@@ -864,14 +896,11 @@ pub extern "C" fn cordial_pthread_attr_real(attr: *const c_void) -> *const c_voi
 // ------------------------------------------------- once, and thread-local keys
 
 // glibc's. Renamed so the forwarding wrappers below can carry bionic's names.
-extern "C" {
+unsafe extern "C" {
     #[link_name = "pthread_once"]
     fn host_pthread_once(control: *mut c_int, init_routine: Option<extern "C" fn()>) -> c_int;
     #[link_name = "pthread_key_create"]
-    fn host_pthread_key_create(
-        key: *mut c_uint,
-        destructor: Option<extern "C" fn(*mut c_void)>,
-    ) -> c_int;
+    fn host_pthread_key_create(key: *mut c_uint, destructor: Option<extern "C" fn(*mut c_void)>) -> c_int;
     #[link_name = "pthread_key_delete"]
     fn host_pthread_key_delete(key: c_uint) -> c_int;
     #[link_name = "pthread_getspecific"]
@@ -882,50 +911,23 @@ extern "C" {
 
 /// `pthread_once`, forwarded to the host's.
 ///
-/// These five were generated stubs until now, and a generated stub returns 0.
-/// For most symbols that is a harmless placeholder; for these it is the lie
-/// AGENTS.md forbids, in its worst form — the caller is told it *succeeded*.
-/// `pthread_once` returning 0 means "your initialiser ran", so whatever it was
-/// meant to set up is uninitialised and the next access faults with no visible
-/// relationship to this call; `pthread_getspecific` returning 0 is a NULL the
-/// caller dereferences on the next line. `cordial-run --lib-dir DIR` without
-/// `--host-libc` segfaulted at exit 139 with `[stub] pthread_once` and
-/// `[stub] pthread_getspecific` as the last two lines before the core dump.
+/// This and the key functions cannot be stubs: a stub's 0 means success, so the
+/// initialiser is taken to have run or `pthread_getspecific` returns a NULL that
+/// is dereferenced. bionic's own `pthread_key.cpp` cannot be used either, since
+/// it reads thread-specific data off a thread bionic created, and every thread
+/// here is the host's.
 ///
-/// Compiling bionic's own implementations instead is right for exactly one of
-/// the five, which is why none of them does it. `pthread_key.cpp` reaches
-/// thread-specific data through `__get_bionic_tls()`, which is
-/// `__get_tls()[TLS_SLOT_BIONIC_TLS]` — a pointer to bionic's own thread
-/// structure, hanging off the thread pointer of a thread bionic created. Every
-/// thread in this process belongs to the host's libc, so that slot holds
-/// whatever glibc keeps at that offset and the load reads the wrong memory.
-/// That is worse than the stub it replaced, because it would appear to work.
-/// `pthread_once.cpp` is the exception — a compare-exchange loop on the
-/// caller's own `int` plus a futex, touching no thread structure at all — so it
-/// could be ported standalone. Forwarding costs less and behaves the same.
+/// Forwarding is safe only because `pthread_once_t` (an `int`, initialiser 0) and
+/// `pthread_key_t` are laid out identically in both libcs, which is no general
+/// licence (`struct stat`, `sigset_t`, `sem_t`).
 ///
-/// Forwarding is safe *here* for a reason that does not generalise, and reading
-/// it as a general licence is how `struct stat` and `sigset_t` would get passed
-/// through next. It is safe only where the argument is laid out identically in
-/// both libcs. `pthread_once_t` is `int` in both, 4 bytes against 4, and both
-/// spell `PTHREAD_ONCE_INIT` as 0 — so a bionic once-control that was
-/// statically initialised and never passed to bionic's implementation already
-/// *is* a valid glibc one. `pthread_key_t` is 4 bytes in both and is opaque to
-/// the caller. Compare `sem_t` at the top of this file, 16 against 32, where
-/// the same forwarding would write past the end of the object.
-///
-/// One difference forwarding does not hide, and it is **INFERRED** — nothing
-/// has been observed depending on it. bionic sets `KEY_VALID_FLAG`, bit 31, in
-/// every key it hands out, so a bionic key is always a negative `int`; glibc's
-/// are small non-negative ones and the first is 0. Code that treats key 0 as
-/// "no key allocated" would be wrong here in a way it never was on Android.
+/// **INFERRED**: bionic sets the top bit of its keys and glibc's start at 0, so
+/// code treating key 0 as "no key" would be wrong here.
 ///
 /// # Safety
 ///
-/// `control` must point at 4 bytes of storage bionic's `pthread_once_t`
-/// occupies -- a statically- or `PTHREAD_ONCE_INIT`-initialised once-control
-/// that has never been passed to bionic's own implementation, per the
-/// comment above.
+/// `control` must point at the 4 bytes of bionic's `pthread_once_t`, statically or
+/// `PTHREAD_ONCE_INIT` initialised and never passed to bionic's implementation.
 pub unsafe extern "C" fn once(control: *mut c_int, init_routine: Option<extern "C" fn()>) -> c_int {
     // SAFETY: `control` is null or points at 4 bytes in both libcs, and nothing
     // here ever makes a `&mut` to it: threads race on a once-control by design,
@@ -951,10 +953,7 @@ fn once_on(control: &AtomicI32, init_routine: Option<extern "C" fn()>) -> c_int 
 ///
 /// `key` must point at 4 bytes of writable storage for the caller's
 /// `pthread_key_t`.
-pub unsafe extern "C" fn key_create(
-    key: *mut c_int,
-    destructor: Option<extern "C" fn(*mut c_void)>,
-) -> c_int {
+pub unsafe extern "C" fn key_create(key: *mut c_int, destructor: Option<extern "C" fn(*mut c_void)>) -> c_int {
     if key.is_null() {
         return libc_einval();
     }
@@ -1010,19 +1009,12 @@ fn libc_einval() -> c_int {
 
 /// `CORDIAL_COND_PASSTHROUGH=1`: leave `pthread_cond_*` to the host on x86_64.
 ///
-/// **A diagnostic switch, off by default, and not a fix.** The condition
-/// variable wrappers below put a heap object behind every engine `pthread_cond_t`
-/// and add a lazy-init state machine in front of glibc's. The size table above
-/// says the two libcs agree on the type (48 bytes, all-zero static initialiser),
-/// so the wrapper was never needed on this architecture, only harmless by
-/// argument -- and the startup freeze is a lost-wakeup-shaped wait. This makes
-/// "is the wrapper in the way" a same-binary A/B rather than a theory. `sem_*`
-/// stays wrapped either way: `sem_t` really does differ (16 against 32).
-/// Only meaningful with `--host-libc`, which is what resolves the symbols this
-/// stops overriding; without it they would fall to stubs.
+/// **A diagnostic switch, off by default, not a fix.** The wrapper is not needed
+/// there, and this makes "is it behind the startup freeze" a same-binary A/B.
+/// `sem_*` stays wrapped. Only meaningful with `--host-libc`; without it the
+/// symbols fall to stubs.
 fn cond_passthrough() -> bool {
-    cfg!(target_arch = "x86_64")
-        && std::env::var_os("CORDIAL_COND_PASSTHROUGH").is_some_and(|v| v == "1")
+    cfg!(target_arch = "x86_64") && std::env::var_os("CORDIAL_COND_PASSTHROUGH").is_some_and(|v| v == "1")
 }
 
 /// ABI-identical pthread symbols that only live in `overrides()` so bare
@@ -1048,15 +1040,31 @@ fn overrides_with(bypass_cond: bool) -> Vec<(&'static str, *mut c_void)> {
             ($name, $fn as *const () as *mut c_void)
         };
     }
-    // `mut` is only needed for the aarch64 extension below; unused on x86_64.
-    #[allow(unused_mut)]
     let mut v = vec![
+        #[cfg(not(target_arch = "aarch64"))]
         f!("pthread_cond_init", cond_init),
+        #[cfg(not(target_arch = "aarch64"))]
         f!("pthread_cond_destroy", cond_destroy),
+        #[cfg(not(target_arch = "aarch64"))]
         f!("pthread_cond_wait", cond_wait),
+        #[cfg(not(target_arch = "aarch64"))]
         f!("pthread_cond_timedwait", cond_timedwait),
+        #[cfg(not(target_arch = "aarch64"))]
         f!("pthread_cond_signal", cond_signal),
+        #[cfg(not(target_arch = "aarch64"))]
         f!("pthread_cond_broadcast", cond_broadcast),
+        #[cfg(target_arch = "aarch64")]
+        f!("pthread_cond_init", super::pthread_futex::cond_init),
+        #[cfg(target_arch = "aarch64")]
+        f!("pthread_cond_destroy", super::pthread_futex::cond_destroy),
+        #[cfg(target_arch = "aarch64")]
+        f!("pthread_cond_wait", super::pthread_futex::cond_wait),
+        #[cfg(target_arch = "aarch64")]
+        f!("pthread_cond_timedwait", super::pthread_futex::cond_timedwait),
+        #[cfg(target_arch = "aarch64")]
+        f!("pthread_cond_signal", super::pthread_futex::cond_signal),
+        #[cfg(target_arch = "aarch64")]
+        f!("pthread_cond_broadcast", super::pthread_futex::cond_broadcast),
         f!("sem_init", semaphore_init),
         f!("sem_destroy", semaphore_destroy),
         f!("sem_post", semaphore_post),
@@ -1071,18 +1079,15 @@ fn overrides_with(bypass_cond: bool) -> Vec<(&'static str, *mut c_void)> {
         f!("pthread_getspecific", getspecific),
         f!("pthread_setspecific", setspecific),
     ];
-    // `pthread_mutex_t` and `pthread_attr_t` need translating only on
-    // aarch64 -- see the module doc comment's table. On x86_64 the two libcs
-    // agree in size and these symbols are left to resolve straight from the
-    // host, exactly as before this fix.
+    // `pthread_mutex_t` and `pthread_attr_t` need translating only on aarch64.
     #[cfg(target_arch = "aarch64")]
     v.extend([
-        f!("pthread_mutex_init", mutex_init),
-        f!("pthread_mutex_destroy", mutex_destroy),
-        f!("pthread_mutex_lock", mutex_lock),
-        f!("pthread_mutex_trylock", mutex_trylock),
-        f!("pthread_mutex_unlock", mutex_unlock),
-        f!("pthread_mutex_timedlock", mutex_timedlock),
+        f!("pthread_mutex_init", super::pthread_futex::mutex_init),
+        f!("pthread_mutex_destroy", super::pthread_futex::mutex_destroy),
+        f!("pthread_mutex_lock", super::pthread_futex::mutex_lock),
+        f!("pthread_mutex_trylock", super::pthread_futex::mutex_trylock),
+        f!("pthread_mutex_unlock", super::pthread_futex::mutex_unlock),
+        f!("pthread_mutex_timedlock", super::pthread_futex::mutex_timedlock),
         f!("pthread_attr_init", attr_init),
         f!("pthread_attr_destroy", attr_destroy),
         f!("pthread_attr_setstacksize", attr_setstacksize),
@@ -1104,754 +1109,4 @@ fn overrides_with(bypass_cond: bool) -> Vec<(&'static str, *mut c_void)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wrappers_fit_inside_the_bionic_objects() {
-        // A wrapper is an overlay on storage the caller allocated to bionic's
-        // size, so it must never be larger than bionic's type.
-        #[cfg(not(target_arch = "aarch64"))]
-        assert!(std::mem::size_of::<BionicCond>() <= 48);
-        assert_eq!(std::mem::size_of::<BionicSem>(), 16);
-        assert_eq!(std::mem::size_of::<super::super::pthread_futex::InlineMutex>(), 40);
-        assert_eq!(std::mem::size_of::<super::super::pthread_futex::InlineCond>(), 48);
-        #[cfg(target_arch = "aarch64")]
-        assert_eq!(std::mem::size_of::<BionicAttr>(), 56);
-    }
-
-    /// A timed wait must release and retake the mutex the caller actually
-    /// holds, and leave the bionic object usable afterwards.
-    #[test]
-    fn cond_timedwait_keeps_the_mutex_usable() {
-        let mut cond_storage = [0u64; 6];
-        let mut mutex_storage = [0u64; 5];
-        let cond = cond_storage.as_mut_ptr() as *mut c_void;
-        let mutex = mutex_storage.as_mut_ptr() as *mut c_void;
-        let lock = mutex_lock_for_test(mutex);
-        assert_eq!(lock, 0);
-        // An absolute CLOCK_REALTIME deadline already in the past: the wait
-        // releases the mutex, times out at once and retakes it.
-        let ts = [0i64, 0i64];
-        let rc = unsafe { cond_timedwait(cond, mutex, ts.as_ptr() as *const c_void) };
-        assert_eq!(rc, 110, "ETIMEDOUT");
-        assert_eq!(mutex_unlock_for_test(mutex), 0);
-        assert_eq!(mutex_lock_for_test(mutex), 0);
-        assert_eq!(mutex_unlock_for_test(mutex), 0);
-    }
-
-    fn mutex_lock_for_test(m: *mut c_void) -> c_int {
-        #[cfg(target_arch = "aarch64")]
-        {
-            mutex_lock(m)
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            extern "C" {
-                fn pthread_mutex_lock(mutex: *mut c_void) -> c_int;
-            }
-            unsafe { pthread_mutex_lock(m) }
-        }
-    }
-
-    fn mutex_unlock_for_test(m: *mut c_void) -> c_int {
-        #[cfg(target_arch = "aarch64")]
-        {
-            mutex_unlock(m)
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            extern "C" {
-                fn pthread_mutex_unlock(mutex: *mut c_void) -> c_int;
-            }
-            unsafe { pthread_mutex_unlock(m) }
-        }
-    }
-
-    #[test]
-    fn cond_passthrough_drops_exactly_the_cond_overrides() {
-        let names = |bypass| -> Vec<&'static str> {
-            overrides_with(bypass).into_iter().map(|(n, _)| n).collect()
-        };
-        let wrapped = names(false);
-        let bypassed = names(true);
-        assert!(wrapped.contains(&"pthread_cond_wait"));
-        assert!(wrapped.contains(&"pthread_cond_broadcast"));
-        assert!(!bypassed.iter().any(|n| n.starts_with("pthread_cond_")));
-        // Everything else, sem_* above all, is untouched by the switch.
-        assert!(bypassed.contains(&"sem_wait"));
-        assert!(bypassed.contains(&"pthread_once"));
-        let kept: Vec<_> = wrapped.iter().filter(|n| !n.starts_with("pthread_cond_")).collect();
-        assert_eq!(kept.len(), bypassed.len());
-    }
-
-    #[test]
-    fn statically_initialised_cond_works() {
-        // bionic's PTHREAD_COND_INITIALIZER is all zeroes; signalling one that
-        // was never explicitly initialised must still work.
-        // u64 storage is more aligned than the bionic object requires. The
-        // wrapper itself uses only four-byte atomics because bionic condition
-        // variables are allowed to start at four-byte alignment. Six words, not
-        // four: the overlay is 48 bytes, and a reference to it over 32 bytes of
-        // storage is undefined behaviour even though only 12 are touched.
-        let mut storage = [0u64; 6];
-        let cond = storage.as_mut_ptr() as *mut c_void;
-        assert_eq!(cond_signal(cond), 0);
-        assert_eq!(cond_broadcast(cond), 0);
-        assert_eq!(cond_destroy(cond), 0);
-    }
-
-    /// The first use of a statically-initialised condition variable is a race
-    /// between whoever waits and whoever signals, and the wrapper's lazy
-    /// initialisation sits exactly there. A lost wakeup on that first use would
-    /// look like a wait that nothing ever ends, so this hammers only the first
-    /// use: a fresh, all-zero cond and mutex per iteration, several threads at
-    /// once, signal issued after the lock is dropped (legal, and the ordering
-    /// that leaves the most room for a wake to land before the wait begins).
-    ///
-    /// x86_64 only: it locks with the host's `pthread_mutex_t`, which is the
-    /// bionic layout there and not on aarch64.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn first_use_race_never_loses_a_wakeup() {
-        use std::sync::atomic::AtomicU32;
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        extern "C" {
-            fn pthread_mutex_lock(m: *mut c_void) -> c_int;
-            fn pthread_mutex_unlock(m: *mut c_void) -> c_int;
-        }
-        #[repr(C, align(16))]
-        struct Fresh {
-            cond: [u64; 6],
-            mutex: [u64; 5],
-            flag: AtomicU32,
-        }
-
-        const WORKERS: usize = 4;
-        const ROUNDS: usize = 3000;
-        let (tx, rx) = mpsc::channel::<usize>();
-        for w in 0..WORKERS {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                for round in 0..ROUNDS {
-                    let fresh = Box::into_raw(Box::new(Fresh {
-                        cond: [0; 6],
-                        mutex: [0; 5],
-                        flag: AtomicU32::new(0),
-                    }));
-                    let addr = fresh as usize;
-                    let waiter = std::thread::spawn(move || {
-                        let f = addr as *mut Fresh;
-                        // SAFETY: `f` outlives both threads; the join below orders the free.
-                        unsafe {
-                            let m = std::ptr::addr_of_mut!((*f).mutex) as *mut c_void;
-                            let c = std::ptr::addr_of_mut!((*f).cond) as *mut c_void;
-                            pthread_mutex_lock(m);
-                            while (*f).flag.load(Ordering::Acquire) == 0 {
-                                cond_wait(c, m);
-                            }
-                            pthread_mutex_unlock(m);
-                        }
-                    });
-                    // Vary who gets there first, including simultaneously.
-                    for _ in 0..(round % 7) * 40 {
-                        std::hint::spin_loop();
-                    }
-                    // SAFETY: as above.
-                    unsafe {
-                        let m = std::ptr::addr_of_mut!((*fresh).mutex) as *mut c_void;
-                        let c = std::ptr::addr_of_mut!((*fresh).cond) as *mut c_void;
-                        pthread_mutex_lock(m);
-                        (*fresh).flag.store(1, Ordering::Release);
-                        pthread_mutex_unlock(m);
-                        if round % 2 == 0 {
-                            cond_signal(c);
-                        } else {
-                            cond_broadcast(c);
-                        }
-                    }
-                    waiter.join().unwrap();
-                    // SAFETY: both users are done.
-                    unsafe {
-                        cond_destroy(std::ptr::addr_of_mut!((*fresh).cond) as *mut c_void);
-                        drop(Box::from_raw(fresh));
-                    }
-                }
-                tx.send(w).unwrap();
-            });
-        }
-        drop(tx);
-        for _ in 0..WORKERS {
-            rx.recv_timeout(Duration::from_secs(60))
-                .expect("a worker never finished: a wakeup was lost on a cond's first use");
-        }
-    }
-
-    #[test]
-    fn init_destroy_roundtrip_does_not_leak_state() {
-        let mut storage = [0u64; 6];
-        let cond = storage.as_mut_ptr() as *mut c_void;
-        // SAFETY: `cond` is a live, correctly-sized `pthread_cond_t` on this
-        // thread's stack, per `cond_init`/`cond_destroy`'s own contracts.
-        unsafe {
-            assert_eq!(cond_init(cond, std::ptr::null()), 0);
-            assert_eq!(cond_destroy(cond), 0);
-            // Destroyed wrappers return to the zero state, so they can be reused.
-            assert_eq!(cond_init(cond, std::ptr::null()), 0);
-            assert_eq!(cond_destroy(cond), 0);
-        }
-    }
-
-    #[test]
-    fn once_runs_the_initialiser_exactly_once() {
-        static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        extern "C" fn init() {
-            RUNS.fetch_add(1, Ordering::SeqCst);
-        }
-        // bionic's PTHREAD_ONCE_INIT is 0, and so is glibc's. A control that
-        // was only ever statically initialised is valid for both.
-        let mut control: c_int = 0;
-        // SAFETY: `control` is a live, statically-zeroed `pthread_once_t` on
-        // this thread's stack, per `once`'s own contract.
-        unsafe {
-            assert_eq!(once(&mut control, Some(init)), 0);
-            assert_eq!(once(&mut control, Some(init)), 0);
-        }
-        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
-
-        // The control, not the routine, is what remembers. A second control
-        // runs it again — otherwise the count above proves nothing.
-        let mut second: c_int = 0;
-        // SAFETY: as above.
-        unsafe {
-            assert_eq!(once(&mut second, Some(init)), 0);
-        }
-        assert_eq!(RUNS.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn thread_specific_data_round_trips() {
-        let mut key: c_int = -1;
-        // SAFETY: `key` is a live 4-byte slot on this thread's stack, per
-        // `key_create`/`setspecific`'s own contracts.
-        unsafe {
-            assert_eq!(key_create(&mut key, None), 0);
-        }
-        // A key with nothing stored reads as null, which is what the caller
-        // that used to get a stubbed 0 was entitled to expect.
-        assert!(getspecific(key).is_null());
-        let value = 0xC0FFEEusize as *const c_void;
-        // SAFETY: as above.
-        unsafe {
-            assert_eq!(setspecific(key, value), 0);
-        }
-        assert_eq!(getspecific(key), value as *mut c_void);
-        assert_eq!(key_delete(key), 0);
-    }
-
-    #[test]
-    fn thread_specific_data_is_per_thread() {
-        // The property bionic's own implementation would have got wrong here:
-        // it reads the slot table hanging off the thread pointer, which for a
-        // host-created thread is glibc's.
-        let mut key: c_int = -1;
-        // SAFETY: as `thread_specific_data_round_trips` above.
-        unsafe {
-            assert_eq!(key_create(&mut key, None), 0);
-            assert_eq!(setspecific(key, 1 as *const c_void), 0);
-        }
-
-        let elsewhere = key;
-        let seen = std::thread::spawn(move || getspecific(elsewhere) as usize)
-            .join()
-            .unwrap();
-        assert_eq!(seen, 0, "a fresh thread must not see this thread's value");
-        assert_eq!(getspecific(key) as usize, 1);
-        assert_eq!(key_delete(key), 0);
-    }
-
-    #[test]
-    fn null_arguments_are_refused_rather_than_dereferenced() {
-        // SAFETY: both refuse a null argument before doing anything with it,
-        // which is exactly what this test asserts.
-        unsafe {
-            assert_eq!(once(std::ptr::null_mut(), None), libc_einval());
-            assert_eq!(key_create(std::ptr::null_mut(), None), libc_einval());
-        }
-    }
-
-    #[test]
-    fn semaphore_counts() {
-        let mut storage = [0u64; 2];
-        let sem = storage.as_mut_ptr() as *mut c_void;
-        assert_eq!(semaphore_init(sem, 0, 1), 0);
-        assert_eq!(semaphore_wait(sem), 0); // consumes the one permit
-        assert_ne!(semaphore_trywait(sem), 0); // none left
-        assert_eq!(semaphore_post(sem), 0);
-        assert_eq!(semaphore_trywait(sem), 0);
-        assert_eq!(semaphore_destroy(sem), 0);
-    }
-
-    // ------------------------------------------------- the safe inner functions
-    //
-    // The tests above go through the `extern "C"` entry points on storage cast
-    // from a `u64` array. These build the wrapper as the Rust value it is and
-    // call what the entry points delegate to, so they cover the lazy-init
-    // protocol itself rather than the pointer cast in front of it.
-
-    #[cfg(not(target_arch = "aarch64"))]
-    fn fresh_cond() -> BionicCond {
-        BionicCond {
-            state: AtomicU32::new(0),
-            real_lo: AtomicU32::new(0),
-            real_hi: AtomicU32::new(0),
-            _reserved: [0; 9],
-        }
-    }
-
-    fn fresh_sem() -> BionicSem {
-        BionicSem {
-            state: AtomicU32::new(0),
-            real_lo: AtomicU32::new(0),
-            real_hi: AtomicU32::new(0),
-            _reserved: 0,
-        }
-    }
-
-    #[cfg(not(target_arch = "aarch64"))]
-    fn backing_address(real_lo: &AtomicU32, real_hi: &AtomicU32) -> u64 {
-        real_lo.load(Ordering::SeqCst) as u64 | ((real_hi.load(Ordering::SeqCst) as u64) << 32)
-    }
-
-    #[cfg(not(target_arch = "aarch64"))]
-    #[test]
-    fn first_use_creates_the_backing_object_and_destroy_returns_the_wrapper_to_zero() {
-        let c = fresh_cond();
-        assert_eq!(on_cond(&c, pthread_cond_signal), 0);
-        assert_eq!(c.state.load(Ordering::SeqCst), READY);
-        assert_ne!(backing_address(&c.real_lo, &c.real_hi), 0);
-
-        destroy_backing(&c);
-        assert_eq!(c.state.load(Ordering::SeqCst), UNINIT);
-        assert_eq!(backing_address(&c.real_lo, &c.real_hi), 0);
-
-        // The wrapper is reusable, which is what a bionic condition variable
-        // that is destroyed and then used again by sloppy code relies on.
-        assert_eq!(on_cond(&c, pthread_cond_broadcast), 0);
-        destroy_backing(&c);
-        // And destroying the already destroyed is nothing, not a double free.
-        destroy_backing(&c);
-        assert_eq!(c.state.load(Ordering::SeqCst), UNINIT);
-    }
-
-    #[cfg(not(target_arch = "aarch64"))]
-    #[test]
-    fn a_wrapper_in_a_state_this_file_never_wrote_is_refused_not_adopted() {
-        let c = fresh_cond();
-        c.state.store(0xDEAD_BEEF, Ordering::SeqCst);
-        assert!(cond_backing(&c).is_none());
-        assert_eq!(on_cond(&c, pthread_cond_signal), libc_einval());
-        // Refusing must not have scribbled on it: a caller that hands over
-        // garbage should see the same garbage when it looks again.
-        assert_eq!(c.state.load(Ordering::SeqCst), 0xDEAD_BEEF);
-        // An explicit init is the documented way back, and replaces it.
-        assert_eq!(cond_init_on(&c, std::ptr::null()), 0);
-        assert_eq!(c.state.load(Ordering::SeqCst), READY);
-        destroy_backing(&c);
-    }
-
-    #[cfg(not(target_arch = "aarch64"))]
-    #[test]
-    fn threads_racing_on_a_fresh_wrapper_agree_on_one_backing_object() {
-        // Eight threads reach the same all-zero condition variable at once.
-        // Exactly one may allocate; the rest must see its address, never their
-        // own, or a signal would go to an object nobody waits on.
-        let c = std::sync::Arc::new(fresh_cond());
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
-        let threads: Vec<_> = (0..8)
-            .map(|_| {
-                let (c, barrier) = (c.clone(), barrier.clone());
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    cond_backing(&c).expect("a fresh wrapper resolves") as usize
-                })
-            })
-            .collect();
-        let addresses: Vec<usize> = threads.into_iter().map(|t| t.join().unwrap()).collect();
-        assert!(addresses.windows(2).all(|w| w[0] == w[1]), "{addresses:x?}");
-        destroy_backing(&*c);
-    }
-
-    #[test]
-    fn a_semaphore_wrapper_counts_through_the_inner_functions() {
-        let s = fresh_sem();
-        assert_eq!(semaphore_init_on(&s, 0, 2), 0);
-        assert_eq!(on_sem(&s, sem_wait), 0);
-        assert_eq!(on_sem(&s, sem_wait), 0);
-        assert_ne!(on_sem(&s, sem_trywait), 0, "two permits, two waits, none left");
-        destroy_backing(&s);
-
-        // A semaphore that skipped `sem_init` is created with a zero count
-        // rather than crashing: one post makes exactly one permit.
-        let skipped = fresh_sem();
-        assert_eq!(on_sem(&skipped, sem_post), 0);
-        assert_eq!(on_sem(&skipped, sem_trywait), 0);
-        assert_ne!(on_sem(&skipped, sem_trywait), 0);
-        destroy_backing(&skipped);
-    }
-
-    #[test]
-    fn re_initialising_a_wrapper_replaces_its_backing_object() {
-        let s = fresh_sem();
-        assert_eq!(semaphore_init_on(&s, 0, 0), 0);
-        assert_ne!(on_sem(&s, sem_trywait), 0);
-        // A second init with a count must be a new semaphore, not the old one.
-        assert_eq!(semaphore_init_on(&s, 0, 1), 0);
-        assert_eq!(on_sem(&s, sem_trywait), 0);
-        destroy_backing(&s);
-    }
-
-    #[test]
-    fn every_entry_point_refuses_a_null_object_with_einval() {
-        let null = std::ptr::null_mut::<c_void>();
-        let einval = libc_einval();
-        let mut storage = [0u64; 6];
-        let live = storage.as_mut_ptr() as *mut c_void;
-        // SAFETY: each refuses a null first argument before touching it; the
-        // timed wait's other pointers are never read on that path.
-        unsafe {
-            assert_eq!(cond_init(null, std::ptr::null()), einval);
-            assert_eq!(cond_wait(null, live), einval);
-            assert_eq!(cond_timedwait(null, live, std::ptr::null()), einval);
-        }
-        assert_eq!(cond_destroy(null), einval);
-        assert_eq!(cond_signal(null), einval);
-        assert_eq!(cond_broadcast(null), einval);
-        assert_eq!(semaphore_init(null, 0, 0), einval);
-        assert_eq!(semaphore_destroy(null), einval);
-        assert_eq!(semaphore_post(null), einval);
-        assert_eq!(semaphore_wait(null), einval);
-        assert_eq!(semaphore_trywait(null), einval);
-
-        // A good condition variable with no mutex to release is refused too,
-        // and does so before it blocks.
-        // SAFETY: `live` is six zeroed words, a valid static-initialised cond.
-        unsafe {
-            assert_eq!(cond_wait(live, null), einval);
-            assert_eq!(cond_timedwait(live, null, std::ptr::null()), einval);
-        }
-        assert_eq!(cond_destroy(live), 0);
-    }
-
-    #[test]
-    fn a_once_control_is_borrowed_as_the_atomic_it_is() {
-        static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        extern "C" fn init() {
-            RUNS.fetch_add(1, Ordering::SeqCst);
-        }
-        let control = AtomicI32::new(0);
-        assert_eq!(once_on(&control, Some(init)), 0);
-        assert_eq!(once_on(&control, Some(init)), 0);
-        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
-        assert_ne!(control.load(Ordering::SeqCst), 0, "glibc recorded completion in the control");
-    }
-
-    #[test]
-    fn a_created_key_is_returned_as_the_value_not_through_a_pointer() {
-        let key = new_key(None).expect("the host has keys to spare");
-        assert!(getspecific(key).is_null());
-        assert_eq!(key_delete(key), 0);
-        // Deleting the same key twice is the host's EINVAL, passed through.
-        assert_ne!(key_delete(key), 0);
-    }
-
-    #[test]
-    fn static_mutex_words_map_to_the_kind_they_were_declared_with() {
-        assert_eq!(static_mutex_kind(0), Some(StaticMutexKind::Normal));
-        assert_eq!(static_mutex_kind(1 << 14), Some(StaticMutexKind::Recursive));
-        assert_eq!(static_mutex_kind(2 << 14), Some(StaticMutexKind::ErrorCheck));
-        // Our own markers and anything hand-written are not static patterns.
-        for raw in [READY, INITIALISING, 3 << 14, 0x1234, u32::MAX] {
-            assert_eq!(static_mutex_kind(raw), None, "{raw:#x}");
-        }
-    }
-
-    /// The numbers `glibc_type` hands to `pthread_mutexattr_settype` are only
-    /// right if glibc agrees, and the only evidence that it does is behaviour:
-    /// a recursive mutex lets its owner lock again, an error-checking one
-    /// reports EDEADLK instead.
-    #[test]
-    fn the_glibc_mutex_types_behave_as_their_names_say() {
-        extern "C" {
-            fn pthread_mutexattr_init(attr: *mut c_void) -> c_int;
-            fn pthread_mutexattr_destroy(attr: *mut c_void) -> c_int;
-            fn pthread_mutexattr_settype(attr: *mut c_void, kind: c_int) -> c_int;
-            fn pthread_mutex_init(m: *mut c_void, attr: *const c_void) -> c_int;
-            fn pthread_mutex_destroy(m: *mut c_void) -> c_int;
-            fn pthread_mutex_lock(m: *mut c_void) -> c_int;
-            fn pthread_mutex_trylock(m: *mut c_void) -> c_int;
-            fn pthread_mutex_unlock(m: *mut c_void) -> c_int;
-        }
-        assert_eq!(StaticMutexKind::Normal.glibc_type(), None);
-        for (kind, relock) in [(StaticMutexKind::Recursive, 0), (StaticMutexKind::ErrorCheck, 35)] {
-            let glibc_kind = kind.glibc_type().expect("not the default");
-            let (mut attr, mut mutex) = ([0u64; 16], [0u64; 16]);
-            let (a, m) = (attr.as_mut_ptr() as *mut c_void, mutex.as_mut_ptr() as *mut c_void);
-            // SAFETY: both are 128 zeroed, 8-aligned bytes, far larger than
-            // glibc's attribute and mutex objects, used on this thread only.
-            unsafe {
-                assert_eq!(pthread_mutexattr_init(a), 0);
-                assert_eq!(pthread_mutexattr_settype(a, glibc_kind), 0);
-                assert_eq!(pthread_mutex_init(m, a), 0);
-                assert_eq!(pthread_mutexattr_destroy(a), 0);
-                assert_eq!(pthread_mutex_lock(m), 0);
-                // `relock` is what a second lock by the owner answers: success
-                // for recursive, EDEADLK (35) for error-checking.
-                let rc = pthread_mutex_trylock(m);
-                if relock == 0 {
-                    assert_eq!(rc, 0, "{kind:?}");
-                    assert_eq!(pthread_mutex_unlock(m), 0);
-                } else {
-                    assert_eq!(rc, 16, "{kind:?}: trylock on a held error-checking mutex is EBUSY");
-                    assert_eq!(pthread_mutex_lock(m), relock, "{kind:?}");
-                }
-                assert_eq!(pthread_mutex_unlock(m), 0);
-                assert_eq!(pthread_mutex_destroy(m), 0);
-            }
-        }
-    }
-
-    #[test]
-    fn mutex_words_are_reported_eight_hex_digits_each() {
-        // The three words seen on the Quest build's abort, quoted in
-        // `wait_mutex`'s comment.
-        assert_eq!(format_words(&[2, 0xfc00_1e00, 0x0002_0754]), "0x00000002 0xfc001e00 0x00020754");
-        assert_eq!(format_words(&[]), "");
-    }
-
-    // ---------------------------------------------------- aarch64-only: mutexes
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn statically_initialised_normal_mutex_locks_and_unlocks() {
-        // bionic's PTHREAD_MUTEX_INITIALIZER is all zeroes; locking one that
-        // was never explicitly initialised must still work, and must behave
-        // as a normal (non-recursive) mutex.
-        let mut storage = [0u64; 5]; // 40 bytes
-        let m = storage.as_mut_ptr() as *mut c_void;
-        assert_eq!(mutex_lock(m), 0);
-        assert_eq!(mutex_unlock(m), 0);
-        assert_eq!(mutex_destroy(m), 0);
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn statically_initialised_recursive_mutex_can_be_relocked_by_its_owner() {
-        // PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP's raw value:
-        // (PTHREAD_MUTEX_RECURSIVE & 3) << MUTEX_TYPE_SHIFT, i.e. 1 << 14 --
-        // see `static_mutex_kind`'s own comment for where these numbers come
-        // from. A mutex declared with this macro and never passed to
-        // `pthread_mutex_init` must still behave as recursive on its very
-        // first lock.
-        const RECURSIVE_INITIALIZER: u64 = 1 << 14;
-        let mut storage = [0u64; 5];
-        storage[0] = RECURSIVE_INITIALIZER;
-        let m = storage.as_mut_ptr() as *mut c_void;
-        assert_eq!(mutex_lock(m), 0);
-        assert_eq!(
-            mutex_trylock(m),
-            0,
-            "a recursive mutex must let its own owner lock it again"
-        );
-        assert_eq!(mutex_unlock(m), 0);
-        assert_eq!(mutex_unlock(m), 0);
-        assert_eq!(mutex_destroy(m), 0);
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn statically_initialised_errorcheck_mutex_refuses_a_self_relock() {
-        // PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP: (PTHREAD_MUTEX_ERRORCHECK
-        // & 3) << 14, i.e. 2 << 14. The opposite property from the recursive
-        // case above -- proof that the two static patterns are not being
-        // confused for one another.
-        const ERRORCHECK_INITIALIZER: u64 = 2 << 14;
-        let mut storage = [0u64; 5];
-        storage[0] = ERRORCHECK_INITIALIZER;
-        let m = storage.as_mut_ptr() as *mut c_void;
-        assert_eq!(mutex_lock(m), 0);
-        assert_ne!(
-            mutex_lock(m),
-            0,
-            "an errorcheck mutex must refuse a self-relock rather than deadlock or succeed"
-        );
-        assert_eq!(mutex_unlock(m), 0);
-        assert_eq!(mutex_destroy(m), 0);
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn mutex_lock_is_exclusive_under_contention() {
-        // If the lock were not truly exclusive -- the whole point of the
-        // wrapper existing -- concurrent threads racing on this
-        // load-then-store would lose increments and the final count would
-        // come out short.
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        const THREADS: usize = 8;
-        const ITERS: usize = 2000;
-
-        let mut storage = [0u64; 5];
-        let m = storage.as_mut_ptr() as *mut c_void;
-        assert_eq!(mutex_init(m, std::ptr::null()), 0);
-        let address = m as usize;
-
-        let handles: Vec<_> = (0..THREADS)
-            .map(|_| {
-                std::thread::spawn(move || {
-                    let mutex = address as *mut c_void;
-                    for _ in 0..ITERS {
-                        assert_eq!(mutex_lock(mutex), 0);
-                        let v = COUNTER.load(Ordering::Relaxed);
-                        COUNTER.store(v + 1, Ordering::Relaxed);
-                        assert_eq!(mutex_unlock(mutex), 0);
-                    }
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().unwrap();
-        }
-        assert_eq!(COUNTER.load(Ordering::SeqCst), (THREADS * ITERS) as u32);
-        assert_eq!(mutex_destroy(m), 0);
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn the_mutex_refuses_a_null_or_corrupt_mutex() {
-        let einval = libc_einval();
-        let null = std::ptr::null_mut::<c_void>();
-        assert_eq!(mutex_lock(null), einval);
-
-        let mut corrupt = [0u32; 10];
-        corrupt[0] = 0x1234;
-        let ptr = corrupt.as_mut_ptr() as *mut c_void;
-        assert_eq!(mutex_lock(ptr), einval);
-        assert_eq!(corrupt[0], 0x1234, "refused, not adopted");
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn a_static_recursive_pattern_locks_and_unlocks_inline() {
-        let mut storage = [0u32; 10];
-        storage[0] = 1 << 14;
-        let ptr = storage.as_mut_ptr() as *mut c_void;
-        assert_eq!(mutex_lock(ptr), 0);
-        assert_eq!(mutex_trylock(ptr), 0);
-        assert_eq!(mutex_unlock(ptr), 0);
-        assert_eq!(mutex_unlock(ptr), 0);
-        assert_eq!(mutex_destroy(ptr), 0);
-        assert_eq!(storage[0], 0);
-    }
-
-    // ------------------------------------------------------- aarch64-only: attrs
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn attr_setstacksize_round_trips_through_the_getter() {
-        let mut storage = [0u64; 7]; // 56 bytes
-        let attr = storage.as_mut_ptr() as *mut c_void;
-        assert_eq!(attr_init(attr), 0);
-        let requested: usize = 1 << 20;
-        assert_eq!(attr_setstacksize(attr, requested), 0);
-        let mut got: usize = 0;
-        assert_eq!(attr_getstacksize(attr, &mut got), 0);
-        assert_eq!(got, requested);
-        assert_eq!(attr_destroy(attr), 0);
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn attr_round_trips_a_set_stack_size_through_pthread_create() {
-        // Exercises the real path an engine call takes: this file's
-        // `attr_init`/`attr_setstacksize`, then `native/thread_trace.cpp`'s
-        // `cordial_pthread_create` (which calls back into
-        // `cordial_pthread_attr_real` on aarch64 before forwarding to the
-        // host's own `pthread_create`), then the new thread reading its own
-        // stack size back via `getattr_np`/`attr_getstacksize` -- the same
-        // two functions Roblox's engine would call, on the same object,
-        // through the same wrapper.
-        extern "C" {
-            fn cordial_pthread_create(
-                thread: *mut c_ulong,
-                attr: *const c_void,
-                start_routine: extern "C" fn(*mut c_void) -> *mut c_void,
-                arg: *mut c_void,
-            ) -> c_int;
-            fn pthread_join(thread: c_ulong, retval: *mut *mut c_void) -> c_int;
-            fn pthread_self() -> c_ulong;
-        }
-
-        static SEEN_STACK: AtomicU32 = AtomicU32::new(0);
-        // A whole page above PTHREAD_STACK_MIN on any Linux, and page-aligned
-        // so nothing rounds it before the read-back.
-        const REQUESTED_STACK: usize = 1 << 20;
-
-        extern "C" fn start(_: *mut c_void) -> *mut c_void {
-            let mut self_attr_storage = [0u64; 7];
-            let self_attr = self_attr_storage.as_mut_ptr() as *mut c_void;
-            // SAFETY: `pthread_self` takes no arguments and returns the
-            // calling thread's own handle.
-            let me = unsafe { pthread_self() };
-            assert_eq!(getattr_np(me, self_attr), 0);
-            let mut size: usize = 0;
-            assert_eq!(attr_getstacksize(self_attr, &mut size), 0);
-            SEEN_STACK.store(size as u32, Ordering::SeqCst);
-            assert_eq!(attr_destroy(self_attr), 0);
-            std::ptr::null_mut()
-        }
-
-        let mut attr_storage = [0u64; 7];
-        let attr = attr_storage.as_mut_ptr() as *mut c_void;
-        assert_eq!(attr_init(attr), 0);
-        assert_eq!(attr_setstacksize(attr, REQUESTED_STACK), 0);
-
-        let mut thread: c_ulong = 0;
-        // SAFETY: `attr` is a live, initialised BionicAttr; `start` matches
-        // the expected signature and returns null.
-        let rc = unsafe {
-            cordial_pthread_create(&mut thread, attr, start, std::ptr::null_mut())
-        };
-        assert_eq!(rc, 0, "pthread_create with a translated attr must succeed");
-        // SAFETY: `thread` came from the `cordial_pthread_create` call above.
-        assert_eq!(unsafe { pthread_join(thread, std::ptr::null_mut()) }, 0);
-
-        // At least, not exactly: glibc may round a requested stack up, and on
-        // Fedora 44 aarch64 a 1 MiB request came back as 2 MiB and failed the
-        // v0.21.0 RPM build. What matters is that the attr's size reached the
-        // thread rather than being dropped for the default, which is 8 MiB or
-        // more, so the bound above keeps that failure visible.
-        let seen = SEEN_STACK.load(Ordering::SeqCst) as usize;
-        assert!(
-            seen >= REQUESTED_STACK && seen <= 4 * REQUESTED_STACK,
-            "the new thread must see at least the stack size that was set on \
-             the attr it was created with, round-tripped through \
-             pthread_create and pthread_getattr_np (saw {seen})"
-        );
-        assert_eq!(attr_destroy(attr), 0);
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn a_null_attr_is_refused_and_left_alone_by_pthread_create() {
-        let null = std::ptr::null_mut::<c_void>();
-        assert_eq!(attr_init(null), libc_einval());
-        assert_eq!(attr_destroy(null), libc_einval());
-        assert_eq!(attr_setstacksize(null, 1 << 20), libc_einval());
-        assert_eq!(getattr_np(0, null), libc_einval());
-        // `pthread_create` passes null for "default attributes", and the
-        // translation must hand that back as it is.
-        assert!(cordial_pthread_attr_real(std::ptr::null()).is_null());
-    }
-}
+mod tests;

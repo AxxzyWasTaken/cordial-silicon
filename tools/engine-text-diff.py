@@ -97,6 +97,26 @@ def exec_segment(path):
     raise SystemExit(f"{path} has no executable PT_LOAD")
 
 
+def joined(lines):
+    """The executable mappings in `lines`, with neighbours of one file as one.
+
+    Changing the protection of one page splits its mapping in three, and they
+    stay split after it is put back. Comparing only the first piece reported a
+    patched engine as unpatched.
+    """
+    out = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 5 or "x" not in fields[1]:
+            continue
+        lo, hi = fields[0].split("-")
+        if out and out[-1][0].split("-")[1] == lo and out[-1][5:] == fields[5:]:
+            out[-1][0] = f"{out[-1][0].split('-')[0]}-{hi}"
+        else:
+            out.append(fields)
+    return out
+
+
 def candidates(pid_filter):
     for m in sorted(glob.glob("/proc/[0-9]*/maps")):
         pid = m.split("/")[2]
@@ -107,11 +127,8 @@ def candidates(pid_filter):
             continue
         try:
             with open(m) as fh:
-                for line in fh:
-                    fields = line.split()
-                    if len(fields) < 5 or "x" not in fields[1]:
-                        continue
-                    yield pid, fields, line.strip()
+                for fields in joined(fh):
+                    yield pid, fields, " ".join(fields)
         except OSError:
             continue
 
@@ -161,8 +178,7 @@ def main():
             break
         # Only when a reference actually exists. With `seg_size` at -1 the
         # comparison below matches almost any mapping, and it did: the first
-        # run of this inside Sober's namespace selected a 73 KB region and then
-        # died trying to read a reference that was never there.
+        # Only with a reference: at `seg_size` -1 the comparison below matches almost any mapping.
         if seg_size > 0 and abs((hi - lo) - seg_size) <= args.tolerance:
             found = (pid, lo, hi, line, args.lib, seg_off, seg_size)
             break
@@ -173,7 +189,8 @@ def main():
         # and if none does then that is the thing to report.
         print("candidate executable mappings over 8 MB, for whoever reads this next:")
         for pid, fields, line in candidates(args.pid):
-            mb = size_mb(fields[0])
+            lo, hi = (int(x, 16) for x in fields[0].split("-"))
+            mb = (hi - lo) / 1e6
             if mb >= 8:
                 print(f"  pid {pid}  {fields[0]}  {mb:8.1f}MB  {fields[-1]}")
         print(
@@ -196,12 +213,14 @@ def main():
     n = min(len(live), len(disk))
     diffs = [i for i in range(n) if live[i] != disk[i]]
     print(f"compared {n} bytes of executable text")
+    if n < seg_size:
+        print(f"INCOMPLETE: the segment is {seg_size} bytes, so {seg_size - n} were not compared")
     print(f"DIFFERING BYTES: {len(diffs)}")
     for i in diffs[:12]:
         print(f"  +0x{seg_off + i:x}: file {disk[i]:#04x} -> memory {live[i]:#04x}")
     if len(diffs) > 12:
         print(f"  ... and {len(diffs) - 12} more")
-    return 0
+    return 1 if n < seg_size else 0
 
 
 def fields_of(line):

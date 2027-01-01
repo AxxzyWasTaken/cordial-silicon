@@ -9,21 +9,24 @@ order a newcomer would want it.
 
 | | |
 |---|---|
-| [`NEXT.md`](NEXT.md) | Where to start, what is blocking, and what has already been ruled out |
-| [`status.md`](status.md) | The current feature table, what changed recently, and three of the harder bugs it took to get here |
+| [`NEXT.md`](NEXT.md) | What is open, and links to the record of what has been ruled out |
+| [`agents/`](agents/) | The long form of [`AGENTS.md`](../AGENTS.md): driving, debugging, testing, writing |
+| [`status.md`](status.md) | What works, what is broken and what to do about it, and what is not tested |
 | [`install.md`](install.md) | Full install detail: every package format, signing and repository trust, building from source |
+| [`settings.md`](settings.md) | Raw mouse input, games in the background, and profiles |
 | [`fastflags.md`](fastflags.md) | Overriding Roblox's FastFlags, and how layering between user/plugin/base works |
 | [`controllers.md`](controllers.md) | Why controller button glyphs may show the wrong brand |
-| [`recording.md`](recording.md) | Saving a session as a video |
 | [`rich-presence.md`](rich-presence.md) | The bundled Discord Rich Presence plugin: what it does, and what is not wired up yet |
 | [`shaders.md`](shaders.md) | The vkBasalt switch: sharpening and anti-aliasing over the game, and its config file |
 | [`mangohud.md`](mangohud.md) | The MangoHUD switch: what it shows, and how to install the layer |
+| [`frame-generation.md`](frame-generation.md) | Optional third-party frame generation, untested with Cordial |
+| [`launch-wrapper.md`](launch-wrapper.md) | Starting the game behind `prime-run` or `obs-gamecapture`, setting environment variables, and which names are refused |
 | [`vr.md`](vr.md) | Play in VR: getting Roblox off your own Quest, choosing the OpenXR runtime, updating after Roblox updates, and what is still broken |
 | [`nvidia.md`](nvidia.md) | NVIDIA graphics: what is known, what Cordial does, the Flatpak driver extension, and how to report a problem. Two users' NVIDIA reports so far |
 | [`plugins.md`](plugins.md) | Installing a plugin from an archive, and why Cordial fetches Deno |
-| [`runtime-spec.md`](runtime-spec.md) | Draft `cordial.runtime/1`: the protocol between the launcher and a runtime. Nothing implements it yet |
+| [`runtime-spec.md`](runtime-spec.md) | Draft `cordial.runtime/1`: the protocol between the launcher and a runtime. The built-in Android runtime serves it |
 | [`architecture.md`](architecture.md) | How the pieces fit, as a diagram: shell, linker, symbol table, JNI, framework, plugins |
-| [`HANDOVER.md`](HANDOVER.md) | Written for whoever takes this on: every open thread, which claims are `INFERRED`, and the traps |
+| [`HANDOVER.md`](HANDOVER.md) | For whoever maintains Cordial: releases, signing keys, the application ID and Flathub |
 | [`../CHANGELOG.md`](../CHANGELOG.md) | What changed between releases, retractions included. [Releases](https://github.com/luohoa97/cordial/releases) |
 | [`findings.md`](findings.md) | Bootstrap analysis: the architecture verdict and what is unknown |
 | [`framework-api-inventory.md`](framework-api-inventory.md) | The framework backlog, enumerated from the shipping APK |
@@ -31,7 +34,7 @@ order a newcomer would want it.
 
 ## ADRs
 
-All 53. Status is marked where it is not plain "accepted"; [`HANDOVER.md`](HANDOVER.md#the-adr-index) carries every record's own status line.
+This table covers ADR-001 to ADR-055; later ones are in [`adr/`](adr/). Status is marked where it is not plain "accepted"; [`analysis/handover.md`](analysis/handover.md#the-adr-index) lists their status lines as of 2026-09-30.
 
 | | |
 |---|---|
@@ -54,7 +57,7 @@ All 53. Status is marked where it is not plain "accepted"; [`HANDOVER.md`](HANDO
 | [ADR-017](adr/ADR-017-sober-issue-corpus.md) | Why the local Sober issue corpus exists and what it deliberately drops |
 | [ADR-018](adr/ADR-018-plugin-sub-sandboxing.md) | A kernel sandbox under Deno, why it cannot replace the broker, and the Flatpak grant not taken |
 | [ADR-019](adr/ADR-019-development-control-surface.md) | A development control surface, in coordinates and pixels |
-| [ADR-020](adr/ADR-020-declarative-plugin-preferences.md) | A plugin declares its preferences; Cordial draws them (proposed) |
+| [ADR-020](adr/ADR-020-declarative-plugin-preferences.md) | A plugin declares its preferences; Cordial draws them (superseded by [ADR-096](adr/ADR-096-plugin-pages.md)) |
 | [ADR-021](adr/ADR-021-everything-is-a-plugin.md) | Everything is a plugin; code is a property, not a category (proposed) |
 | [ADR-022](adr/ADR-022-plugins-observe-decide-act.md) | A plugin observes, decides and acts; that is what justifies a runtime (proposed) |
 | [ADR-023](adr/ADR-023-host-audio-backends.md) | PipeWire is the primary audio backend, and the others go behind a seam |
@@ -89,14 +92,14 @@ All 53. Status is marked where it is not plain "accepted"; [`HANDOVER.md`](HANDO
 | [ADR-052](adr/ADR-052-the-runtime-spec.md) | Launcher features reach runtimes through a published spec, `cordial.runtime/1`; Cordial lists only its own runtime for now; supersedes ADR-050's launching design in part; decision 4 superseded by ADR-055 |
 | [ADR-053](adr/ADR-053-vr-is-a-mode-of-the-android-runtime.md) | VR is a launch mode of the Android runtime: the Quest build, user-supplied and keyed by ABI in the store, run under an in-process translator; the OpenXR runtime is passed per launch; a profile shares its sign-in and lock across both builds and keeps their engine storage apart. Supersedes ADR-043's "Quest is rejected" |
 | [ADR-054](adr/ADR-054-cordial-owns-its-roblox-builds.md) | Cordial owns its Roblox builds: launches resolve from a store of verified builds, each profile follows Latest or a pinned version, and Sober's copy is an explicit import |
-| [ADR-055](adr/ADR-055-the-launcher-and-the-runtime-are-two-programs.md) | The launcher and the runtime are two programs speaking `cordial.runtime/1`; plugins and hot-swap stay in the launcher; a separately packaged runtime is a Flatpak extension. Proposed |
+| [ADR-055](adr/ADR-055-the-launcher-and-the-runtime-are-two-programs.md) | The launcher and the runtime are two programs speaking `cordial.runtime/1`; plugins and hot-swap stay in the launcher; a separately packaged runtime is a Flatpak extension. Accepted for the transport, the rest proposed |
 
 ## Design notes
 
 | | |
 |---|---|
 | [`design/instances-and-launch.md`](design/instances-and-launch.md) | Multi-instance, multi-account, and `roblox://` |
-| [`design/sign-in.md`](design/sign-in.md) | What signing in actually requires — the current blocker |
+| [`design/sign-in.md`](design/sign-in.md) | What signing in actually requires |
 | [`design/path-to-a-frame.md`](design/path-to-a-frame.md) | GameActivity, assets, surface |
 | [`design/vulkan-tbdr.md`](design/vulkan-tbdr.md) | Vulkan TBDR transient MSAA and opt-in command-buffer state-elision layer (`CORDIAL_VK_TBDR*`) |
 | [`base-evaluation.md`](base-evaluation.md) | Port-vs-write assessment of the prior art |
@@ -105,6 +108,8 @@ All 53. Status is marked where it is not plain "accepted"; [`HANDOVER.md`](HANDO
 | [`design/apt-repository.md`](design/apt-repository.md) | The APT repository: the key, how it is published, and why official Debian is a different question |
 | [`design/rpm-repository.md`](design/rpm-repository.md) | The dnf repository: `$releasever` layout, the key, and why official Fedora is a different question |
 | [`design/pacman-repository.md`](design/pacman-repository.md) | The pacman repository: the key, Chaotic-AUR and the AUR as separate routes |
+| [`analysis/startup-order.md`](analysis/startup-order.md) | Every step `cordial-run` starts in, what it needs and what breaks if it moves |
+| [`analysis/traffic-recorder.md`](analysis/traffic-recorder.md) | Recording what Cordial or a browser sends to Roblox, without the secrets, and what such a recording cannot show |
 | [`analysis/macos-runtime.md`](analysis/macos-runtime.md) | Spike: how Mac O' Blox runs the macOS client, what Metal on Vulkan would cost, and the draft runtime spec. Read-only, nothing run |
 | [`analysis/runtime-protocol-review.md`](analysis/runtime-protocol-review.md) | Review of the draft runtime spec against the code, the Flatpak and crate recommendations, and the commit order for ADR-055. Read-only, nothing run |
 | [`analysis/desktop-integration-audit.md`](analysis/desktop-integration-audit.md) | What is already native-feeling about the `.desktop` entry, icons and deep links, and what is not |

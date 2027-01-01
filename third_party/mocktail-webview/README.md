@@ -5,7 +5,7 @@ Copyright 2026 komaruworld. Licence text in `LICENSE` beside this file.
 
 These files are **unmodified copies** kept as the reference for Cordial's own
 web window. They are not compiled. Nothing in Cordial's build reads this
-directory; `crates/cordial-linker-sys/build.rs` compiles `native/`, not here.
+directory; `crates/cordial-native/build.rs` compiles `native/`, not here.
 
 ## Why they are here rather than read from a checkout
 
@@ -51,8 +51,8 @@ Apache-2.0 section 4(b).
 **No build script references these files and no binary contains them.** They are
 the reference for code that was derived from them, which lives in Rust:
 
-    crates/cordial-shell/src/webview.rs          the window
-    crates/cordial-shell/src/webview_policy.rs   the security rules, theirs
+    crates/cordial-window/src/webview.rs          the window
+    crates/cordial-window/src/webview_policy.rs   the security rules, theirs
     crates/cordial-runtime/src/webview.rs        the cookie handling
 
 Each of those states its own origin in its header, which is where Apache-2.0

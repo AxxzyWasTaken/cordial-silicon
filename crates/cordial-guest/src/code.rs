@@ -1,40 +1,26 @@
 //! Guest memory the guest made executable, and the translations made of it.
 //!
-//! Guest memory is host memory (design §2), so the guest's `mmap`, `munmap`
-//! and `mprotect` are the host's -- the flag and protection numbers are the
-//! generic ones on both kernels. What the translator adds is a cache of
-//! translated code keyed by guest address, one per Jit, and there are 60 and
-//! more Jits in game (design §4). Guest code the engine generates into a
-//! mapping it made executable, then unmaps or re-protects, leaves those
-//! translations behind in every Jit that ran it; a later mapping at the same
-//! address would run the old code. So every call here that takes executable
-//! permission away from a range, unmaps it, maps over it or makes it
-//! writable drops every Jit's translations of that range before it returns
-//! to the guest (`jit::invalidate_everywhere` says how and why that is
-//! enough), and so does one that makes a range executable, for code
-//! translated from it while it was not.
+//! Guest memory is host memory (design §2), so `mmap`, `munmap` and `mprotect`
+//! are the host's. But each Jit caches translations by guest address, and code
+//! the engine generates and then unmaps or re-protects would leave them behind
+//! for a later mapping at that address to run. So a call here that unmaps, maps
+//! over, or takes execute or gives write permission to an executable range, or
+//! makes a range executable, drops every Jit's translations of it before
+//! returning (`jit::invalidate_everywhere`).
 //!
-//! Until this existed the first such call stopped the client by name. It
-//! came on leaving a game (the Quest build 2.740.927, over WiVRn): a guest
-//! thread's `mprotect` of a range it had made executable.
+//! PROT_EXEC is withheld from the host mapping, so a stray host jump into arm64
+//! bytes faults.
 //!
-//! PROT_EXEC itself is withheld from the host mapping, as patches/0006 does
-//! for the guest's text: the translator only reads guest code, and a stray
-//! host jump into arm64 bytes then faults at once.
-//!
-//! One lock is held across each call, the host's answer and the
-//! invalidation together. Without it a second thread's `mmap` could be given
-//! an address this thread has just unmapped, and write and run new code
-//! there, before this thread had dropped the old translations of it --
-//! which on the real kernel cannot happen, since `munmap` has finished its
-//! TLB shootdown before the address is free again.
+//! One lock is held across the host call and the invalidation. Without it
+//! another thread could `mmap` the address just unmapped, then write and run new
+//! code there while the old translations still existed.
 
 use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::jit::{invalidate_everywhere, Fault};
+use crate::jit::{gettid, invalidate_everywhere, Fault};
 
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
@@ -48,7 +34,7 @@ const MADV_REMOVE: c_int = 9;
 /// merged. Its lock is the one held across each call.
 static EXEC: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 
-extern "C" {
+unsafe extern "C" {
     #[link_name = "mmap"]
     fn host_mmap(a: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
     #[link_name = "munmap"]
@@ -58,7 +44,6 @@ extern "C" {
     #[link_name = "madvise"]
     fn host_madvise(a: *mut c_void, len: usize, advice: c_int) -> c_int;
     fn __errno_location() -> *mut c_int;
-    fn gettid() -> i32;
 }
 
 fn errno() -> c_int {
@@ -88,10 +73,7 @@ fn page_end(a: u64, len: u64) -> u64 {
 
 /// The parts of `[a, end)` the guest has made executable.
 fn overlaps(map: &BTreeMap<u64, u64>, a: u64, end: u64) -> Vec<(u64, u64)> {
-    map.range(..end)
-        .filter(|&(_, &e)| e > a)
-        .map(|(&s, &e)| (s.max(a), e.min(end)))
-        .collect()
+    map.range(..end).filter(|&(_, &e)| e > a).map(|(&s, &e)| (s.max(a), e.min(end))).collect()
 }
 
 fn remove(map: &mut BTreeMap<u64, u64>, a: u64, end: u64) {
@@ -121,30 +103,36 @@ fn add(map: &mut BTreeMap<u64, u64>, mut a: u64, mut end: u64) {
 fn invalidate(name: &str, hit: &[(u64, u64)]) -> Result<(), Fault> {
     let done = invalidate_everywhere(hit).map_err(|why| Fault::Unsupported { thunk: name.into(), why })?;
     if trace() && !hit.is_empty() {
-        // SAFETY: plain libc call.
-        let tid = unsafe { gettid() };
-        eprintln!("[exec] {tid} {name}: dropped {hit:x?} in {} Jits, waited {:?} for {} running",
-                  done.jits, done.waited, done.running);
+        let tid = gettid();
+        eprintln!(
+            "[exec] {tid} {name}: dropped {hit:x?} in {} Jits, waited {:?} for {} running",
+            done.jits, done.waited, done.running
+        );
     }
     Ok(())
 }
 
 fn log(site: u64, what: std::fmt::Arguments) {
-    // SAFETY: plain libc call.
-    let tid = unsafe { gettid() };
+    let tid = gettid();
     eprintln!("[exec] {tid} {what} from {site:#x}");
 }
 
 /// `mmap`, for the libc import and the raw `svc #0` path: the value, or the
 /// errno. `site` is the guest address it was called from, for the trace.
-pub fn mmap(a: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64, site: u64)
-            -> Result<Result<u64, c_int>, Fault> {
+pub fn mmap(
+    a: u64,
+    len: u64,
+    prot: u64,
+    flags: u64,
+    fd: u64,
+    off: u64,
+    site: u64,
+) -> Result<Result<u64, c_int>, Fault> {
     let prot = prot as u32 as u64;
     let mut exec = EXEC.lock().unwrap();
     // SAFETY: the guest's own mapping request.
     let p = unsafe {
-        host_mmap(a as *mut c_void, len as usize, (prot & !PROT_EXEC) as c_int, flags as c_int,
-                  fd as c_int, off as i64)
+        host_mmap(a as *mut c_void, len as usize, (prot & !PROT_EXEC) as c_int, flags as c_int, fd as c_int, off as i64)
     } as u64;
     let failed = p == u64::MAX;
     let err = errno();
@@ -152,10 +140,16 @@ pub fn mmap(a: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64, site: u6
     // already have unmapped it.
     let replaced = if flags & MAP_FIXED != 0 { overlaps(&exec, a, page_end(a, len)) } else { Vec::new() };
     if trace() && (prot & PROT_EXEC != 0 || !replaced.is_empty()) {
-        log(site, format_args!("mmap {a:#x} len {len:#x} {} flags {flags:#x} fd {} -> {}{}",
-                               prot_str(prot), fd as i32,
-                               if failed { format!("errno {err}") } else { format!("{p:#x}") },
-                               if replaced.is_empty() { String::new() } else { format!(", replacing executable {replaced:x?}") }));
+        log(
+            site,
+            format_args!(
+                "mmap {a:#x} len {len:#x} {} flags {flags:#x} fd {} -> {}{}",
+                prot_str(prot),
+                fd as i32,
+                if failed { format!("errno {err}") } else { format!("{p:#x}") },
+                if replaced.is_empty() { String::new() } else { format!(", replacing executable {replaced:x?}") }
+            ),
+        );
     }
     if failed {
         invalidate("mmap", &replaced)?;
@@ -204,8 +198,14 @@ pub fn mprotect(a: u64, len: u64, prot: u64, site: u64) -> Result<Result<u64, c_
     let end = page_end(a, len);
     let was = overlaps(&exec, a, end);
     if trace() && (prot & PROT_EXEC != 0 || !was.is_empty()) {
-        log(site, format_args!("mprotect {a:#x} len {len:#x} {} -> {r}{}", prot_str(prot),
-                               if was.is_empty() { String::new() } else { format!(", was executable {was:x?}") }));
+        log(
+            site,
+            format_args!(
+                "mprotect {a:#x} len {len:#x} {} -> {r}{}",
+                prot_str(prot),
+                if was.is_empty() { String::new() } else { format!(", was executable {was:x?}") }
+            ),
+        );
     }
     // Executable to executable and never writable is the one change that
     // cannot alter what is there or whether it may run.
@@ -251,8 +251,7 @@ static ICACHE_SEEN: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn on_icache(op: u32, va: u64) {
     if trace() && !ICACHE_SEEN.swap(true, Ordering::Relaxed) {
-        // SAFETY: plain libc call.
-        let tid = unsafe { gettid() };
+        let tid = gettid();
         eprintln!("[exec] {tid} first instruction cache operation: op {op} va {va:#x}");
     }
 }

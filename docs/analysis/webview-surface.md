@@ -15,7 +15,7 @@ and that is what this document inventories.
 
 Four sources, in descending order of authority.
 
-A live run of the current build, today, reaching the landing page:
+A live run of the current build, today, reaching the landing page (`--dump-classes` now needs a build with `CORDIAL_JNI_DEBUG=1`):
 
 ```bash
 CORDIAL_LOG_LEVEL=v CORDIAL_STUB_QUIET=1 ./target/release/cordial-run \
@@ -269,6 +269,26 @@ WebKitGTK's cookie jar must be non-persistent, or persisted no less carefully
 than the engine's own. `WebKitWebsiteDataManager` defaults to ephemeral when
 constructed without a base directory, which is the right default here.
 
+Cordial copies four cookies into each web window: `.ROBLOSECURITY`, and the three
+that name the device rather than the account (`RBXEventTrackerV2`, `GuestData`,
+`RBXAppDeviceIdentifier`). They come from the engine's jar, and from the saved
+store only while the engine holds none: with "Keyring" chosen and no usable
+keyring nothing is saved, and windows opened from the store had none of them. Until 2026-12-25 it copied only the first. On a
+signed-out `/login` the page then made its own tracker and guest ids, different
+from the engine's; seeded, all three matched the engine's and still did ten
+seconds later. **This did not cure the "press and hold" check**, which failed
+once with the three cookies in place.
+
+Until the same day each window also had a jar of its own, so every page met a
+visitor it had never seen before. The windows of one run now share one jar, in
+memory. After another account has signed in, after a sign-out, or after a page
+has signed in by itself, the next window starts with an empty one
+(`cordial_runtime::web_cookies` decides).
+
+Roblox's own cookies that carry an expiry date are kept for the next run, in the
+same place as the login and without it. What is kept, and why not by WebKit, is
+in [ADR-012](../adr/ADR-012-profiles-and-instances.md).
+
 ## 5. What WebKitGTK answers directly, and what it does not
 
 Assessed against the WebKitGTK 6.0 API. Marked **INFERRED** throughout: none of
@@ -303,6 +323,11 @@ libadwaita — ADR-011 §"One connection, therefore one process" — so an in-wi
 web view is available to Cordial and is the better answer to
 "the communities view opens as a separate window", which
 [ADR-001](../adr/ADR-001-in-process-hooking.md) lists as a motivating gap.
+
+The window is an `AdwDialog` attached to the client rather than a toplevel: the
+engine exports `getHideHeaderKey`, `getShowDomainAsTitleKey` and
+`getBackButtonVisibleKey`, which is chrome for an in-app overlay, not for a
+browser window.
 
 A separate process becomes the right answer if WebKit's own crashes start taking
 the engine down with them. That is a measurement, not a prediction, and nothing
@@ -424,7 +449,7 @@ the flow needs is absent from the browser engine, not merely disabled in it.
 
 ### What was measured
 
-`crates/cordial-shell/examples/webauthn_probe.rs` drives the same
+`crates/cordial-window/examples/webauthn_probe.rs` drives the same
 `webview::open` the engine's `openWindow` request takes — same ephemeral
 `NetworkSession`, same `UserContentManager`, same policy — and `open` asks the
 loaded page three questions. Against `https://www.roblox.com/login`, six
@@ -497,7 +522,7 @@ disabled, feature.
 
 ### What Cordial does about it
 
-Reports it, and nothing else. `webview.rs` prints the line above once per
+Reports it, and nothing else. `webview/probes.rs` prints the line above once per
 process on the first finished load.
 
 **Deliberately no polyfill.** A shim standing in for
@@ -562,13 +587,18 @@ twice) with only the User-Agent changed (instrument:
 
 | User-Agent | `Roblox.Hybrid.Bridge.isNative` | `Bridge.registerCallback` | `Hybrid.Navigation.navigateToFeature` arity | `navigateToFeature({feature:"CaptchaShown"})` |
 |---|---|---|---|---|
-| Cordial's default (`ROBLOX Windows App ... Desktop Hybrid()`) | `false` | absent | 2 | nothing reaches the bridge |
-| bare `RobloxApp/<v>(GlobalDist; Cordial)` | `false` | absent | not asked | not asked |
+| Cordial's default until 2026-12-25 (`ROBLOX Windows App ... Desktop Hybrid()`) | `false` | absent | 2 | nothing reaches the bridge |
+| bare `RobloxApp/<v>(GlobalDist; Cordial)`, the default since | `false` | absent | not asked | not asked |
 | mocktail's (`ROBLOX Android App <v> Tablet Hybrid()  GooglePlayStore ...`) | `true` | present | 0 | `executeRoblox` called |
 | Cordial's own `android-tablet` string (device block, `GooglePlayStore`) | `true` | present | 0 | `executeRoblox` called |
 | `Android App <v> Tablet Hybrid()` with a device block and the `Cordial` channel | `true` | present | 0 | `executeRoblox` called |
-| `Android App <v> Tablet Hybrid()  Cordial RobloxApp/<v> (GlobalDist; Cordial)`, no device block (the one now used) | `true` | present | 0 | `executeRoblox` called |
+| `Android App <v> Tablet Hybrid()  Cordial RobloxApp/<v> (GlobalDist; Cordial)`, no device block (used until 2026-12-25) | `true` | present | 0 | `executeRoblox` called |
+| the same after WebKitGTK's own User-Agent, on `/login` (the one now used) | `true` | not asked | not asked | `executeRoblox` called |
 | `...Android App <v> Tablet  Cordial ...` (no `Hybrid()`) | `false` | absent | 2 | nothing reaches the bridge |
+
+The table is about the User-Agent, not about that address. A page that has never
+existed gives the same `true` (section 15), so it does not show that
+`/captcha/app/login` was there.
 
 The call that does arrive under the Android shape is exactly the envelope
 `webview_captcha::parse_captcha_event` was written against from mocktail, so
@@ -577,8 +607,8 @@ that part of 2704945 is now observed rather than inferred:
     {"moduleID":"Navigation","functionName":"navigateToFeature",
      "params":{"params":{"feature":"CaptchaShown"}},"callbackID":"<uuid>"}
 
-So under the default `pc-windows-11` identity **nothing a page does inside the
-web window reaches the host**, whatever the shim offers. Join works there only
+So under `pc-windows-11`, and under `roblox-app` too, **nothing a page does inside
+the web window reaches the host**, whatever the shim offers. Join works there only
 because `Roblox.Hybrid.Game.launchGame` is intercepted in the page (#40), a hook
 that exists because the bridge was silent. mocktail's web view helper and Sober
 both give their web views the Android shape whatever they tell the engine
@@ -593,11 +623,22 @@ both give their web views the Android shape whatever they tell the engine
 * Which module and function the challenge page calls. The hybrid object lists
   `Game`, `Social`, `Chat`, `Input`, `RealTime`, `Navigation`, `Push`,
   `Overlay`, `Localization` and `AdConsent`; none is named for a challenge.
-* That the window needs none of the engine's cookies. Its jar holds the
-  session cookie only, and holds nothing before sign-in.
+* Which of the engine's other cookies the window needs. It gets the session
+  cookie and, since 2026-12-25, the three device cookies (section 4), which it
+  has before sign-in too.
 * That the Join hook still works under the Android shape, which is why only
   the windows that need the bridge get it. See
   [ADR-063](../adr/ADR-063-sign-in-challenge-windows-get-the-native-bridge.md).
+
+## 13. `closeWindow` is not published for a join (2026-09-24)
+
+With `WebView.closeWindow` subscribed (`arm`'s log showed it), a signed-in join
+of a public Brookhaven server from the Servers list delivered the
+`RequestGameJob` payload, published `Game.launch` and ran the game behind the
+still-open dialog, and the callback never fired. Sober closing its window there
+is therefore not a message Cordial fails to answer, and `route_as_hybrid_launch`
+closes the window itself once the join is published. The engine does publish it
+in other cases; section 10 shows one.
 
 ## The transport, found in mocktail's bridge rather than by tracing
 
@@ -687,3 +728,141 @@ callback and a `Connection` per message id rather than one of each. It is
 ordinary C++ and it is not large; it is simply not something to bolt onto
 clipboard's globals in passing, because the failure mode is the clipboard
 quietly ceasing to work with nothing in the log to say why.
+
+## 11. User scripts and nested frames
+
+Measured with `cargo run -p cordial-window --features webview --example
+frame_scope_probe`, against a page with one same-origin `srcdoc` child:
+
+    TopFrame   -> ["top"]
+    AllFrames  -> ["top", "nested"]
+
+A nested frame does receive the script under `AllFrames`, and can reach
+`window.webkit.messageHandlers`: handlers are registered per script world, not
+per frame. `AllFrames` is WebKitGTK's documented default.
+
+**This section used to conclude that `TopFrame` kept the bridge out of nested
+frames, and that was wrong.** `TopFrame` only decides where Cordial's script
+runs. The handlers were registered in the page's own script world, which every
+frame has, and `script-message-received` does not say which frame sent a message.
+
+Since 2026-12-25 the handlers are registered in a script world of Cordial's own
+(`BRIDGE_WORLD` in `webview.rs`), where only a relay in the top frame runs. The
+page calls `__globalRobloxAndroidBridge__.executeRoblox` as before, and no frame
+of a page has `window.webkit`, as in any other WebKitGTK window. The iOS app's
+`RobloxWKHybrid` handler is no longer offered: it can only be reached through
+`window.webkit`, and no page here was ever seen to ask for it.
+`web_bridge_answers_the_page_and_no_frame_inside_it` in
+`crates/cordial-window/tests/webview_window.rs` holds this.
+
+## 12. `about:` frames and the sign-in security check (2026-12-13)
+
+Signing in on Roblox 2.749.0.1427 reached the security check at
+`/challenge/cdn/hybrid`, which rejected every answer and asked for another.
+The log showed `[webview] blocked navigation to scheme about host none` eleven
+times across two openings. Only the exact string `about:blank` was allowed
+then, so every refusal was another `about:` form; `about:srcdoc` and
+`about:blank` with a fragment or query are the forms a page produces by itself.
+
+Roblox's player log records the check's `challengeDisplayed` and
+`challengeCompleted` bridge messages. Before allowing those forms, 2 of 2
+openings were displayed and never completed; after, the check completed
+(`captchav2`) on two accounts, one opening each. Not repeated with the change
+reverted. The refusal line now prints the path.
+
+Since 2026-12-25 a frame may also show `blob:` and `data:` addresses, which a
+page builds out of bytes it already has. Measured on WebKitGTK 2.54.6 with a page
+of seven kinds of frame: Cordial's window now loads the same ones as plain
+WebKitGTK, where it used to refuse these two. The page itself still may not go to
+either. A navigation does not say which frame it is for, so that refusal happens
+at its response. Frames on another port than 443 stay refused, because allowing
+those would let the page's own request go out before it could be judged. Signed
+out, `/login` was not seen to use a refused frame, so no page is known to need
+this.
+
+No frame is given the bridge object. One of the page's own origin, its `blob:`
+and `srcdoc` frames included, can still call the page's through `top`, as in any
+browser; a `data:` frame or another origin's cannot, and
+`web_bridge_answers_the_page_and_no_frame_inside_it` checks that.
+
+## 14. Reading a security check in the log
+
+Every web window prints a `session:` line when it opens, a `press` line for each
+press held for a second or more or cut short (the first twelve), and one
+`window summary` when it closes. All of it is seen from GTK's and WebKit's side;
+nothing is added to the page.
+
+- **`refused`** lists requests that never got through. **`refused, then accepted
+  on a retry`** lists those where a later request with the same method and
+  address, query aside, was accepted, so they are unlikely to matter. The
+  `request answered 403` line is printed when it happens and cannot know which.
+- **`request answered 403: apis.roblox.com/rotating-client-service/v1/register`**
+  is normal. The page asks once without a token and again with the one the 403
+  carries. Firefox, Chrome and WebKitGTK's MiniBrowser get the same 403, then 200.
+- **`request answered 403: apis.roblox.com/v2/captcha`** once is only the button
+  appearing. The page asks before anyone presses: 200 lets the person through
+  with no button, 403 carries what draws it. It asks again only when HUMAN's
+  script accepts a hold. So after a hold that led nowhere, one such line means
+  HUMAN's script refused it, and two mean Roblox refused it afterwards.
+- **A `press` line** is printed once the next press starts or the window closes,
+  so its time in the log is late; the line says when the press began. Its answers
+  are to requests started after the button went down, by host and status.
+- **`HUMAN sensor`** alone does not mean the check was HUMAN's. Its script is
+  also on ordinary Roblox pages. `HUMAN check` means one of its `captcha.` hosts
+  answered. A check served through a roblox.com address shows neither.
+- **`completed`, `invalidated` and `never completed`** come from the names of the
+  page's own bridge messages, which only arrive with the native-bridge
+  User-Agent (section 10).
+
+The two 403 lines come from recordings and the page's own script, both of
+2026-12-25. Each of three failed checks on 0.37.2 had one of each, and a second
+`/v2/captcha` in one window has not been seen. Up to 0.37.3 the log hid the
+version, so they read `/rotating-client-service/<id>/register` and
+`/<id>/captcha` (#293).
+
+A sign-in check that was shown or invalidated, had a press of a second or more
+and was never completed also puts a bar under the game when its window closes,
+naming Quick Sign-in. Not for a window opened signed in, and not after clicks
+only. Tried in a signed-out client against a stand-in page sending the same
+bridge messages, never against a real refusal.
+
+Measured on WebKitGTK 2.54.6 against a local stand-in for the page, with a frame
+from another host: requests from the frame and `navigator.sendBeacon` are both
+seen. Not tried against a real check.
+
+`CORDIAL_WEBVIEW_CONSOLE_LOG=1` adds what the page itself complains about, as
+`page console` lines: its console in every frame, errors nothing caught, and what
+its content policy refused. Until 2026-12-25 the switch printed nothing: WebKit's
+setting for it is silent for a session kept in memory. It is the exception to
+"nothing is added to the page", since a script has to wrap the page's `console`,
+so use it to find an error and not to judge whether a check passes.
+
+## 15. The two captcha addresses answer 404 (2026-12-25)
+
+`OPEN_CAPTCHA_VIEW` opens `/captcha/app/login` or `/captcha/app/signup`. Roblox
+answers 404 to both, signed out, with the full query Cordial builds:
+
+| Address | Asked with | Answer |
+|---|---|---|
+| `/captcha/app/signup`, `/captcha/app/login` | curl, with its own User-Agent and with the one the window sends | 404. With the second, the same 64,045 bytes as an address that never existed |
+| the same two | the real window, native bridge on | 404, "Something went wrong" |
+| `/challenge/hybrid`, `/challenge/cdn/hybrid` | curl, the window's User-Agent | 200 |
+
+There is no better address to put there. The Android app, 2.749.0.1427, still
+holds the same two as strings, and so does mocktail. The checks people do meet
+come through `openWindow` to `/challenge/cdn/hybrid` (sections 10 and 12).
+Neither `docs/traces/` nor a log in the issues about this (#83, #156, #293) has
+`OPEN_CAPTCHA_VIEW` in it, so whether the engine still sends it is not known.
+
+A check can also end on a 404 later. A screen recording linked from
+[#156](https://github.com/luohoa97/cordial/issues/156), of 0.34.2, shows the
+press-and-hold check with its button filled and, some ten seconds later, the
+same window showing Roblox's 404 page. The window is titled "Security", so the engine opened
+it, and Cordial only ever loads a window's first address: the dead one was the
+page's own next step. Which it was is not visible. Since #502 the log names it,
+as `request answered 404: www.roblox.com/...`.
+
+So when a check window lands on a 404, whether at once or later, Cordial replaces
+the page with a sentence saying that the check cannot be finished, and names
+Quick Sign-in if nobody is signed in. The engine is told when the window closes,
+as before.

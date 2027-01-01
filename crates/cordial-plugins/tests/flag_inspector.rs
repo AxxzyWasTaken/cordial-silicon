@@ -1,15 +1,12 @@
-//! Runs the real `plugins/flag-inspector` plugin against a real broker, with
-//! real flag data, and checks it gets the answers the design says it should.
-//!
-//! This is the end-to-end proof for the plugin path: manifest parsed from disk,
-//! grant applied, Deno process spawned with no permissions, brokered calls
-//! served, and a capability it did not request refused by name.
+//! Runs the real `plugins/flag-inspector` plugin against a real broker: manifest parsed from
+//! disk, grant applied, Deno spawned with no permissions, and an unrequested capability refused
+//! by name.
 
 use cordial_plugins::broker::Broker;
 use cordial_plugins::capability::Capability;
 use cordial_plugins::host::{authorise, Plugin};
-use cordial_plugins::{grants, manifest};
 use cordial_plugins::protocol::Response;
+use cordial_plugins::{grants, manifest};
 use std::path::PathBuf;
 
 #[test]

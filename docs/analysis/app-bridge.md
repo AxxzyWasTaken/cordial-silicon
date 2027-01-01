@@ -2,7 +2,7 @@
 
 **Status:** investigation only, nothing modified. Written against Roblox for Android
 2.732.1043 (`com.roblox.client`, versionCode 2814) — same build as
-[`findings.md`](../findings.md) and [`framework-api-inventory.md`](framework-api-inventory.md).
+[`findings.md`](../findings.md) and [`framework-api-inventory.md`](../framework-api-inventory.md).
 Sources: `docs/analysis/jni-natives.tsv`, `tools/dex_method.py` against the shipping
 dex files, `readelf`/`objdump` against `libroblox.so`, and the APK's
 `AndroidManifest.xml` (parsed directly — see §6). `decompiled/` was not read, per
@@ -628,7 +628,7 @@ form. There was no native layer underneath the call for it to reach, which
 is the entire reason pressing Join did nothing.
 
 **`StartGameParams` (§2.2) was not needed for this, and was deliberately not
-built.** The fix (`crates/cordial-shell/src/webview.rs`,
+built.** The fix (`crates/cordial-window/src/webview.rs`,
 `crates/cordial-runtime/src/webview.rs`,
 `crates/cordial-runtime/src/deeplink.rs::publish_hybrid_game_launch`) wraps
 `launchGame` in the page's own JS, forwards the same payload through the
@@ -648,3 +648,11 @@ them removed) on public servers from the Servers list, each landing in the
 exact `instanceId` requested per the engine's own join log. Private servers
 remain untested — none was reachable from the signed-in test account without
 a purchase.
+
+## 10. The surface updates Cordial was not making, 2026-08-04
+
+Sober made 87 `FLog::JNIAppBridge` calls in a session against Cordial's 3.
+`nativeAppBridgeV2UpdateSurfaceAppWithPlatformParams` and
+`...UpdateSurfaceGameWithPlatformParams` were among the missing ones; Sober calls
+both at about 3.79 s, before any join, and again at 109 s. Whether they bear on
+disconnect reason 304 is not established.

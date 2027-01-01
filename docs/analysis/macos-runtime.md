@@ -522,11 +522,11 @@ registration and its tests). The coupled files are `live_settings.rs` (23) and
   **Unix socket** (the serialised form). The Android runtime registers as
   in-process; the socket is the same messages encoded, so a test can run one
   against the other.
-- The shell consumes `RuntimeSession`. Today `live.rs` pushes to
+- The shell consumes `RuntimeSession`. Today `live_settings.rs` pushes to
   `<profile>/live/settings.sock`; that becomes `settings.set` on the session,
   and the old socket stays as a v0 alias until the shell migrates.
 - A new thin **instance host** binary links the shell and a `cordial-host-core`
-  crate (the portable files above) and not `cordial-linker-sys`, spawns a
+  crate (the portable files above) and not `cordial-native`, spawns a
   third-party runtime and serves it the plugin host. The Android runtime keeps
   running its plugin host in `cordial-run`, because ADR-011 needs its window
   there, but feeds it from the same trait.
@@ -559,7 +559,7 @@ registration and its tests). The coupled files are `live_settings.rs` (23) and
    code: install and update (`install.rs`, `updater.rs`, `roblox_versions.rs`,
    `cordial-update`), launch (`launch.rs`), flags (`flags.rs`, `client_settings.rs`,
    `flag_import.rs`), events (`game_log.rs`, `bloxstrap_rpc.rs`, `core_events.rs`,
-   `state.rs`, `plugin_host.rs`), live settings (`live_wire.rs`, `live.rs`,
+   `state.rs`, `plugin_host.rs`), live settings (`live_wire.rs`, `live_settings.rs`,
    `live_settings.rs`), profile (`profile.rs`, `secrets.rs`), doctor and report
    (`doctor.rs`, `diagnostics.rs`, `report.rs`), debug (`devctl.rs`).
 4. **Naming and crate split.** `cordial-runtime` renamed; `cordial-runtime-api`

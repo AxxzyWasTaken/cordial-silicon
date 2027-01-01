@@ -1,18 +1,15 @@
-//! `AConfiguration_*` — the device configuration the engine reads at startup.
+//! `AConfiguration_*`, the device configuration the engine reads at startup.
 //!
-//! This is the other half of "Roblox thinks you're mobile". `DeviceStaticParams`
-//! (see `native/android_classes.cpp`) is what the engine's own code consults;
-//! `AConfiguration` is what the Android framework would have told it. They have
-//! to agree, or the engine gets a phone's screen from one and a desktop from the
-//! other.
-//!
-//! The values here decide UI scale. Android picks layouts from screen size in
-//! density-independent pixels, and a wrong answer does not fail — it produces a
-//! client whose buttons are the wrong size, which is much harder to trace back
-//! than a crash.
+//! It must agree with `DeviceStaticParams` (`native/android_classes.cpp`), which
+//! the engine's own code consults, or the engine gets a phone's screen from one
+//! and a desktop from the other. The values decide UI scale, and a wrong one does
+//! not fail: the buttons are simply the wrong size.
 
+use cordial_native::game_activity::host_locale;
 use std::ffi::{c_char, c_void};
 use std::sync::Mutex;
+
+use crate::ffi_util::{drop_handle, handle_mut, handle_ref, into_handle, store_out};
 
 /// `ACONFIGURATION_SCREENSIZE_*` from `android/configuration.h`.
 const SCREENSIZE_XLARGE: i32 = 0x04;
@@ -30,20 +27,18 @@ struct Config {
 
 impl Default for Config {
     fn default() -> Self {
+        let (language, country) = host_locale(None);
         Config {
-            // Android's density-independent pixel is 1/160 inch. A 1280x720
-            // window on a typical desktop is roughly its own size in dp, because
-            // desktop density is close to mdpi — unlike a phone, where the two
-            // differ by 2-4x. Reporting the window size directly is therefore
-            // both simplest and closest to correct.
+            // A dp is 1/160 inch, and desktop density is close to mdpi, so the
+            // window size is roughly its size in dp.
             screen_width_dp: 1280,
             screen_height_dp: 720,
             // Anything above 720dp wide is XLARGE to Android. A desktop window is
             // emphatically in that bucket, and it is what makes the client lay
             // itself out as a tablet rather than a phone.
             screen_size: SCREENSIZE_XLARGE,
-            language: *b"en",
-            country: *b"US",
+            language,
+            country,
         }
     }
 }
@@ -62,106 +57,64 @@ pub fn set_screen(width_dp: i32, height_dp: i32) {
     }
 }
 
-/// Adopt the host locale, matching what `NativeLocaleJavaInterface` reports.
-pub fn set_locale(tag: &str) {
-    // Tags arrive as `en_au`, `en_AU` or `en`. Android wants the two-letter
-    // language and country separately, uppercased for the country.
-    let mut parts = tag.split(['_', '-']);
-    let language = parts.next().unwrap_or("en");
-    let country = parts.next().unwrap_or("US");
-
-    let mut guard = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-    let cfg = guard.get_or_insert_with(Config::default);
-    if language.len() >= 2 {
-        cfg.language = [
-            language.as_bytes()[0].to_ascii_lowercase(),
-            language.as_bytes()[1].to_ascii_lowercase(),
-        ];
-    }
-    if country.len() >= 2 {
-        cfg.country = [
-            country.as_bytes()[0].to_ascii_uppercase(),
-            country.as_bytes()[1].to_ascii_uppercase(),
-        ];
-    }
-}
-
 fn current() -> Config {
-    CURRENT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .unwrap_or_default()
+    CURRENT.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default()
 }
 
-/// An `AConfiguration*`. The engine allocates one, fills it from the asset
-/// manager, reads it, and frees it — so unlike the window there really are
-/// several, and each needs its own allocation.
-struct Handle {
-    config: Config,
+/// Borrow the configuration behind an `AConfiguration*`. The engine allocates one, fills it from
+/// the asset manager, reads it and frees it, so there are several and each is its own allocation.
+fn config_ref<'a>(config: *mut c_void) -> Option<&'a Config> {
+    // SAFETY: the engine only has the handles `config_new` gave it, and per the
+    // API does not read one after deleting it or while refreshing it.
+    unsafe { handle_ref(config) }
 }
 
 extern "C" fn config_new() -> *mut c_void {
     super::trace(format_args!("AConfiguration_new"));
-    Box::into_raw(Box::new(Handle { config: current() })) as *mut c_void
+    into_handle(current())
 }
 
 extern "C" fn config_delete(config: *mut c_void) {
-    if config.is_null() {
-        return;
-    }
     // SAFETY: `config` came from config_new and is deleted once, per the API.
-    drop(unsafe { Box::from_raw(config as *mut Handle) });
+    unsafe { drop_handle::<Config>(config) };
 }
 
 /// Android reads the configuration out of the APK's resource table, which
-/// encodes what the app supports. Cordial's answer does not depend on the APK —
-/// the screen is the screen — so this refreshes from the live values instead.
+/// encodes what the app supports. Cordial's answer does not depend on the APK,
+/// the screen is the screen, so this refreshes from the live values instead.
 extern "C" fn config_from_asset_manager(config: *mut c_void, _assets: *mut c_void) {
     super::trace(format_args!("AConfiguration_fromAssetManager"));
-    if config.is_null() {
-        return;
+    // SAFETY: `config` came from config_new, and only the calling thread is using it.
+    if let Some(c) = unsafe { handle_mut::<Config>(config) } {
+        *c = current();
     }
-    // SAFETY: `config` came from config_new.
-    let h = unsafe { &mut *(config as *mut Handle) };
-    h.config = current();
 }
 
 /// `AConfiguration_getLanguage` and `getCountry` write two characters into a
-/// caller-supplied buffer. They are *not* NUL-terminated — the API specifies
+/// caller-supplied buffer. They are *not* NUL-terminated: the API specifies
 /// exactly two bytes, and writing a third would overrun a `char[2]`.
+fn write_code(name: &str, code: [u8; 2], out: *mut c_char) {
+    super::trace(format_args!("{name} -> {}", code.escape_ascii()));
+    // SAFETY: `out` is null or the two-byte buffer the API requires, and `[u8; 2]` needs no alignment.
+    unsafe { store_out(out.cast::<[u8; 2]>(), code) };
+}
+
 extern "C" fn config_get_language(config: *mut c_void, out: *mut c_char) {
-    if config.is_null() || out.is_null() {
-        return;
-    }
-    // SAFETY: `config` came from config_new; `out` is the two-byte buffer the
-    // API requires.
-    unsafe {
-        let h = &*(config as *const Handle);
-        *out = h.config.language[0] as c_char;
-        *out.add(1) = h.config.language[1] as c_char;
+    if let Some(c) = config_ref(config) {
+        write_code("AConfiguration_getLanguage", c.language, out);
     }
 }
 
 extern "C" fn config_get_country(config: *mut c_void, out: *mut c_char) {
-    if config.is_null() || out.is_null() {
-        return;
-    }
-    // SAFETY: as above.
-    unsafe {
-        let h = &*(config as *const Handle);
-        *out = h.config.country[0] as c_char;
-        *out.add(1) = h.config.country[1] as c_char;
+    if let Some(c) = config_ref(config) {
+        write_code("AConfiguration_getCountry", c.country, out);
     }
 }
 
 macro_rules! getter {
     ($name:ident, $field:ident) => {
         extern "C" fn $name(config: *mut c_void) -> i32 {
-            if config.is_null() {
-                return 0;
-            }
-            // SAFETY: `config` came from config_new and has not been deleted.
-            unsafe { (*(config as *const Handle)).config.$field }
+            config_ref(config).map_or(0, |c| c.$field)
         }
     };
 }
@@ -197,16 +150,24 @@ pub fn overrides() -> Vec<(&'static str, *mut c_void)> {
 mod tests {
     use super::*;
 
+    /// The parser is `native/host_locale.h`, which all four routes share.
     #[test]
     fn locale_splits_into_language_and_country() {
-        set_locale("en_au");
-        let c = current();
-        assert_eq!(&c.language, b"en");
-        assert_eq!(&c.country, b"AU", "country is uppercased, per the API");
-
-        set_locale("de");
-        let c = current();
-        assert_eq!(&c.language, b"de");
+        for (name, language, country) in [
+            (c"en_CA.UTF-8", b"en", b"CA"),
+            (c"pt-br", b"pt", b"BR"),
+            (c"sr_RS@latin", b"sr", b"RS"),
+            (c"eo.UTF-8", b"eo", b"\0\0"),
+            (c"fil_PH", b"\0\0", b"PH"),
+            (c"en_", b"en", b"\0\0"),
+            (c"zh_Hans_CN.UTF-8", b"zh", b"CN"),
+            (c"zh_Hans", b"zh", b"\0\0"),
+            (c"C.UTF-8", b"en", b"US"),
+            (c"POSIX", b"en", b"US"),
+            (c"", b"en", b"US"),
+        ] {
+            assert_eq!(host_locale(Some(name)), (*language, *country), "{name:?}");
+        }
     }
 
     #[test]
@@ -228,11 +189,22 @@ mod tests {
         let config = config_new();
         assert_eq!(config_get_screen_width_dp(config), 1280);
         assert_eq!(config_get_screen_height_dp(config), 720);
-        assert_eq!(
-            config_get_screen_size(config),
-            SCREENSIZE_XLARGE,
-            "a desktop window must not lay out as a phone"
-        );
+        assert_eq!(config_get_screen_size(config), SCREENSIZE_XLARGE, "a desktop window must not lay out as a phone");
+        config_delete(config);
+    }
+
+    #[test]
+    fn a_null_pointer_is_answered_and_never_followed() {
+        let null = std::ptr::null_mut();
+        config_delete(null);
+        config_from_asset_manager(null, null);
+        assert_eq!(config_get_screen_width_dp(null), 0);
+        let mut buf = [0x7F as c_char; 2];
+        config_get_language(null, buf.as_mut_ptr());
+        config_get_country(null, buf.as_mut_ptr());
+        assert_eq!(buf, [0x7F; 2], "nothing to report, so nothing is written");
+        let config = config_new();
+        config_get_language(config, std::ptr::null_mut());
         config_delete(config);
     }
 }

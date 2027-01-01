@@ -30,7 +30,7 @@ spec's section 8 said. Read for this ADR:
   `stacking_gate`, `title_bar` and `live_wire` from it. A port that forked the
   runtime would drag GTK, libadwaita and the launcher's modules with it.
 - **The plugin host is in the client.** `plugin_host.rs` is 3,031 lines and is
-  started from `load.rs`. It calls `crate::flags`, `crate::profile`,
+  started from `bin/cordial-run/`. It calls `crate::flags`, `crate::profile`,
   `crate::game_log` and `crate::android::asset`, so the spec's claim that the
   portable core "has almost no Android coupling" was wrong for the file that
   matters.
@@ -194,12 +194,12 @@ Docs, then a pure refactor, then additive wiring, then the move. Each commit
 keeps the single-binary path working; the numbered plan is in the review note.
 **This section originally held the transport back until after the 1.0 gates
 (the signed-in startup freeze and the text boxes): nothing before them was to
-touch `window.rs`, the start or publish sites in `load.rs`, the native shims or
+touch `window.rs`, the start or publish sites in `bin/cordial-run/`, the native shims or
 the startup path.** The maintainer decided on 2026-10-08 that the shell and the
 runtime speak the protocol fully and that this is how they talk, which
 supersedes that ordering for the transport and for the transport only. What
 survives of the restriction is the part the startup-freeze work depends on: the
-startup sequence in `load.rs` is unchanged, and the only edit there is one call
+startup sequence in `bin/cordial-run/` is unchanged, and the only edit there is one call
 beside the one it replaces. The plugin host move, the flag resolver move and
 everything after them still wait, and the plugin host moving into the launcher is
 the next step.
@@ -292,10 +292,46 @@ redirected to scratch, release build `1e774ac89-dirty` plus the commit after it:
   `game.presence` were exercised by unit tests and not by a real join.
 
 
+## Update: the GTK-free modules have their own crate
+
+`cordial-host-core` holds what both programs need from the host and has no GTK:
+`profile`, `secrets`, `network`, `version` (with the build script that stamps
+it), `branding`, `nvidia`, `vulkan_probe`, `stacking_gate`, `title_bar`,
+`gamescope` and `startup_watch`. `cordial-runtime` imports it directly, and takes
+logging and the protocol's client half from `cordial-log` and
+`cordial-protocol-launcher`. `cordial-shell` re-exports the moved modules under their
+old paths.
+
+At that step `cordial-runtime` still depended on `cordial-shell` for the code
+that needs GTK. The next update removes that.
+
+## Update: the runtime no longer depends on the launcher
+
+`cordial-window` holds what both programs need that has GTK: `host_window`,
+`editor`, `x11_editor`, `webview` (behind the `webview` feature),
+`webview_policy` (`glib::Uri`), `gtk_renderer`, `window_state`, `refresh_watch`
+and the theme helpers (`prefers_dark`, `portal_colour_scheme`).
+`cordial-runtime` imports it directly and `cordial-shell` re-exports it under the
+old paths. `refresh_watch` went too, although only the launcher calls it today:
+wiring it onto the engine's window is still to be done, and from the launcher's
+crate the runtime could not reach it.
+
+`cordial-shell` is now a dev-dependency of `cordial-runtime` only, for two tests,
+so `cordial-run` does not link the launcher and a fork of the runtime builds
+without it.
+
+One thing had travelled over the old edge besides code. `cordial-runtime/vr`
+turned on `cordial-shell/vr` so that the launcher would offer Play in VR
+(ADR-053, decision 8), and every package names only the runtime's feature. A
+feature cannot turn on one in a crate it does not depend on, and naming a
+dev-dependency's feature is accepted and does nothing in `cargo build`, so the
+flag is `cordial-host-core/vr` now. `launcher_vr` in the runtime's tests fails if
+the launcher stops hearing it.
+
 ## What is not decided
 
 - Where the session cookie lives for a third-party runtime. The built-in
-  runtime reads the secret store itself through `cordial_shell::secrets`
+  runtime reads the secret store itself through `cordial_host_core::secrets`
   (re-exported in `cordial-runtime/src/secrets.rs`); `session.vault` is deferred
   until a runtime needs it.
 - Whether `mangohud` and `vkbasalt`, which are Vulkan loader environment
@@ -309,7 +345,7 @@ redirected to scratch, release build `1e774ac89-dirty` plus the commit after it:
   moves with it or into a small crate of its own. That is the last step, not the
   first.
 - The launcher gains a session object: a child, a socket, a plugin host, a
-  state snapshot. It already has most of it in `live.rs` and `launch.rs`.
+  state snapshot. It already has most of it in `live_settings.rs` and `launch.rs`.
 - A plugin's behaviour on a launcher crash changes (above), and a release note
   for the step that moves the host should say so.
 - Hot-swap latency is unchanged: the launcher polls the same files once a

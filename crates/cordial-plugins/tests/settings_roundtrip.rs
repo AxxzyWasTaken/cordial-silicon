@@ -1,26 +1,12 @@
-//! Proves the settings broker against a real, separately spawned plugin
-//! process: the handshake really carries what was on disk, a save really
-//! lands in the profile, and a plugin asking for another plugin's document
-//! gets its own.
-//!
-//! That last one is the test worth having. The unit tests in `settings.rs`
-//! check the same property against `serve` directly; this one drives it from
-//! the other side of a pipe, through `Session::handle`, from a process that
-//! chose the words of the request itself. Delete the id check — or grow a
-//! `plugin` parameter on `settings.get` — and `neighbour`'s secret appears in
-//! what this plugin reports back.
-//!
-//! Each side names its own fields. The fixture reports under
-//! `handshakeSaw`/`askingForNeighbourReturned`/`afterSaving` and this file
-//! asserts on those names and on the file it can read for itself, so a
-//! mismatch between the two halves fails rather than passing through
-//! unexamined — this crate has a note about a round-trip test that passed with
-//! both sides deliberately disagreeing.
+//! The settings broker against a spawned plugin process: the handshake carries what was on disk,
+//! a save lands in the profile, and a plugin asking for another's document gets its own (drop the
+//! id check, or add a `plugin` parameter to `settings.get`, and `neighbour`'s secret appears).
 
+use cordial_plugins::broker::Broker;
 use cordial_plugins::capability::Capability;
-use cordial_plugins::host::{Plugin, Session};
+use cordial_plugins::host::{authorise, Plugin};
 use cordial_plugins::protocol::Response;
-use cordial_plugins::settings::Store;
+use cordial_plugins::settings::{self, Store};
 use std::path::PathBuf;
 
 #[test]
@@ -41,40 +27,33 @@ fn a_real_plugin_gets_its_own_settings_and_only_its_own() {
     store.write("settings-demo", &serde_json::json!({"panel": "presence", "opened": 1})).unwrap();
     store.write("neighbour", &serde_json::json!({"secret": "cookie"})).unwrap();
 
-    let mut session = Session::with_profile(&profile);
-    session.broker.grant(
-        "settings-demo",
-        [Capability::SettingsRead, Capability::SettingsWrite, Capability::Log],
-    );
+    let mut broker = Broker::new();
+    broker.grant("settings-demo", [Capability::SettingsRead, Capability::SettingsWrite, Capability::Log]);
 
     let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/settings.ts");
-    let proc = Plugin::spawn("settings-demo", &entry).expect("deno should start");
-    // Grants first, then adopt: the handshake is built from the grant, so
-    // adopting first would hand the plugin a handshake saying it holds nothing.
-    session.add_plugin(proc);
+    let mut plugin = Plugin::spawn("settings-demo", &entry).expect("deno should start");
+    // Grants first, then the handshake: it is built from the grant, so sending
+    // it first would hand the plugin a handshake saying it holds nothing.
+    plugin.push(&settings::init_push(Some(&store), &[], "settings-demo", &broker.granted("settings-demo"))).unwrap();
 
     let mut report = None;
-    while let Some(req) = session.plugin_mut("settings-demo").unwrap().next_request() {
+    while let Some(req) = plugin.next_request() {
         let Ok(req) = req else { break };
         if req.method == "log.write" {
-            // Session has no broker for log.write — out of that module's scope
-            // — so the test plays host for it, the way flag_inspector.rs does.
             report = Some(req.params["message"].as_str().unwrap_or_default().to_string());
-            session
-                .plugin_mut("settings-demo")
-                .unwrap()
-                .reply(&Response::Ok { id: req.id, result: serde_json::Value::Null })
-                .unwrap();
+            plugin.reply(&Response::Ok { id: req.id, result: serde_json::Value::Null }).unwrap();
             break;
         }
-        let res = session.handle("settings-demo", &req);
-        session.plugin_mut("settings-demo").unwrap().reply(&res).unwrap();
+        let res = match authorise(&mut broker, "settings-demo", &req) {
+            Ok(()) => settings::serve(Some(&store), "settings-demo", &req),
+            Err(refusal) => refusal,
+        };
+        plugin.reply(&res).unwrap();
     }
-    session.plugin_mut("settings-demo").unwrap().kill();
+    plugin.kill();
 
     let report = report.expect("the plugin should have reported what it saw");
-    let report: serde_json::Value =
-        serde_json::from_str(&report).unwrap_or_else(|e| panic!("{e}; got: {report}"));
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap_or_else(|e| panic!("{e}; got: {report}"));
 
     // The handshake, so the common case costs no round trip.
     assert_eq!(
@@ -86,27 +65,19 @@ fn a_real_plugin_gets_its_own_settings_and_only_its_own() {
     // The escape attempt. `neighbour`'s document is on disk and the plugin
     // asked for it by name three different ways.
     let nosey = &report["askingForNeighbourReturned"];
-    assert!(
-        nosey.get("secret").is_none(),
-        "a plugin read another plugin's settings: {report}"
-    );
+    assert!(nosey.get("secret").is_none(), "a plugin read another plugin's settings: {report}");
     assert_eq!(
         nosey["panel"], "presence",
         "asking for another plugin should return the caller's own document; got {report}"
     );
-    assert_eq!(
-        store.read("neighbour").unwrap()["secret"],
-        "cookie",
-        "and the neighbour's document must be untouched"
-    );
+    assert_eq!(store.read("neighbour").unwrap()["secret"], "cookie", "and the neighbour's document must be untouched");
 
     // The save, checked both as the plugin read it back and as it sits on
     // disk, in the profile, under the plugin's own id.
     assert_eq!(report["afterSaving"], serde_json::json!({"panel": "flags", "opened": 4}));
-    let on_disk: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(profile.join("plugins/settings-demo/settings.json")).unwrap(),
-    )
-    .unwrap();
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(profile.join("plugins/settings-demo/settings.json")).unwrap())
+            .unwrap();
     assert_eq!(on_disk, serde_json::json!({"panel": "flags", "opened": 4}));
 
     let _ = std::fs::remove_dir_all(&profile);

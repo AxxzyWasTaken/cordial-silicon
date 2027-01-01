@@ -44,14 +44,13 @@ first person took the engine's answer to true and Cordial requested the lock;
 Escape dropped it and a second Escape took it back. But holding the right button
 in third person left the answer *false* for the whole drag -- so the
 false-to-true crossing this file simulates is not something that build was seen
-to do. See `wayland::LOCK_WANTED_BEFORE_RIGHT_DRAG`. The seam still tests the
+to do. See `wanted_before_drag` in `wayland/lock_state.rs`. The seam still tests the
 state machine; it no longer stands in for observed engine behaviour.
 
-And a headless nested sway never confirms a constraint: it answers no request
-with `locked`, which the protocol permits and gives it no way to announce. So
-`confirmed` is false throughout and every assertion is on `requested`, which is
-the half Cordial decides. Whether a real compositor then grants these requests
-is not tested here and is not what changed.
+Almost every assertion is on `requested`, the half Cordial decides. One checks
+`confirmed` during a right drag. This file used to say a headless sway never
+confirms a constraint; it does, but only for the surface with keyboard focus, and
+Cordial was asking on the canvas (#413).
 
 Usage:  tools/pointer-lock-e2e.py [--profile NAME] [--keep]
 """
@@ -59,8 +58,10 @@ Usage:  tools/pointer-lock-e2e.py [--profile NAME] [--keep]
 import argparse, os, re, socket, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from headless_compositor import Execution, start  # noqa: E402
+
 HOLDERS = os.environ.get("CORDIAL_HOLDER_BIN", "/tmp/cordial-wl-holders")
-BOX = "cordial"
 OUT = os.environ.get("CORDIAL_LOCK_E2E_OUT", "/tmp/cordial-lock-e2e")
 
 BUTTON_SECONDARY = 2          # input::BUTTON_SECONDARY
@@ -69,10 +70,6 @@ KEY_ESC = 1                   # evdev
 
 def sh(argv, **kw):
     return subprocess.run(argv, capture_output=True, text=True, **kw)
-
-
-def in_box(cmd):
-    return sh(["distrobox", "enter", BOX, "--", "bash", "-lc", cmd])
 
 
 class Devctl:
@@ -103,11 +100,10 @@ class Devctl:
 
 
 class Holder:
-    def __init__(self, binary, display, args=()):
-        self.p = subprocess.Popen(
-            ["distrobox", "enter", BOX, "--", "bash", "-lc",
-             f"export WAYLAND_DISPLAY={display}; exec {binary} {' '.join(args)}"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    def __init__(self, comp, binary, args=()):
+        self.p = comp.popen([binary] + list(args), stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True)
         deadline = time.time() + 20
         while time.time() < deadline:
             if self.p.poll() is not None:
@@ -151,40 +147,6 @@ class Case:
         return [r for r in self.rows if r[0] is False]
 
 
-SWAY_CFG = """output HEADLESS-1 mode {w}x{h}
-default_border none
-exec sh -c 'printf %s "$WAYLAND_DISPLAY" > {stamp}'
-"""
-
-
-def start_sway(width, height):
-    stamp, cfg = "/tmp/cordial-lock-e2e-display", "/tmp/cordial-lock-e2e-sway.cfg"
-    for f in (stamp, cfg):
-        if os.path.exists(f):
-            os.unlink(f)
-    with open(cfg, "w") as fh:
-        fh.write(SWAY_CFG.format(w=width, h=height, stamp=stamp))
-    subprocess.Popen(
-        ["distrobox", "enter", BOX, "--", "bash", "-lc",
-         f"exec env -u WAYLAND_DISPLAY -u DISPLAY WLR_BACKENDS=headless "
-         f"WLR_LIBINPUT_NO_DEVICES=1 WLR_HEADLESS_OUTPUTS=1 "
-         f"sway -c {cfg} > /tmp/cordial-lock-e2e-sway.log 2>&1"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.time() + 25
-    while time.time() < deadline:
-        if os.path.exists(stamp) and os.path.getsize(stamp):
-            return sway_pid(cfg), open(stamp).read().strip()
-        time.sleep(0.2)
-    raise RuntimeError("sway never reported a display; see /tmp/cordial-lock-e2e-sway.log")
-
-
-def sway_pid(cfg):
-    for pid in in_box("pidof sway").stdout.split():
-        if cfg in in_box(f"tr '\\0' ' ' < /proc/{pid}/cmdline").stdout:
-            return int(pid)
-    return None
-
-
 def profile_holder(profile):
     """The pid holding this profile's lock, or None.
 
@@ -207,6 +169,9 @@ def main():
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=800)
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--backend", help="compositor backend (default: first with virtual input)")
+    ap.add_argument("--direct", action="store_true",
+                    help="run on this host rather than in the distrobox")
     args = ap.parse_args()
 
     os.makedirs(OUT, exist_ok=True)
@@ -226,23 +191,29 @@ def main():
         sys.exit(f"FAIL: profile {args.profile} is already open in pid {held}")
 
     case = Case()
-    sway = client = kbd = ptr = None
+    comp = client = kbd = ptr = None
     log_path = os.path.join(OUT, "client.log")
     try:
-        sway, display = start_sway(args.width, args.height)
-        print(f"== nested sway on {display}, {args.width}x{args.height}")
-        kbd = Holder(f"{HOLDERS}/wl-keyboard-holder", display)
-        ptr = Holder(f"{HOLDERS}/wl-pointer-holder", display,
+        comp = start(args.width, args.height, out_dir=OUT, backend=args.backend,
+                     execution=Execution.from_env(direct=args.direct),
+                     required=("launch", "virtual_input"))
+        display = comp.wayland_display
+        print(f"== nested {comp.backend.name} on {display}, {args.width}x{args.height}")
+        kbd = Holder(comp, f"{HOLDERS}/wl-keyboard-holder")
+        ptr = Holder(comp, f"{HOLDERS}/wl-pointer-holder",
                      [str(args.width), str(args.height)])
-        caps = in_box("SWAYSOCK=$(ls -t $XDG_RUNTIME_DIR/sway-ipc.*.sock | head -1) "
-                      "swaymsg -t get_seats -r").stdout
-        if '"capabilities": 0' in caps or '"keyboards": 0' in caps:
-            sys.exit("FAIL: the seat has no devices; every reading below would be "
+        caps = comp.seat_capabilities()
+        if caps & 3 != 3:
+            sys.exit("FAIL: the seat lacks a keyboard or a pointer; every reading below would be "
                      "taken with Cordial's own input paths switched off")
 
-        env = dict(os.environ)
-        env.update(WAYLAND_DISPLAY=display, GDK_BACKEND="wayland",
-                   CORDIAL_DEV_CONTROL="1", CORDIAL_TRACE_MOUSE="1")
+        # What a client started from sway sees. The surface to lock on is chosen by
+        # desktop, and this process may be running under another one.
+        env = comp.env({"GDK_BACKEND": "wayland",
+                        "SWAYSOCK": f"{comp.runtime_dir}/sway.sock",
+                        "XDG_CURRENT_DESKTOP": "", "XDG_SESSION_DESKTOP": "",
+                        "CORDIAL_DEV_CONTROL": "1",
+                        "CORDIAL_LOG": "info,engine=debug,input::mouse=trace"})
         log = open(log_path, "w")
         client = subprocess.Popen(
             [binary, "--lib-dir", lib, "--apk", apk, "--host-libc",
@@ -265,8 +236,8 @@ def main():
         print(f"== app ready: {ready}")
         time.sleep(10)
 
-        dev = Devctl(os.path.expanduser(
-            f"~/.local/share/cordial/profiles/{args.profile}/devctl.sock"))
+        data = env.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+        dev = Devctl(f"{data}/cordial/profiles/{args.profile}/devctl.sock")
         print(f"== {dev.send('info')}")
         run_cases(case, dev, kbd, ptr, args)
     finally:
@@ -279,8 +250,8 @@ def main():
                 client.wait(timeout=15)
             except Exception:
                 client.kill()
-        if sway and not args.keep:
-            in_box(f"kill {sway}")
+        if comp and not args.keep:
+            comp.stop()
 
     bad = case.failed()
     print()
@@ -298,12 +269,7 @@ def centre(ptr, args):
 
 
 def run_cases(case, dev, kbd, ptr, args):
-    # **`requested`, not `confirmed`, and the distinction is the whole test.**
-    # Cordial decides whether to ask for the lock; the compositor decides
-    # whether to grant it, and a headless nested sway grants nothing -- it
-    # never sends `locked` for any request, which the protocol allows and gives
-    # it no way to say. A first version of this file asserted on the granted
-    # state and reported four failures that were all sway declining. Every
+    # `requested` is Cordial's decision and `confirmed` the compositor's. Every
     # decision this file exists to test lands in `requested`.
     print("\n-- the pointer is free before anything touches it")
     centre(ptr, args)
@@ -324,6 +290,7 @@ def run_cases(case, dev, kbd, ptr, args):
     ptr.cmd("down right")
     during = dev.lock()
     case.check("requested during a right drag", during.get("requested"), "true")
+    case.check("and the compositor grants it", during.get("confirmed"), "true")
     case.check("the secondary button is what is down",
                str(int(during.get("buttons", "0")) & BUTTON_SECONDARY), str(BUTTON_SECONDARY))
     ptr.cmd("up right")
@@ -338,11 +305,8 @@ def run_cases(case, dev, kbd, ptr, args):
     time.sleep(0.5)
     case.check("the engine's request is honoured", dev.lock().get("requested"), "true")
 
-    # **Escape is no longer special.** It used to set a suppression latch here
-    # and this block asserted the toggle. Cordial does not second-guess the
-    # lock while the window has focus any more -- the compositor owns the way
-    # out (Super, an overview) and the protocol requires it to have one. With
-    # the engine's answer pinned true by the seam, Escape must change nothing.
+    # Escape is not special: the compositor owns the way out of a lock, so with the engine's answer
+    # pinned true Escape must change nothing.
     kbd.cmd("key Escape")
     time.sleep(0.5)
     case.check("Escape does not override a focused engine request",

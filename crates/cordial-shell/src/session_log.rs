@@ -1,45 +1,37 @@
-//! What the launcher remembers about this session, for the log export.
+//! What the launcher remembers about this session, for the log export: one file
+//! per session under `$XDG_STATE_HOME/cordial/logs/` ([`logs_dir`]) with
+//! everything printed, client runs included, and two rings in memory for
+//! [`crate::log_export`] (the last run's tail, also read by the crash page, and
+//! the last health lines).
 //!
-//! **The launcher never kept a log.** Everything it says goes to its own stdout
-//! and stderr, which on a desktop launch is the journal and under Flatpak is
-//! nowhere a user knows to look, and the client's output survives only as the
-//! last 200 lines on the crash page. A bug report that needs "what did it
-//! print" therefore asked the reporter to relaunch from a terminal and paste
-//! what scrolled past -- which is the step that issue threads here keep
-//! stalling on.
+//! Lines are stamped and redacted before they reach the disk
+//! ([`crate::log_export::Redactor::redact_line`]), since the file will be
+//! attached to an issue unread. The rings stay raw until export.
 //!
-//! So the launcher now keeps three small rings in memory, and the Report a
-//! Problem screen can write them out (see [`crate::log_export`]):
-//!
-//! - everything the launcher itself printed, by teeing its stdout and stderr
-//!   (the client's output is echoed to the launcher's stdout, so this holds
-//!   that too, further back than the crash page's 200 lines);
-//! - the most recent client run's output tail, the very buffer the crash page
-//!   reads;
-//! - the last few `[cordial] health:` lines, which the client prints every
-//!   thirty seconds and which scroll out of both of the above in a long game.
-//!
-//! Nothing here is written to disk. Raw lines are held; redaction happens at
-//! export, over every source together, so a user id first seen in one file is
-//! the same placeholder in all of them.
-//!
-//! ## The tee, and what it changes
-//!
-//! Capturing `eprintln!` means standing between the process and its stderr,
-//! because there is no logging layer in the shell to hook. [`install`] points
-//! fd 1 and fd 2 at pipes and forwards every byte to the original descriptors
-//! from a thread. The cost is that the two streams are no longer terminals as
-//! far as `isatty` can tell, so GLib stops colouring its warnings. Everything
-//! still arrives where it did. `CORDIAL_NO_LOG_CAPTURE=1` skips the whole
-//! thing, which is the control for "did the tee change this".
+//! [`install`] points fd 1 and 2 at pipes and forwards every byte unchanged to
+//! the originals, so neither is a terminal to `isatty` any more.
+//! `CORDIAL_NO_LOG_CAPTURE=1` skips it all.
 
 use std::collections::VecDeque;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-/// Lines of the launcher's own output kept. Roughly a long session's
-/// narration; the client's health line alone is two a minute.
-const LAUNCHER_LINES: usize = 3000;
+/// Session files always kept. Older ones go once past [`KEPT_FOR`] or
+/// [`KEPT_BYTES`]; by count alone, ten retries of a failing client deleted the
+/// session somebody wanted to report.
+const KEPT_SESSIONS: usize = 10;
+const KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const KEPT_BYTES: u64 = 200 * 1024 * 1024;
+/// Past this a session file rolls to `.log.1`, so a runaway print keeps the
+/// end, where a crash is; the beginning, with versions and graphics card, goes
+/// to `.log.start` once.
+const ROLL_BYTES: u64 = 16 * 1024 * 1024;
+/// A line printed over and over is written once, then counted, and the count is
+/// written this often while it goes on.
+const REPEAT_EVERY: Duration = Duration::from_secs(10);
 /// Health lines kept, newest last.
 const HEALTH_LINES: usize = 40;
 /// A line longer than this is cut. A runaway line must not be what fills the
@@ -50,21 +42,200 @@ const MAX_LINE: usize = 4096;
 pub type Tail = Arc<Mutex<VecDeque<String>>>;
 
 struct State {
-    launcher: Mutex<VecDeque<String>>,
+    /// `None` until the first line, and again for good after a write fails.
+    file: Mutex<Option<SessionFile>>,
+    /// Whether the file has been tried, so a failure is not retried per line.
+    opened: OnceLock<()>,
     health: Mutex<VecDeque<String>>,
     last_client: Mutex<Option<(Tail, String)>>,
+}
+
+struct SessionFile {
+    path: PathBuf,
+    file: std::fs::File,
+    written: u64,
+    repeat: Repeat,
+}
+
+impl SessionFile {
+    /// Write `text`, first moving the file aside if that would take it past
+    /// `most` bytes.
+    fn append(&mut self, text: &str, most: u64) -> std::io::Result<()> {
+        if self.written + text.len() as u64 > most {
+            let _ = keep_start(&self.path);
+            std::fs::rename(&self.path, self.path.with_extension("log.1"))?;
+            self.file = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&self.path)?;
+            self.written = 0;
+        }
+        self.file.write_all(text.as_bytes())?;
+        self.written += text.len() as u64;
+        Ok(())
+    }
+}
+
+/// Collapses a line that repeats back to back, so that a warning logged every
+/// frame cannot push the rest of the session out of the file.
+///
+// ponytail: compares with the one line before. Two warnings that alternate are
+// both written; keep a few recent lines here if a log ever shows that.
+struct Repeat {
+    last: String,
+    count: u64,
+    since: Instant,
+}
+
+impl Repeat {
+    fn new() -> Repeat {
+        Repeat { last: String::new(), count: 0, since: Instant::now() }
+    }
+
+    /// What to write for `text`, a finished `<stamp> <rest>` line. Empty while
+    /// a repeat is only being counted.
+    fn write(&mut self, text: &str, now: Instant) -> String {
+        let (when, what) = text.split_once(' ').unwrap_or(("", text));
+        if what == self.last {
+            self.count += 1;
+            return if now.duration_since(self.since) < REPEAT_EVERY { String::new() } else { self.counted(when, now) };
+        }
+        let mut out = self.counted(when, now);
+        self.last = what.to_string();
+        out.push_str(text);
+        out
+    }
+
+    /// The repeats so far as one line, or nothing. A single one is written out,
+    /// being no longer than the sentence about it.
+    fn counted(&mut self, when: &str, now: Instant) -> String {
+        self.since = now;
+        match std::mem::take(&mut self.count) {
+            0 => String::new(),
+            1 => format!("{when} {}", self.last),
+            n => format!("{when} (the line above, {n} more times)\n"),
+        }
+    }
 }
 
 fn state() -> &'static State {
     static STATE: OnceLock<State> = OnceLock::new();
     STATE.get_or_init(|| State {
-        launcher: Mutex::new(VecDeque::new()),
+        file: Mutex::new(None),
+        opened: OnceLock::new(),
         health: Mutex::new(VecDeque::new()),
         last_client: Mutex::new(None),
     })
 }
 
-fn push(ring: &Mutex<VecDeque<String>>, cap: usize, line: &str) {
+/// `$XDG_STATE_HOME/cordial/logs`, or `~/.local/state/cordial/logs`. Under
+/// Flatpak `XDG_STATE_HOME` is the app's own `~/.var/app/<id>/.local/state`.
+pub fn logs_dir() -> Option<PathBuf> {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+    Some(state.join("cordial/logs"))
+}
+
+/// The session files in `dir`, newest first. Names carry a basic-format ISO
+/// 8601 stamp, so name order is time order.
+pub fn session_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut files: Vec<PathBuf> = read
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("cordial-") && n.ends_with(".log"))
+        })
+        .collect();
+    files.sort_by(|a, b| b.cmp(a));
+    files
+}
+
+/// Delete the sessions past the newest `keep` that are also older than `age`
+/// or past `bytes` in total, with the files a long one left beside it.
+fn prune(dir: &std::path::Path, keep: usize, age: Duration, bytes: u64) {
+    let mut total = 0;
+    for (n, log) in session_files(dir).into_iter().enumerate() {
+        let beside = ["log.start", "log.1", "log.due"].map(|name| log.with_extension(name));
+        let files = beside.into_iter().chain([log.clone()]);
+        total += files.clone().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum::<u64>();
+        let modified = log.metadata().and_then(|m| m.modified()).ok();
+        let old = modified.and_then(|t| t.elapsed().ok()).is_some_and(|e| e > age);
+        if n >= keep && (old || total > bytes) {
+            for file in files {
+                let _ = std::fs::remove_file(file);
+            }
+        }
+    }
+}
+
+/// Copy the beginning of a session file about to be rolled, once.
+fn keep_start(log: &std::path::Path) -> std::io::Result<()> {
+    let to = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(log.with_extension("log.start"));
+    std::io::copy(&mut std::fs::File::open(log)?.take(crate::log_export::START_BYTES), &mut to?).map(|_| ())
+}
+
+fn open_session_file() -> std::io::Result<SessionFile> {
+    let dir = logs_dir().ok_or_else(|| std::io::Error::other("neither XDG_STATE_HOME nor HOME is set"))?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    prune(&dir, KEPT_SESSIONS - 1, KEPT_FOR, KEPT_BYTES);
+    let name = gtk4::glib::DateTime::now_local()
+        .and_then(|d| d.format("cordial-%Y%m%dT%H%M%S.log"))
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let path = dir.join(name.as_str());
+    let file = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?;
+    let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+    Ok(SessionFile { path, file, written, repeat: Repeat::new() })
+}
+
+pub use crate::logging::{already_stamped, stamp};
+
+fn redactor() -> &'static crate::log_export::Redactor {
+    static REDACTOR: OnceLock<crate::log_export::Redactor> = OnceLock::new();
+    REDACTOR.get_or_init(|| crate::log_export::Redactor::new(crate::log_export::Identity::here()))
+}
+
+/// One line as the session file holds it: cut, stamped, redacted, with its
+/// newline. The stamp is split off before redacting, because a session line
+/// is replaced whole by a marker and would otherwise lose its time.
+fn file_line(line: &str, redactor: &crate::log_export::Redactor) -> String {
+    let line = cut_line(line);
+    let (when, what) = match line.split_once(' ') {
+        Some((when, what)) if already_stamped(&line) => (when.to_string(), what),
+        _ => (stamp(), line.as_str()),
+    };
+    format!("{when} {}\n", redactor.redact_line(what))
+}
+
+/// The session file, opened on first use.
+fn opened() -> std::sync::MutexGuard<'static, Option<SessionFile>> {
+    let st = state();
+    let mut guard = st.file.lock().unwrap_or_else(|e| e.into_inner());
+    st.opened.get_or_init(|| *guard = open_session_file().ok());
+    guard
+}
+
+/// Where this session is being written, or `None` if it is not.
+pub fn current_file() -> Option<PathBuf> {
+    if std::env::var_os("CORDIAL_NO_LOG_CAPTURE").is_some() {
+        return None;
+    }
+    opened().as_ref().map(|session| session.path.clone())
+}
+
+/// Append one line to the session file, stamped and redacted. Silent on
+/// failure: this runs on the thread that forwards stderr, so a complaint
+/// printed from here would come straight back through it.
+fn write_line(line: &str) {
+    let mut guard = opened();
+    let Some(session) = guard.as_mut() else { return };
+    let text = session.repeat.write(&file_line(line, redactor()), Instant::now());
+    if session.append(&text, ROLL_BYTES).is_err() {
+        *guard = None;
+    }
+}
+
+/// `line`, cut to [`MAX_LINE`] with a marker if it is longer.
+fn cut_line(line: &str) -> String {
     let mut line = line.to_string();
     if line.len() > MAX_LINE {
         let mut cut = MAX_LINE;
@@ -74,6 +245,11 @@ fn push(ring: &Mutex<VecDeque<String>>, cap: usize, line: &str) {
         line.truncate(cut);
         line.push_str(" ...(line cut)");
     }
+    line
+}
+
+fn push(ring: &Mutex<VecDeque<String>>, cap: usize, line: &str) {
+    let line = cut_line(line);
     let mut ring = ring.lock().unwrap_or_else(|e| e.into_inner());
     if ring.len() == cap {
         ring.pop_front();
@@ -83,7 +259,7 @@ fn push(ring: &Mutex<VecDeque<String>>, cap: usize, line: &str) {
 
 /// Record one line the launcher printed.
 pub fn launcher_line(line: &str) {
-    push(&state().launcher, LAUNCHER_LINES, line);
+    write_line(line);
 }
 
 /// Record one `[cordial] health:` line from a client, if it is one.
@@ -98,11 +274,6 @@ pub fn health_line(line: &str) {
 /// reachable from here: the export is about the most recent run.
 pub fn set_last_client(tail: Tail, command_line: &str) {
     *state().last_client.lock().unwrap_or_else(|e| e.into_inner()) = Some((tail, command_line.to_string()));
-}
-
-/// Everything the launcher printed this session, oldest first.
-pub fn launcher_lines() -> Vec<String> {
-    state().launcher.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
 }
 
 /// The last health lines, oldest first.
@@ -168,14 +339,14 @@ fn tee(fd: i32) -> std::io::Result<()> {
     }
 }
 
-/// Read `reader` to EOF, writing each chunk to `out` and recording complete
-/// lines. **Keeps draining if `out` has gone**: a reader that stopped on a
-/// write error would fill the pipe and block the launcher's next `println!`,
-/// which is a much worse failure than losing the terminal.
+/// Read `reader` to EOF, writing to `out` and recording lines. Keeps draining
+/// if `out` is gone, or the pipe fills and the launcher's next `println!`
+/// blocks.
 fn forward(reader: i32, out: i32) {
     use std::os::fd::FromRawFd;
     // SAFETY: both descriptors were created by `tee` and are owned here.
     let mut input = unsafe { std::fs::File::from_raw_fd(reader) };
+    // SAFETY: as above.
     let mut output = unsafe { std::fs::File::from_raw_fd(out) };
     let mut buf = [0u8; 8192];
     let mut pending: Vec<u8> = Vec::new();
@@ -222,6 +393,90 @@ mod tests {
         push(&ring, 3, &"x".repeat(MAX_LINE * 2));
         let last = ring.lock().unwrap().back().cloned().unwrap();
         assert!(last.len() < MAX_LINE + 32 && last.ends_with("(line cut)"), "{}", last.len());
+    }
+
+    #[test]
+    fn a_redacted_line_keeps_its_stamp_and_an_unstamped_one_gets_one() {
+        let r = crate::log_export::Redactor::default();
+        let session = file_line("2026-12-21T13:38:53.801-05:00   [cookies] periodic: saved 4 domain(s)", &r);
+        assert!(session.starts_with("2026-12-21T13:38:53.801-05:00 ") && !session.contains("periodic"), "{session}");
+        let bare = file_line("  shell: starting", &r);
+        assert!(already_stamped(&bare) && bare.ends_with("   shell: starting\n"), "{bare:?}");
+    }
+
+    #[test]
+    fn pruning_keeps_the_newest_sessions_and_their_rollovers() {
+        let dir = std::env::temp_dir().join(format!("cordial-session-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for stamp in ["20261201T000000", "20261202T000000", "20261203T000000"] {
+            std::fs::write(dir.join(format!("cordial-{stamp}.log")), "x").unwrap();
+            std::fs::write(dir.join(format!("cordial-{stamp}.log.1")), "x").unwrap();
+        }
+        std::fs::write(dir.join("unrelated.log"), "x").unwrap();
+        // Young and small: more than `keep` survive.
+        prune(&dir, 2, Duration::from_secs(3600), 100);
+        assert_eq!(session_files(&dir).len(), 3);
+        // Six bytes in all, so the third is past a four-byte limit.
+        prune(&dir, 2, Duration::from_secs(3600), 4);
+        let mut left: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        left.sort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            left,
+            [
+                "cordial-20261202T000000.log",
+                "cordial-20261202T000000.log.1",
+                "cordial-20261203T000000.log",
+                "cordial-20261203T000000.log.1",
+                "unrelated.log"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_session_keeps_its_beginning_and_its_end() {
+        let dir = std::env::temp_dir().join(format!("cordial-session-roll-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cordial-20261222T000000.log");
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+        let mut session = SessionFile { path: path.clone(), file, written: 0, repeat: Repeat::new() };
+        // Rolls three times, so `.log.start` has two chances to be overwritten.
+        let most = 3 * 1024 * 1024;
+        let lines = 3 * most / 100 + 1000;
+        let line = |n: u64| format!("line {n:<94}");
+        for n in 0..lines {
+            session.append(&(line(n) + "\n"), most).unwrap();
+        }
+        let size = |ext: &str| std::fs::metadata(path.with_extension(ext)).unwrap().len();
+        let (start, rolled, now) = (size("log.start"), size("log.1"), size("log"));
+        let saved = crate::log_export::read_session(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(start, crate::log_export::START_BYTES);
+        assert!(rolled <= most && rolled > most - 100 && now < most, "{rolled} {now}");
+        assert_eq!(saved.lines().next().unwrap(), line(0));
+        assert_eq!(saved.lines().last().unwrap(), line(lines - 1));
+        // The end reaches back past the last roll into `.log.1`.
+        let (_, tail) = saved.split_once("(the middle of this log was left out)\n").unwrap();
+        assert!(tail.len() as u64 > now && tail.lines().count() > 20_000, "{}", tail.len());
+    }
+
+    #[test]
+    fn a_line_repeated_every_frame_is_counted() {
+        let mut r = Repeat::new();
+        let t = Instant::now();
+        assert_eq!(r.write("1 a\n", t), "1 a\n");
+        assert_eq!(r.write("2 a\n", t), "");
+        assert_eq!(r.write("3 b\n", t), "3 a\n3 b\n", "one repeat is written out");
+        for _ in 0..5 {
+            assert_eq!(r.write("4 b\n", t), "");
+        }
+        assert_eq!(r.write("5 c\n", t), "5 (the line above, 5 more times)\n5 c\n");
+        // One that never stops still shows up while it goes on.
+        assert_eq!(r.write("6 c\n", t), "");
+        assert_eq!(r.write("7 c\n", t + REPEAT_EVERY), "7 (the line above, 2 more times)\n");
+        assert_eq!(r.write("8 d\n", t + REPEAT_EVERY), "8 d\n");
     }
 
     #[test]

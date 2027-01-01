@@ -1,26 +1,21 @@
-//! `pthread_key_*` as bionic implements them, with `pthread_getspecific`
-//! and `pthread_setspecific` run as guest code.
+//! `pthread_key_*` as bionic implements them, with `pthread_getspecific` and
+//! `pthread_setspecific` run as guest code.
 //!
 //! In game the engine calls `pthread_getspecific` about five million times a
-//! second -- its `thread_local`s go through emutls, which has no other way to
-//! find a thread's block -- and as a stub each call cost a translator exit,
-//! a host dispatch and a glibc call (M7, docs/vr/dynarmic-design.md §9.8).
-//! bionic's own implementation is a table lookup through TPIDR_EL0, so this
-//! is that lookup, in arm64, in Cordial's stub page: no SVC, and nothing the
-//! engine executes is changed.
+//! second (its `thread_local`s go through emutls), too often to pay a translator
+//! exit each time. So it is bionic's table lookup through TPIDR_EL0, in arm64,
+//! in the stub page (`docs/vr/dynarmic-design.md` §9.8). Nothing the engine
+//! executes is changed.
 //!
-//! The data structures are bionic's (`libc/bionic/pthread_key.cpp`): a
-//! process-wide map of `{seq, destructor}` per key, where bit 0 of `seq` says
-//! the key is in use and every create or delete advances it; and per thread,
-//! `{seq, data}` per key, where a value counts only while its `seq` matches
-//! the map's. So a deleted and re-created key reads as null in every thread
-//! without anyone visiting them. Keys are bionic's too, index | 1 << 31, and
-//! there are `PTHREAD_KEYS_MAX` of them. The per-thread table sits in the
-//! guest thread's TLS block, after bionic's slots, at `KEY_DATA_WORD`.
+//! The data is bionic's (`libc/bionic/pthread_key.cpp`): a process-wide map of
+//! `{seq, destructor}` per key, where bit 0 of `seq` means in use and every
+//! create or delete advances it, and per thread `{seq, data}`, where a value
+//! counts only while its `seq` matches. So a deleted and re-created key reads as
+//! null everywhere without visiting any thread. Keys are index | 1 << 31, and
+//! the per-thread table sits in the guest TLS block at `KEY_DATA_WORD`.
 //!
-//! Destructors run at guest thread exit, `key_clean_all`, as bionic's
-//! `pthread_key_clean_all` runs them: up to four rounds, each value cleared
-//! before its destructor is called.
+//! At guest thread exit `key_clean_all` runs destructors as bionic does: up to
+//! four rounds, each value cleared before its destructor is called.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -67,9 +62,8 @@ const DESTRUCTOR_ROUNDS: usize = 4;
 /// 3:  .quad key_map
 /// ```
 const GETSPECIFIC: [u32; 20] = [
-    0x52010009, 0x7102013f, 0x540001c2, 0x580001eb, 0x8b09116b, 0xf940016c, 0xd53bd04a, 0x9102014a,
-    0x8b09114a, 0x360000cc, 0xf940014d, 0xeb0d019f, 0x54000061, 0xf9400540, 0xd65f03c0, 0xf900055f,
-    0xd2800000, 0xd65f03c0, 0, 0,
+    0x52010009, 0x7102013f, 0x540001c2, 0x580001eb, 0x8b09116b, 0xf940016c, 0xd53bd04a, 0x9102014a, 0x8b09114a,
+    0x360000cc, 0xf940014d, 0xeb0d019f, 0x54000061, 0xf9400540, 0xd65f03c0, 0xf900055f, 0xd2800000, 0xd65f03c0, 0, 0,
 ];
 const GETSPECIFIC_LITERAL: usize = 18;
 
@@ -95,8 +89,8 @@ const GETSPECIFIC_LITERAL: usize = 18;
 /// 3:  .quad key_map
 /// ```
 const SETSPECIFIC: [u32; 18] = [
-    0x52010009, 0x7102013f, 0x54000162, 0x580001ab, 0x8b09116b, 0xf940016c, 0x360000ec, 0xd53bd04a,
-    0x9102014a, 0x8b09114a, 0xa900054c, 0x52800000, 0xd65f03c0, 0x528002c0, 0xd65f03c0, 0xd503201f, 0, 0,
+    0x52010009, 0x7102013f, 0x54000162, 0x580001ab, 0x8b09116b, 0xf940016c, 0x360000ec, 0xd53bd04a, 0x9102014a,
+    0x8b09114a, 0xa900054c, 0x52800000, 0xd65f03c0, 0x528002c0, 0xd65f03c0, 0xd503201f, 0, 0,
 ];
 const SETSPECIFIC_LITERAL: usize = 16;
 
@@ -131,8 +125,10 @@ impl Runtime {
     /// any import.
     pub fn key_functions(&self) -> (u64, u64) {
         let m = self.keys.addr();
-        (self.register_code("pthread_getspecific", &with_literal(GETSPECIFIC, GETSPECIFIC_LITERAL, m)),
-         self.register_code("pthread_setspecific", &with_literal(SETSPECIFIC, SETSPECIFIC_LITERAL, m)))
+        (
+            self.register_code("pthread_getspecific", &with_literal(GETSPECIFIC, GETSPECIFIC_LITERAL, m)),
+            self.register_code("pthread_setspecific", &with_literal(SETSPECIFIC, SETSPECIFIC_LITERAL, m)),
+        )
     }
 
     /// `pthread_key_create`: the key, or EAGAIN once all `KEYS` are in use.
@@ -180,7 +176,11 @@ impl Runtime {
             let (s, d) = unsafe {
                 (tls.add(KEY_DATA_WORD + 2 * i).read_volatile(), tls.add(KEY_DATA_WORD + 2 * i + 1).read_volatile())
             };
-            if seq & 1 == 1 && s == seq { d } else { 0 }
+            if seq & 1 == 1 && s == seq {
+                d
+            } else {
+                0
+            }
         })
     }
 }
@@ -199,7 +199,11 @@ pub fn key_clean_all(rt: &Arc<Runtime>) -> Result<(), Fault> {
             let data = with_thread_tls(rt, |tls| unsafe {
                 let s = tls.add(KEY_DATA_WORD + 2 * i);
                 let d = s.add(1);
-                (s.read_volatile() == seq).then(|| d.read_volatile()).unwrap_or(0)
+                if s.read_volatile() == seq {
+                    d.read_volatile()
+                } else {
+                    0
+                }
             });
             if data.unwrap_or(0) == 0 {
                 continue;

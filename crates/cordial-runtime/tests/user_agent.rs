@@ -1,21 +1,12 @@
-//! What the engine tells Roblox's servers about itself, held to the capture of
-//! the real client (#2).
+//! The engine's User-Agent and base URL, held to the shape of the real client's
+//! in `docs/traces/waydroid-roblox-startup.log.gz` (#2): field order, separators
+//! and doubled spaces must match, while machine values and Cordial's device name
+//! differ.
 //!
-//! `docs/traces/waydroid-roblox-startup.log.gz` is the same APK on real Android
-//! and carries the `User-Agent` and `BaseUrl` the real client's `AppManager`
-//! logged. The User-Agent string here used to be an invented literal that
-//! appears nowhere in the engine; nothing but a reader's memory of the capture
-//! stood between it and drifting again, and the base URL lost its trailing
-//! slash the same way. This compares the shape, not the values: memory,
-//! resolution, density, API level and version are this machine's, the device
-//! name stays Cordial's own, and everything else -- field order, separators,
-//! the doubled spaces around the product tokens -- has to be the client's.
-//!
-//! **One test, and the environment is set before anything reads it.**
-//! `device_identity()` caches into a static on first use, so a second test in
-//! this binary would get whichever answer the first one left. The
-//! `android-tablet` profile is the one shaped like the capture; the default
-//! profile is deliberately a Windows PC and is not held to it.
+//! **One test, with the environment set first**: `device_identity()` caches on
+//! first use. Only the `android-tablet` profile is held to the capture.
+
+#![allow(unsafe_code)] // Tests set the environment, see ADR-036.
 
 use cordial_runtime::webview::{base_url, user_agent};
 use std::process::Command;
@@ -76,10 +67,12 @@ fn shape(ua: &str) -> String {
 
 #[test]
 fn the_android_tablet_user_agent_has_the_real_clients_shape() {
-    std::env::set_var("CORDIAL_DEVICE_PROFILE", "android-tablet");
+    // SAFETY: test only, see ADR-036.
+    unsafe { std::env::set_var("CORDIAL_DEVICE_PROFILE", "android-tablet") };
     // Four parts in the engine's build, three in the client's own token: the
     // capture's 2.732.1043 comes from engine 2.732.0.1043.
-    std::env::set_var("CORDIAL_ENGINE_VERSION", "2.732.0.1043");
+    // SAFETY: test only, see ADR-036.
+    unsafe { std::env::set_var("CORDIAL_ENGINE_VERSION", "2.732.0.1043") };
 
     let ours = user_agent().expect("the native side answers");
     let theirs = captured_user_agent();

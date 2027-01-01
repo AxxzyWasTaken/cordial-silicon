@@ -1,0 +1,30 @@
+[package]
+name = "cordial-rosemary"
+description = "Cordial (rosemary): a runtime that plays Roblox's macOS client through Rosemary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "cordial-rosemary"
+path = "src/main.rs"
+
+[dependencies]
+# `play_history`, the file the launcher reads, and `profile::rosemary_processes`.
+cordial-host-core = { path = "../cordial-host-core" }
+cordial-protocol = { path = "../cordial-protocol" }
+cordial-protocol-runtime = { path = "../cordial-protocol-runtime" }
+cordial-autostart = { path = "../cordial-autostart" }
+cordial-log = { path = "../cordial-log" }
+serde_json = "1"
+signal-hook = { version = "0.3", default-features = false }
+tracing = "0.1"
+
+[dev-dependencies]
+# Only so a test can check the managed layout against the code that writes it.
+cordial-update = { path = "../cordial-update" }
+cordial-protocol = { path = "../cordial-protocol", features = ["conformance"] }

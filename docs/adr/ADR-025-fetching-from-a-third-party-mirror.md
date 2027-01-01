@@ -2,7 +2,7 @@
 
 **Status:** accepted
 **Amended by:** [ADR-054](ADR-054-cordial-owns-its-roblox-builds.md) (launches resolve from the store; Sober is an import; 2026-10-04)
-**Extends:** [ADR-015](ADR-015-cordial-may-fetch-the-roblox-build.md)
+**Extends:** [ADR-015](ADR-015-fetching-the-roblox-build.md)
 **Related:** [ADR-012](ADR-012-profiles-and-instances.md), [ADR-016](ADR-016-per-profile-network-egress.md)
 
 ## Decision
@@ -22,8 +22,8 @@ on the way through.
 ## Why ADR-015 was not enough
 
 ADR-015 permits fetching "from Roblox's own distribution". The investigation
-recorded in `crates/cordial-update/src/download.rs` established, on 2026-08-03
-and at length, that **there is no such distribution for the Android build**.
+recorded in [ADR-015](ADR-015-fetching-the-roblox-build.md) established, on
+2026-08-03 and at length, that **there is no such distribution for the Android build**.
 Roblox's deployment CDN carries the desktop clients only — 7210 deployment
 records with not one occurrence of `android` or `apk`; the Android prefix
 answers 403; `client-version` answers 500 for `AndroidApp`; and Roblox's own
@@ -58,9 +58,9 @@ each is met:
 - **The signing block is verified, not merely present.** Parsing the block and
   reading a certificate out of it proves nothing on its own: an attacker
   supplying the archive also supplies the block. The signature over the signed
-  data must be checked with the signer's key, and the content digest recomputed
-  over the archive and compared. A verifier that skips either step is a
-  decoration.
+  data must be checked with the signer's key, that key must be the one in the
+  certificate, and the content digest recomputed over the archive and compared.
+  A verifier that skips any of these is a decoration.
 - **The certificate is pinned by digest**, and the pinned values live in a file
   a person can read and audit rather than a constant nobody looks at.
 - **A v1-only archive is refused.** v1 signatures cover entries rather than the
@@ -158,6 +158,15 @@ second was not observed on this machine, and a digest in that file is a key
 Cordial accepts builds from forever. Taking one from a report rather than from
 an archive somebody verified is the wrong way to spend that, so it is not there.
 Adding it is a one-line change for whoever does observe it.
+
+**Roblox signs with a 1104-bit RSA key.** The signature in the shipping APK is
+140 bytes and its SubjectPublicKeyInfo 162. `ring`'s ordinary
+`RSA_PKCS1_2048_8192_SHA256` refuses anything under 2048 bits, so the first
+verifier rejected the genuine archive with "the signature does not match",
+which reads as a tampered download. It uses
+`RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY`. The signature check is
+therefore only as strong as Roblox's key, and the certificate pin carries the
+weight.
 
 ### One thing the ADR did not anticipate
 

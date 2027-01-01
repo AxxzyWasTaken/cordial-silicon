@@ -8,6 +8,11 @@ set -e
 
 case "$1" in
     configure)
+        # AppArmor also loads it at boot. Nothing here fails the install: Cordial runs
+        # without it, and says so where a web page then cannot open (ADR-108).
+        if [ -f /etc/apparmor.d/cordial ] && aa-enabled --quiet 2>/dev/null; then
+            apparmor_parser -r -T -W /etc/apparmor.d/cordial || true
+        fi
         cat <<'MSG'
 
 Cordial ships no Roblox build. On first run it offers to fetch one, and
@@ -16,7 +21,7 @@ installs it only if Roblox's own signing certificate signed it.
 Roblox publishes no Android binary of its own -- its endpoint answers
 supportsAndroidBinaries: false -- so the build comes from a third-party
 mirror, and Cordial keeps its own copy of it. If you would rather use Sober's
-build, or an APK you already have, Settings > Roblox can copy either in. Cordial
+build, or an APK you already have, Settings > Version can copy either in. Cordial
 does not follow Sober's updates after that.
 
 Start it by typing `cordial`, or from your application list. `cordial-run`

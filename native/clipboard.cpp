@@ -1,68 +1,19 @@
-// Copy out of Roblox, and the message the engine sends to ask for it.
+// Copy out of Roblox, and the message-bus subscription it arrives on.
 //
 // **The engine does not ask for `android.content.ClipboardManager`.**
-// `docs/analysis/framework-classes.txt` lists `ClipboardManager`, `ClipData`,
-// `ClipData$Item` and `ClipDescription`, and that is what made this look like a
-// framework class to implement. It is not one, for the same reason
-// `docs/analysis/webview-surface.md` §1 gives about `WebView`: that file is the
-// dex's referenced-type table, so it says Roblox's *Java* code uses those
-// classes, not that `libroblox.so` reaches for them. Cordial does not run
-// Roblox's Java code — it stands in for it.
+// `setClipboardText` is a message-bus id
+// (`ExternalContentSharing.setClipboardText`), so the engine publishes and
+// Cordial has to subscribe, as with `cookies.cpp` and `deeplink.cpp`. Unlike the
+// `share*` ids it has no native getter, hence the spelled-out string.
 //
-// What the engine actually does was read out of the shipping build rather than
-// guessed:
+// Pasting *into* Roblox involves no JNI: see
+// `android::clipboard::paste_into_engine`.
 //
-//   * `readelf --dyn-syms` over `libroblox.so` exports no clipboard native at
-//     all. Nothing matching `clip` or `paste`, out of 508 `Java_*` exports.
-//   * The engine's string pool holds exactly one clipboard-shaped string,
-//     `setClipboardText`, alongside `ExternalContentSharing`, `shareText`,
-//     `shareUrl`, `shareImage` and `shareVideo`.
-//   * `tools/dex_method.py` finds no method called `setClipboardText` anywhere
-//     in the three dex files, but the dex *string* table holds
-//     `ExternalContentSharing.setClipboardText` next to `ClipboardManager`,
-//     `newPlainText`, `setPrimaryClip` and the error text
-//     "setClipboardText received null content value for clipboard."
+// **Nothing in this file prints a clipboard value**, only the message id and
+// byte count.
 //
-// A name that exists as a string on both sides and as a method on neither is a
-// message-bus message id. So this is the same shape as the cookie jar and the
-// deep link: the engine publishes, Roblox's Java subscribes, and Cordial has to
-// be the subscriber. `native/cookies.cpp` and `native/deeplink.cpp` set out the
-// same reasoning for their own surfaces.
-//
-// The four `share*` methods each have a native that hands out their message id
-// (`JNIExternalContentSharingProtocol.getShareTextId` and friends).
-// `setClipboardText` has no such getter, which is why the id is spelled out
-// here rather than asked for.
-//
-// The other direction — pasting *into* Roblox — has no engine-side ask at all,
-// and that is not an omission here. On Android a focused TextBox is edited by a
-// real `android.widget.EditText` laid over the GL surface (see
-// `CordialTextBoxInfo` in `android_classes.cpp`), so Android's own editor
-// handles the paste and the engine only ever sees the resulting text arrive
-// through `gametextinput`. Cordial's equivalent of that editor is
-// `android::input`, so the paste path is `android::clipboard::paste_into_engine`
-// and involves no JNI at all.
-//
-// **Nothing in this file prints a clipboard value.** The payload is a JSON
-// document that came from whatever the user copied inside an experience; it is
-// counted and handed on, never logged. The trace switch reports the message id
-// and a byte count. `crates/cordial-runtime/src/android/clipboard.rs` carries
-// the rest of that rule, and is the only place the text is looked at.
-//
-// This file also carries the message-bus *subscribe* machinery, and that part
-// is no longer clipboard-specific. It used to be: one `g_payload_sink`, one
-// `g_connection`, one `g_connection_ptr`, all module-level globals, because
-// clipboard was the only subscriber anybody had written. `docs/analysis/
-// webview-surface.md`'s "What is left, precisely" names the bug that shape
-// was about to cause: the web window needs its own subscription to
-// `openWindow`, and a second subscriber going through those same three
-// globals would not add a subscription, it would silently overwrite
-// clipboard's, exactly the way registering a class twice under this same
-// engine already did once. `cordial_messagebus_subscribe` below is keyed by
-// message id — a callback and a `Connection` per id, in a map, so clipboard's
-// subscription and any other module's live independently. Nothing about
-// clipboard's own behaviour changes; it is now one caller of a shared
-// mechanism rather than the owner of it.
+// `cordial_messagebus_subscribe` keeps a callback and a `Connection` per message
+// id, so one subscriber cannot overwrite another's.
 
 #include <jnivm.h>
 
@@ -76,7 +27,9 @@
 #include <vector>
 #include <unordered_map>
 
+#include "cordial_log.h"
 #include "permissions_transport.h"
+#include "to_jni.h"
 
 namespace cordial {
 
@@ -87,46 +40,26 @@ using jnivm::String;
 
 jnivm::ENV* process_env();
 
-template <class T>
-static auto to_jni(jnivm::ENV* env, const std::shared_ptr<T>& p) {
-    return jnivm::JNITypes<std::shared_ptr<T>>::ToJNIType(env, p);
-}
-
 namespace {
 
-/// One message id's subscription. The callback the engine holds a reference
-/// to, and the `Connection` `doSubscribeRaw` handed back, kept alive for the
-/// same reason clipboard's original single-slot globals kept theirs — the bus
-/// calls back into the callback from whichever thread published, long after
-/// the subscribing call returned, and `Connection.isConnected` needs the
-/// address inside the `Connection` for as long as anyone might ask about it.
+/// One message id's subscription: the callback the engine holds, and the
+/// `Connection` `doSubscribeRaw` returned. Both are kept alive because the bus
+/// calls back from whichever thread published, long after subscribing.
 struct Subscription {
     std::shared_ptr<Object> callback;
     std::shared_ptr<Object> connection;
     std::atomic<long long> connection_ptr{0};
 };
 
-/// One entry per message id ever passed to `cordial_messagebus_subscribe`.
-///
-/// A map rather than a single slot: see the file comment for the bug a single
-/// slot causes as soon as a second subscriber exists. Guarded by a mutex
-/// because subscribing is not obviously single-threaded from this file's own
-/// vantage point, even though in practice every subscribe call so far has
-/// come from the looper thread. The payload-delivery path (`run`, below)
-/// never touches this map or the mutex — a `Subscription` is heap-allocated
-/// once and its address is stable for the rest of the process, so a callback
-/// that already has its own `Subscription*` needs neither.
+/// One entry per message id subscribed. Guarded because subscribing is not
+/// obviously single-threaded; delivery (`run`, below) touches neither map nor
+/// mutex, since a `Subscription`'s address is stable for the process.
 std::mutex g_subscriptions_mutex;
 std::unordered_map<std::string, std::unique_ptr<Subscription>> g_subscriptions;
 
-/// The `Subscription` for `message_id`, creating an empty one on first ask.
-///
-/// Returns a reference into heap-allocated storage that outlives the lock,
-/// which is safe only because the value is a `unique_ptr`: `unordered_map`
-/// insertion can move other *slots* around on rehash, but never the object a
-/// `unique_ptr` in some slot points at, so the `Subscription&` returned here
-/// stays valid even after a later call inserts a different id and triggers a
-/// rehash.
+/// The `Subscription` for `message_id`, created on first ask. The reference
+/// outlives the lock safely because the value is a `unique_ptr`: a rehash never
+/// moves what it points at.
 Subscription& subscription_for(const std::string& message_id) {
     std::lock_guard<std::mutex> lock(g_subscriptions_mutex);
     auto& slot = g_subscriptions[message_id];
@@ -136,51 +69,33 @@ Subscription& subscription_for(const std::string& message_id) {
     return *slot;
 }
 
+// `CORDIAL_LOG=clipboard=trace`.
 bool trace() {
-    return getenv("CORDIAL_TRACE_CLIPBOARD") != nullptr;
+    return cordial_log_enabled(CORDIAL_LOG_TRACE, "clipboard");
 }
 
 } // namespace
 
-/// `com.roblox.universalapp.messagebus.RawCallback`
+/// `com.roblox.universalapp.messagebus.RawCallback`, what the bus calls back
+/// through. `(Ljava/lang/String;)V` comes from `MessageBus$a`; a wrong
+/// descriptor fails silently, the jnivm log saying `Constructed Unresolved
+/// symbol ... Method=\`run\``.
 ///
-/// The interface the bus calls back through, and the reason this is a hook
-/// rather than something libjnivm can answer by itself. Its `run` has no
-/// method id anywhere in the dex — Roblox's Java never calls it, only the
-/// engine does, over JNI — so the descriptor `(Ljava/lang/String;)V` comes from
-/// `MessageBus$a`, the adapter that wraps a JSON `Callback` into a
-/// `RawCallback` and whose own `run` is declared exactly that way.
-///
-/// If the descriptor is wrong the failure is silent in the usual way: the hook
-/// registers, the engine's `GetMethodID` misses it, and the jnivm log says
-/// `Constructed Unresolved symbol ... Method=\`run\``. That line is the test.
-///
-/// One instance of this class exists per subscription, not per class — that
-/// is what makes the map above unnecessary on the delivery path. `sink` and
-/// `message_id` are set once, on the instance `cordial_messagebus_subscribe`
-/// creates, before that instance is ever handed to `doSubscribeRaw`; `run` is
-/// hooked once for the class and reads them back off whichever instance the
-/// bus calls it on, which is `self` below because
-/// `HookInstanceFunction` binds `self` to the receiver for a static method
-/// whose second parameter (after `ENV*`) is `Object*` — `MessageBusConnection`
-/// relies on the same binding for its own `<init>`.
+/// One instance per subscription, with `sink` and `message_id` set before it
+/// reaches `doSubscribeRaw`.
 class MessageBusRawCallback : public Object {
 public:
     void (*sink)(const char*) = nullptr;
     std::string message_id;
 
-    /// `run(Ljava/lang/String;)V`
-    ///
-    /// The argument is the raw JSON the engine published. It is measured and
-    /// forwarded; it is never parsed here and never printed. Parsing belongs
-    /// on the Rust side, where `serde_json` already lives and where the rule
-    /// about printing names rather than values is written down and tested.
+    /// `run(Ljava/lang/String;)V`. The raw JSON is measured and forwarded, never
+    /// parsed or printed here; Rust does that, where the rule is tested.
     static void run(ENV*, Object* self, std::shared_ptr<String> payload) {
         auto* cb = dynamic_cast<MessageBusRawCallback*>(self);
         const std::string json =
             payload ? static_cast<const std::string&>(*payload) : std::string();
         if (trace()) {
-            fprintf(stderr, "[messagebus] %s published %zu bytes%s\n",
+            cordial_logf(CORDIAL_LOG_TRACE, "clipboard", "messagebus: %s published %zu bytes%s",
                     (cb && !cb->message_id.empty()) ? cb->message_id.c_str() : "(unknown id)",
                     json.size(), (cb && cb->sink) ? "" : " and nothing is listening");
         }
@@ -199,12 +114,9 @@ public:
 
 /// `com.roblox.universalapp.messagebus.Connection`
 ///
-/// `doSubscribeRaw` returns one of these, and the engine builds it by calling
-/// `<init>(J)` with the address of the subscription it just made. Registered
-/// here for two reasons. Without a constructor the engine's `NewObject` gets an
-/// unresolved stub and the `long` is dropped on the floor; and with one, that
-/// `long` is exactly what `Connection.isConnected(J)` wants, which turns "the
-/// subscribe call did not throw" into "the bus says this subscription is live".
+/// The engine builds it with `<init>(J)` and the subscription's address.
+/// Without the constructor the `long` is dropped, and it is what
+/// `Connection.isConnected(J)` wants to confirm the subscription is live.
 class MessageBusConnection : public Object {
 public:
     jlong ptr = 0;
@@ -223,22 +135,13 @@ public:
     }
 };
 
-/// `com.roblox.universalapp.messagebus.RequestHandlerRaw`
+/// `com.roblox.universalapp.messagebus.RequestHandlerRaw`, the request half of
+/// the bus: the engine waits for the returned string. `Linking.openURL` hands
+/// over `{"url": "..."}` and expects `{"success": <bool>}`.
 ///
-/// The other half of the bus. `RawCallback` is fire-and-forget -- the engine
-/// publishes and nobody answers; this one is a *request*, and the engine waits
-/// for the string this returns. `Linking.openURL` is the first user: the
-/// engine hands over `{"url": "..."}` and expects `{"success": <bool>}` back.
-///
-/// The answer has to be honest. AGENTS.md's rule about never making a stub lie
-/// applies with unusual force here, because the engine's Lua shows the user
-/// something based on that boolean -- returning success for a URL that was
-/// refused would put a "link opened" in front of somebody whose browser never
-/// moved.
-///
-/// The payload is measured and forwarded, never parsed and never printed. A
-/// link can carry credentials in its query string, and this path has printed
-/// one before -- see docs/analysis/deep-links.md section 6.3.
+/// **The answer has to be honest**, since the engine's Lua shows the user
+/// something based on it. The payload is never parsed or printed: a link can
+/// carry credentials in its query (docs/analysis/deep-links.md §6.3).
 class MessageBusRequestHandlerRaw : public Object {
 public:
     /// Fills `out` with the JSON response. Returns non-zero if it wrote one.
@@ -247,14 +150,9 @@ public:
 
     /// `run(Ljava/lang/String;)Ljava/lang/String;`
     ///
-    /// **The descriptor is INFERRED and worth re-checking.** The interface
-    /// carries no method in the dex `method_ids` table; three things agree on
-    /// the shape -- R8's own implementor `MessageBus$b.run(Ljava/lang/String;)Ljava/lang/String;`,
-    /// the factory `MessageBus.j(...)Lcom/roblox/universalapp/messagebus/RequestHandlerRaw;`,
-    /// and mocktail's dispatcher, which handles `run` on this class with one
-    /// jstring in and a jobject out. A wrong arity here is the failure that
-    /// kept NativeTextBoxInfo null for a year, so if requests never arrive,
-    /// suspect this line first.
+    /// **The descriptor is INFERRED**: the interface has no method in the dex,
+    /// but R8's implementor `MessageBus$b.run`, the factory `MessageBus.j` and
+    /// mocktail's dispatcher agree. If requests never arrive, suspect this first.
     static std::shared_ptr<String> run(ENV*, Object* self, std::shared_ptr<String> payload) {
         auto* h = dynamic_cast<MessageBusRequestHandlerRaw*>(self);
         const std::string json =
@@ -265,7 +163,7 @@ public:
             answered = h->sink(json.c_str(), out, sizeof out) != 0;
         }
         if (trace()) {
-            fprintf(stderr, "[messagebus] request %s: %zu bytes in, %s\n",
+            cordial_logf(CORDIAL_LOG_TRACE, "clipboard", "messagebus: request %s: %zu bytes in, %s",
                     (h && !h->method_id.empty()) ? h->method_id.c_str() : "(unknown)",
                     json.size(), answered ? "answered" : "no handler");
         }
@@ -281,25 +179,14 @@ public:
     }
 };
 
-/// `com.roblox.universalapp.messagebus.RequestHandlerAsyncRaw`
+/// `com.roblox.universalapp.messagebus.RequestHandlerAsyncRaw`: like
+/// `RequestHandlerRaw`, but `run` returns nothing and the answer goes back
+/// through `MessageBus.callResponseHandlerRaw(id, response)`.
+/// `PermissionsProtocol` needs it to ask for the microphone at all.
 ///
-/// The asynchronous request half. Where `RequestHandlerRaw.run` returns its
-/// answer, this `run` returns nothing, and the answer goes back later through
-/// the static native `MessageBus.callResponseHandlerRaw(String, String)`.
-/// `PermissionsProtocol` is the first user: the engine asks it whether it may
-/// use the microphone and, with no handler bound, never hears back -- which is
-/// why voice could not ask for the mic at all.
-///
-/// The descriptor `run(Ljava/lang/String;Ljava/lang/String;)V` is read out of
-/// the dex `method_ids` table, not inferred. The payload is taken to be
-/// whichever argument is a JSON object, and the other is the opaque correlation
-/// id. Protocol and method come from handler registration and stay separate;
-/// they must not be reconstructed from that id. `callResponseHandlerRaw` takes
-/// `(id, response)`. Both were measured in a
-/// voice place on 2026-09-13/14, not read off the names: the delivered
-/// `AUTHORIZED` answer produced no `PermissionsProtocolCore: Invalid response
-/// received.`, and the swapped order ended the run at the first answer (see
-/// the delivery block below).
+/// The descriptor is from the dex. One argument is the JSON payload, the other
+/// an opaque correlation id; take protocol and method from registration, not
+/// from the id.
 class MessageBusRequestHandlerAsyncRaw : public Object {
 public:
     int (*sink)(const char* request, char* out, size_t out_len) = nullptr;
@@ -329,17 +216,14 @@ public:
 
         char out[1024] = {0};
         const bool answered = h && h->sink && h->sink(payload.c_str(), out, sizeof out) != 0;
-        fprintf(stderr, "[messagebus] async request %s.%s: %s\n", protocol, method,
+        cordial_logf(CORDIAL_LOG_DEBUG, "bridge", "async request %s.%s: %s", protocol, method,
                 answered ? "answering" : "no answer");
         if (!answered || !h->respond || !env) {
             return;
         }
-        // The order is (id, response), and that is measured, not read off the
-        // method's name: on 2026-09-14 the swapped order ended the run at the
-        // first answer with `RBXCRASH: UnhandledException (bad_function_call)`,
-        // the engine having looked up a handler by the JSON and called the empty
-        // one it got back. Answering from another thread after run() returned
-        // killed the run the same way, so it stays inline.
+        // (id, response), measured: swapped, the run dies at the first answer
+        // with `bad_function_call`. Answering from another thread after `run()`
+        // returned dies the same way, so it stays inline.
         try {
             auto cls = env->GetClass("com/roblox/universalapp/messagebus/MessageBus");
             auto jprotocol = std::make_shared<String>(h->protocol);
@@ -348,7 +232,7 @@ public:
             auto jresp = std::make_shared<String>(std::string(out));
             auto jtelemetry = std::make_shared<String>(std::string("{}"));
             const bool dual = permissions::uses_dual_response(h->dual_response, protocol);
-            fprintf(stderr, "[messagebus] async response %s.%s: transport=%s\n", protocol,
+            cordial_logf(CORDIAL_LOG_DEBUG, "bridge", "async response %s.%s: transport=%s", protocol,
                     method, dual ? "protocol+async" : "async");
             permissions::deliver_response({
                 env->GetJNIEnv(),
@@ -364,10 +248,10 @@ public:
                 h->dual_response,
             });
         } catch (const std::exception& e) {
-            fprintf(stderr, "[messagebus] async response %s.%s failed: %s\n", protocol,
+            cordial_logf(CORDIAL_LOG_WARN, "bridge", "async response %s.%s failed: %s", protocol,
                     method, e.what());
         } catch (...) {
-            fprintf(stderr, "[messagebus] async response %s.%s failed\n", protocol, method);
+            cordial_logf(CORDIAL_LOG_WARN, "bridge", "async response %s.%s failed", protocol, method);
         }
     }
 
@@ -379,12 +263,8 @@ public:
     }
 };
 
-/// Handlers stay alive for the life of the process.
-///
-/// The bus holds the engine's own reference, but nothing here would keep the
-/// object from being collected between registration and the first request --
-/// the same reasoning `subscription_for` records for the subscribe side, and
-/// the same fix.
+/// Handlers stay alive for the life of the process, so one cannot be collected
+/// between registration and the first request.
 static std::vector<std::shared_ptr<MessageBusRequestHandlerRaw>>& request_handlers() {
     static std::vector<std::shared_ptr<MessageBusRequestHandlerRaw>> held;
     return held;
@@ -395,14 +275,9 @@ static std::vector<std::shared_ptr<MessageBusRequestHandlerAsyncRaw>>& async_req
     return held;
 }
 
-/// Registers `RawCallback` and `Connection` once for the whole process.
-///
-/// Called from `android_classes.cpp`'s `JNI_OnLoad` path. Must not be called a
-/// second time from anywhere else — a second `GetClass` under the same name
-/// overwrites the first registration, which is the exact mistake this file's
-/// header describes happening once already. Every subscriber, clipboard
-/// included, shares this one registration and gets its own `Subscription`
-/// through `cordial_messagebus_subscribe` instead.
+/// Registers `RawCallback` and `Connection` once for the process, from
+/// `android_classes.cpp`'s `JNI_OnLoad` path. **Do not call it again**: a second
+/// `GetClass` under the same name overwrites the first registration.
 void register_clipboard_classes(jnivm::ENV* env) {
     MessageBusRawCallback::Register(env);
     MessageBusConnection::Register(env);
@@ -414,28 +289,13 @@ void register_clipboard_classes(jnivm::ENV* env) {
 
 extern "C" {
 
-/// `MessageBus.doSubscribeRaw(String messageId, RawCallback cb, boolean) -> Connection`
+/// `MessageBus.doSubscribeRaw(String messageId, RawCallback cb, boolean) ->
+/// Connection`
 ///
-/// One callback object and one `Connection` are created and kept alive per
-/// `message_id`, looked up through `cordial::subscription_for`, rather than in
-/// the single set of globals this file used to hold. `sink` may be null: that
-/// is the control case a run with `CORDIAL_SKIP_CLIPBOARD=1` still exercises —
-/// registration and the subscribe call both still happen, and only whether
-/// anything acts on what comes back differs. Installed on the callback object
-/// before the subscribing call, not after: the bus may deliver a message
-/// synchronously from inside `doSubscribeRaw`, and a callback whose sink was
-/// set only after the call returned would silently drop that first delivery.
-///
-/// The third `doSubscribeRaw` argument is passed `false`. Its meaning is not
-/// established; `false` is the answer that asks for nothing extra, and a
-/// `true` whose effect nobody here has measured would be a claim this file
-/// cannot support. INFERRED that it selects some replay-or-not behaviour, from
-/// its position and type alone — unchanged from clipboard's original
-/// reasoning, because nothing about the generalisation touches this call.
-///
-/// The class is passed where a receiver would go, which is what
-/// `deeplink.cpp`'s `publishRaw` caller already does for this same class and
-/// what works there.
+/// `sink` may be null (the `CORDIAL_SKIP_CLIPBOARD=1` control). It is installed
+/// **before** subscribing, because the bus may deliver synchronously from inside
+/// `doSubscribeRaw`. The third argument is `false`; that it is a replay option is
+/// **INFERRED**. The class is passed as the receiver, as in `deeplink.cpp`.
 int cordial_messagebus_subscribe(void* fn, const char* message_id, void (*sink)(const char*),
                                  char* err, size_t err_len) {
     using Call = jobject (*)(JNIEnv*, jobject, jstring, jobject, jboolean);
@@ -471,10 +331,7 @@ int cordial_messagebus_subscribe(void* fn, const char* message_id, void (*sink)(
             // shared_ptr from being released by `Connection.finalize`.
             sub.connection = conn->shared_from_this();
         } else {
-            // Not fatal, and deliberately not reported as success either. A
-            // subscribe that returned something other than a Connection has
-            // still installed the callback as far as anything here can tell,
-            // but nothing can then confirm it, so say so.
+            // Not fatal, but not success either: nothing can confirm it.
             sub.connection_ptr.store(0, std::memory_order_release);
             sub.connection.reset();
         }
@@ -492,14 +349,9 @@ int cordial_messagebus_subscribe(void* fn, const char* message_id, void (*sink)(
 
 /// Bind a request handler for one protocol method, e.g. `Linking` / `openURL`.
 ///
-/// `fn` is `Java_com_roblox_universalapp_messagebus_MessageBus_setRequestHandlerRaw`.
-/// Note the arity: five, not four. The second parameter is the receiver, and
-/// the class goes there -- the same trick `cordial_messagebus_subscribe` and
-/// `deeplink.cpp`'s `publishRaw` caller already rely on against this engine.
-///
-/// Unlike a subscription this returns nothing, so there is no `Connection` to
-/// confirm it with. "Did not throw" is the whole of the available evidence,
-/// and the only real confirmation is a request arriving.
+/// `fn` is `MessageBus_setRequestHandlerRaw`, with five arguments, not four: the
+/// second is the receiver, and the class goes there. It returns nothing, so the
+/// only confirmation is a request arriving.
 extern "C" int cordial_messagebus_set_request_handler(
     void* fn, const char* protocol, const char* method,
     int (*sink)(const char*, char*, size_t), char* err, size_t err_len) {
@@ -538,12 +390,10 @@ extern "C" int cordial_messagebus_set_request_handler(
 /// `PermissionsRequest`.
 ///
 /// `set_fn` is `setRequestHandlerAsyncRaw`, `publish_fn` is
-/// `publishProtocolMethodResponseRaw`, and `respond_fn` is
-/// `callResponseHandlerRaw`. All are exported natives on `MessageBus` and take
-/// the class as their receiver, like `cordial_messagebus_set_request_handler`.
-/// The publish prototype is `(JNIEnv*, jobject, protocol, method, response,
-/// code, telemetry)`, matching Mocktail's public PermissionsProtocol bridge.
-/// "Did not throw" is again the whole of the evidence until a request arrives.
+/// `publishProtocolMethodResponseRaw` and `respond_fn` is
+/// `callResponseHandlerRaw`, all taking the class as receiver. The publish
+/// prototype is `(JNIEnv*, jobject, protocol, method, response, code,
+/// telemetry)`, matching Mocktail's public PermissionsProtocol bridge.
 extern "C" int cordial_messagebus_set_request_handler_async(
     void* set_fn, void* publish_fn, void* respond_fn, int dual_response,
     const char* protocol, const char* method,
@@ -587,11 +437,8 @@ extern "C" int cordial_messagebus_set_request_handler_async(
     }
 }
 
-/// The `long` inside the `Connection` a prior `cordial_messagebus_subscribe`
-/// for `message_id` returned, or 0 when that id was never subscribed or the
-/// engine handed back something this side could not read as a `Connection`.
-/// Feeds `cordial_messagebus_is_connected`; on its own it means only that a
-/// `Connection` came back at all.
+/// The `long` in the `Connection` returned for `message_id`, or 0 if it was
+/// never subscribed or no `Connection` came back.
 long long cordial_messagebus_connection_ptr(const char* message_id) {
     if (!message_id) {
         return 0;
@@ -604,10 +451,8 @@ long long cordial_messagebus_connection_ptr(const char* message_id) {
     return it->second->connection_ptr.load(std::memory_order_acquire);
 }
 
-/// `Connection.isConnected(J)` — a static native taking the subscription's own
-/// address. Writes 1 or 0 into `*out_connected`. Unchanged in shape from
-/// clipboard's original version: the address alone is what the native wants,
-/// so this does not need to know which message id it came from.
+/// `Connection.isConnected(J)`, a static native taking the subscription's
+/// address. Writes 1 or 0 into `*out_connected`.
 int cordial_messagebus_is_connected(void* fn, long long ptr, int* out_connected, char* err,
                                     size_t err_len) {
     using Call = jboolean (*)(JNIEnv*, jobject, jlong);

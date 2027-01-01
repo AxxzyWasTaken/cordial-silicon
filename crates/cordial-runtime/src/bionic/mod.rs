@@ -1,20 +1,8 @@
 //! Symbols Cordial implements itself, because neither a host library nor a stub
-//! is right.
-//!
-//! Three kinds live here:
-//!
-//! * **bionic-only entry points** with a host equivalent under a different name
-//!   (`__errno` is glibc's `__errno_location`).
-//! * **FORTIFY wrappers** (`__strlen_chk` and friends). bionic compiles these in
-//!   at `-D_FORTIFY_SOURCE`; each is its unchecked counterpart plus a bound the
-//!   caller already knows. Forwarding loses the check, not the behaviour.
-//! * **diagnostics that must not silently succeed.** `__assert2` is the one that
-//!   matters: as a stub returning 0, a failed assertion inside Roblox continues
-//!   with corrupt state and fails somewhere unrelated later. That is exactly the
-//!   phantom-state debugging the estimation guidance warns about.
-//!
-//! Everything here is deliberately small. The real bionic surface is a shim's
-//! job; see docs/base-evaluation.md §4.
+//! is right: bionic-only entry points under other names (`__errno`), FORTIFY
+//! wrappers (forwarded without their bound), ABI translations, and diagnostics
+//! that must not silently succeed (a stubbed `__assert2` would let the engine run
+//! on with corrupt state). See docs/base-evaluation.md §4.
 
 use crate::ffi_util::{borrow_request, lossy_or_null, write_response};
 use std::ffi::{c_char, c_int, c_void, CStr};
@@ -57,21 +45,20 @@ pub fn function_overrides() -> Vec<(&'static str, *mut c_void)> {
         // See each function's own comment for the divergence it translates.
         f!("mallinfo", bionic_mallinfo),
         f!("__cxa_thread_atexit_impl", bionic_cxa_thread_atexit_impl),
-        // Stubbed until now, and a stub here answers 0 — which reads as an
-        // impossibly old Android rather than an unknown one.
+        // A stub would answer 0, which reads as an impossibly old Android
+        // rather than an unknown one.
         f!("android_get_device_api_level", android_get_device_api_level),
         // Selector numbering differs wholesale between the two libcs.
         f!("sysconf", bionic_sysconf),
         f!("pathconf", bionic_pathconf),
+        f!("newlocale", bionic_newlocale),
         // Plain ctype, but the Quest build's platform loader is the first thing
         // to import it, and as a Generic libc symbol it resolved only under
         // `--host-libc`. Implemented rather than forwarded; see the function.
         f!("isxdigit", bionic_isxdigit),
-        // The legacy `__sF` streams. Zeroed storage below stops the load-time
-        // failure; these make a write through `&__sF[k]` reach the host's real
-        // stream instead of faulting on a zeroed FILE. Three separate engine
-        // calls were segfaulting at `0x8` inside `_IO_fflush` before this --
-        // docs/analysis/flag-init.md §18.
+        // Zeroed `__sF` storage satisfies the load; these remap a write through
+        // `&__sF[k]` to the host's real stream instead of faulting in glibc
+        // (docs/analysis/flag-init.md §18).
         f!("fflush", legacy_fflush),
         f!("fclose", legacy_fclose),
         f!("fseek", legacy_fseek),
@@ -114,18 +101,20 @@ pub fn function_overrides() -> Vec<(&'static str, *mut c_void)> {
     // OpenSL ES. Data symbols, so a missing one fails the DT_NEEDED walk rather
     // than the first audio call — see `opensles_overrides`.
     v.extend(opensles_overrides());
-    // `pthread_create`, forwarded untouched unless `CORDIAL_TRACE_THREADS=1` —
-    // see `thread_overrides` and `native/thread_trace.cpp`.
+    // `pthread_create`, so each engine thread can report its own stack overflow
+    // — see `thread_overrides` and `native/thread_trace.cpp`.
     v.extend(thread_overrides());
-    if std::env::var_os("CORDIAL_TRACE_PATHS").is_some() {
-        extern "C" {
+    // The C++ wrappers keep their own bool rather than asking the filter on
+    // every `stat`, so the answer is pushed in once here.
+    if tracing::enabled!(target: "linker::paths", tracing::Level::TRACE) {
+        unsafe extern "C" {
             fn cordial_set_path_trace(on: c_int);
         }
         // SAFETY: sets one bool in system_paths.cpp.
         unsafe { cordial_set_path_trace(1) };
     }
-    if std::env::var_os("CORDIAL_TRACE_THREADS").is_some() {
-        extern "C" {
+    if tracing::enabled!(target: "linker::threads", tracing::Level::TRACE) {
+        unsafe extern "C" {
             fn cordial_set_thread_trace(on: c_int);
         }
         // SAFETY: sets one bool in thread_trace.cpp.
@@ -133,7 +122,7 @@ pub fn function_overrides() -> Vec<(&'static str, *mut c_void)> {
     }
     // A silent abort costs more debugging time than these wrappers cost anything.
     v.extend(trace::always_on());
-    if std::env::var_os("CORDIAL_TRACE").is_some() {
+    if std::env::var_os("CORDIAL_TRACE").is_some_and(|v| v != "0") {
         trace::enable();
         v.extend(trace::verbose());
     }
@@ -143,10 +132,7 @@ pub fn function_overrides() -> Vec<(&'static str, *mut c_void)> {
 /// Data symbols. The *address* is what matters, not a call.
 pub fn data_overrides() -> Vec<(&'static str, *mut c_void)> {
     vec![
-        (
-            "__stack_chk_guard",
-            std::ptr::addr_of!(STACK_CHK_GUARD) as *mut c_void,
-        ),
+        ("__stack_chk_guard", std::ptr::addr_of!(STACK_CHK_GUARD) as *mut c_void),
         ("__sF", std::ptr::addr_of!(LEGACY_SF) as *mut c_void),
     ]
 }
@@ -174,31 +160,16 @@ unsafe extern "C" {
     fn legacy_vfprintf(f: *mut c_void, fmt: *const c_char, ap: *mut c_void) -> c_int;
 }
 
-/// bionic's pre-API-23 `FILE __sF[3]`, where `stdout` was the macro `&__sF[1]`.
+/// bionic's pre-API-23 `FILE __sF[3]`, where `stdout` was `&__sF[1]`. Something
+/// statically linked into libroblox.so still imports it.
 ///
-/// Roblox targets SDK 35 and reaches the standard streams through the modern
-/// `stdin`/`stdout`/`stderr` pointer variables, which resolve to the host's
-/// directly — both libcs store a `FILE*` in a variable of that name, so the
-/// indirection matches and no translation is needed. Something statically linked
-/// into libroblox.so was nonetheless compiled against the older headers and
-/// still imports `__sF`.
-///
-/// It must at least be readable memory. As a function-pointer stub it is not:
-/// glibc walks its stream list at process exit, finds the stub address where a
-/// FILE should be, and reports "invalid stdio handle" after everything else has
-/// already succeeded.
-///
-/// Zeroed storage stops the crash. It does **not** make the legacy streams work
-/// — anything that actually writes through `&__sF[k]` needs each FILE*-taking
-/// function wrapped to remap the pointer onto the host's real stream, which is
-/// only worth building once something is observed using it.
+/// It must be readable memory, or glibc reports "invalid stdio handle" at exit.
+/// The `FILE*` functions that receive it are wrapped in
+/// `native/legacy_stdio.cpp`, which remaps these addresses to the host streams.
 static LEGACY_SF: [[u8; LEGACY_FILE_SIZE]; 3] = [[0; LEGACY_FILE_SIZE]; 3];
 
-/// The array's address and stride, for `native/legacy_stdio.cpp`.
-///
-/// Exported rather than restated on that side because `LEGACY_FILE_SIZE` is a
-/// number nobody can derive twice reliably, and two copies that drift would send
-/// a legacy write to an address a third of a FILE off the stream it meant.
+/// The array's address and stride, for `native/legacy_stdio.cpp`, exported so the
+/// two sides cannot disagree about the size.
 #[unsafe(no_mangle)]
 pub extern "C" fn cordial_legacy_sf_base() -> *const u8 {
     std::ptr::addr_of!(LEGACY_SF) as *const u8
@@ -225,7 +196,7 @@ pub fn stack_chk_guard() -> u64 {
     STACK_CHK_GUARD as u64
 }
 
-extern "C" {
+unsafe extern "C" {
     fn __errno_location() -> *mut c_int;
     fn strlen(s: *const c_char) -> usize;
     fn strchr(s: *const c_char, c: c_int) -> *mut c_char;
@@ -243,24 +214,12 @@ extern "C" {
     #[link_name = "dlsym"]
     fn libc_dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     #[link_name = "__cxa_thread_atexit_impl"]
-    fn host_cxa_thread_atexit_impl(
-        func: *mut c_void,
-        arg: *mut c_void,
-        dso_handle: *mut c_void,
-    ) -> c_int;
+    fn host_cxa_thread_atexit_impl(func: *mut c_void, arg: *mut c_void, dso_handle: *mut c_void) -> c_int;
 }
 
-/// bionic's `struct mallinfo`: ten `size_t`, where glibc's is ten `int`.
-///
-/// Eighty bytes against forty on LP64, and every field the wrong width and at
-/// the wrong offset. The engine imports `mallinfo` undefined, so before this it
-/// resolved to a stub; letting it reach glibc's would have been worse than the
-/// stub, which is the point `native/system_paths.cpp` makes about `statvfs`.
-///
-/// glibc has exactly the right shape under another name. `mallinfo2` is the
-/// same ten fields as `size_t`, added in glibc 2.33 precisely because the `int`
-/// version overflows on large heaps -- so the translation is a field-for-field
-/// copy rather than a widening, and there is no truncation anywhere in it.
+/// bionic's `struct mallinfo`: ten `size_t`, where glibc's is ten `int`, so
+/// glibc's `mallinfo` must never be handed to the engine. glibc's `mallinfo2`
+/// has bionic's layout field for field.
 #[repr(C)]
 pub struct BionicMallinfo {
     arena: usize,
@@ -275,12 +234,8 @@ pub struct BionicMallinfo {
     keepcost: usize,
 }
 
-/// glibc's `mallinfo2`, looked up at run time rather than linked.
-///
-/// `dlsym` rather than an `extern` block so a host older than glibc 2.33 gets
-/// zeroes instead of a link failure. Zeroes are the honest answer there: the
-/// only other source is the `int` `mallinfo`, and copying its fields into
-/// `size_t` slots would report a heap over 2 GB as whatever it wrapped to.
+/// glibc's `mallinfo2`, via `dlsym` so a host older than 2.33 gets zeroes rather
+/// than a link failure. The `int` `mallinfo` would wrap past 2 GB.
 fn host_mallinfo2() -> Option<extern "C" fn() -> BionicMallinfo> {
     static FOUND: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let addr = (*FOUND.get_or_init(|| host_symbol(c"mallinfo2")))?;
@@ -289,53 +244,50 @@ fn host_mallinfo2() -> Option<extern "C" fn() -> BionicMallinfo> {
     Some(unsafe { std::mem::transmute::<usize, extern "C" fn() -> BionicMallinfo>(addr) })
 }
 
-/// The address of `name` in the already-loaded host libc, or `None` if the
-/// host has no such symbol.
-fn host_symbol(name: &CStr) -> Option<usize> {
+/// The address of `name` in the host's global scope -- libc, and whatever else
+/// is loaded `RTLD_GLOBAL` -- or `None` if nothing there defines it.
+pub(crate) fn host_symbol(name: &CStr) -> Option<usize> {
     // SAFETY: a plain symbol lookup with the default handle and a C string the
     // borrow guarantees is NUL-terminated.
     let p = unsafe { libc_dlsym(std::ptr::null_mut(), name.as_ptr()) };
     (!p.is_null()).then_some(p as usize)
 }
 
+/// [`host_symbol`] as a function pointer.
+///
+/// # Safety
+/// `F` must be the C signature of the host function `name`.
+pub(crate) unsafe fn host_fn<F: Copy>(name: &CStr) -> Option<F> {
+    // SAFETY: the caller's contract.
+    unsafe { crate::ffi_util::fn_from_address(host_symbol(name)? as *const c_void) }
+}
+
 impl BionicMallinfo {
     /// What a host without `mallinfo2` reports: all zeroes, never a guess.
     const ZERO: BionicMallinfo = BionicMallinfo {
-        arena: 0, ordblks: 0, smblks: 0, hblks: 0, hblkhd: 0,
-        usmblks: 0, fsmblks: 0, uordblks: 0, fordblks: 0, keepcost: 0,
+        arena: 0,
+        ordblks: 0,
+        smblks: 0,
+        hblks: 0,
+        hblkhd: 0,
+        usmblks: 0,
+        fsmblks: 0,
+        uordblks: 0,
+        fordblks: 0,
+        keepcost: 0,
     };
 }
 
-/// **Reports the host allocator's arena, which may not be the engine's.**
-///
-/// `mimalloc_lib` exists, so whether these numbers describe the heap Roblox is
-/// actually allocating from depends on what ends up overriding `malloc` in a
-/// given run. They are the truth about glibc's arena either way, and that is
-/// what the name promises; nothing here invents a number. `INFERRED` that the
-/// engine only uses this for telemetry -- no behaviour change was observed when
-/// it went from a stub to this.
+/// **Reports the host allocator's arena, which may not be the engine's**
+/// (`mimalloc_lib`). `INFERRED` that the engine only uses it for telemetry.
 extern "C" fn bionic_mallinfo() -> BionicMallinfo {
     host_mallinfo2().map_or(BionicMallinfo::ZERO, |f| f())
 }
 
-/// `__cxa_thread_atexit_impl` — **not a divergence, simply absent.**
-///
-/// Issue #14 lists this beside `mallinfo` as an ABI divergence and it is not
-/// one: bionic and glibc declare the identical
-/// `int (*)(void (*)(void*), void*, void*)`, so the only problem was that
-/// `libc` is not host-resolved by default and this was therefore reaching a
-/// stub. A stub here means every `thread_local` with a destructor in the
-/// engine never runs it -- a leak per thread, silent, and not a crash, which
-/// is why nothing pointed at it.
-///
-/// Forwarded rather than reimplemented. glibc's own implementation is what
-/// registers the callback with the thread's exit path, and there is no second
-/// place to put it.
-extern "C" fn bionic_cxa_thread_atexit_impl(
-    func: *mut c_void,
-    arg: *mut c_void,
-    dso_handle: *mut c_void,
-) -> c_int {
+/// `__cxa_thread_atexit_impl`: the same signature in both libcs, forwarded only
+/// because `libc` is not host-resolved by default. A stub would silently skip
+/// every engine `thread_local` destructor (#14).
+extern "C" fn bionic_cxa_thread_atexit_impl(func: *mut c_void, arg: *mut c_void, dso_handle: *mut c_void) -> c_int {
     // SAFETY: the three pointers are passed straight through to the host
     // implementation of the same function, with the same signature.
     unsafe { host_cxa_thread_atexit_impl(func, arg, dso_handle) }
@@ -369,9 +321,7 @@ fn assert_report(file: &str, line: c_int, msg: &str) -> String {
 /// What `__assert2` prints: the same banner, with the function and the failed
 /// expression on their own lines.
 fn assert2_report(file: &str, line: c_int, function: &str, failed: &str) -> String {
-    format!(
-        "\n*** Roblox assertion failed ***\n    {file}:{line} in {function}\n    assertion: {failed}"
-    )
+    format!("\n*** Roblox assertion failed ***\n    {file}:{line} in {function}\n    assertion: {failed}")
 }
 
 /// Say why, show which stubs were hit on the way (a failed assertion with
@@ -388,12 +338,7 @@ extern "C" fn bionic_assert(file: *const c_char, line: c_int, msg: *const c_char
     die_with(&assert_report(&file, line, &msg))
 }
 
-extern "C" fn bionic_assert2(
-    file: *const c_char,
-    line: c_int,
-    function: *const c_char,
-    failed: *const c_char,
-) -> ! {
+extern "C" fn bionic_assert2(file: *const c_char, line: c_int, function: *const c_char, failed: *const c_char) -> ! {
     // SAFETY: bionic passes NUL-terminated strings or null.
     let (file, function, failed) = unsafe { (cstr(file), cstr(function), cstr(failed)) };
     die_with(&assert2_report(&file, line, &function, &failed))
@@ -422,27 +367,20 @@ extern "C" fn gnu_strerror_r(errnum: c_int, buf: *mut c_char, buflen: usize) -> 
     buf
 }
 
-/// bionic's plain `strerror_r`, which is POSIX's: fills `buf`, returns 0, or
-/// an error number (`EINVAL` for an unknown errno, `ERANGE` if truncated).
+/// bionic's plain `strerror_r`, which is POSIX's: fills `buf` and returns 0 or an
+/// error number.
 ///
-/// Left to the host this resolved to glibc's GNU `strerror_r`, which returns
-/// a pointer. libc++'s `system_category().message()` reads that return as an
-/// int, sees the low half of an address, and calls `abort()` while the
-/// `std::system_error` is still being built, so a `catch` never sees it.
-/// INFERRED for a caught exception: the abort was read off the 2.738.1397
-/// arm64 and x86-64 builds' `message()`, and observed only through a
-/// coredump of an uncaught one.
+/// It must not reach glibc's GNU one: libc++'s `system_category().message()`
+/// reads the pointer as an int and aborts while building the `system_error`.
+/// INFERRED for a caught exception.
 extern "C" fn bionic_strerror_r(errnum: c_int, buf: *mut c_char, buflen: usize) -> c_int {
     // SAFETY: caller-supplied buffer of at least `buflen` bytes.
     unsafe { __xpg_strerror_r(errnum, buf.cast(), buflen) }
 }
 
-// The FORTIFY wrappers below are forwarded as they are, on purpose. Each is its
-// unchecked counterpart minus a bound, and the contract that matters is the
-// host function's own: a null `s` is as much a fault in `strlen` here as it
-// was on Android. Turning that into a quiet 0 or an `EINVAL` would make a
-// caller's bug look like an answer, which is the kind of lie a stub must not
-// tell, so they are validated by the host and not re-validated here.
+// The FORTIFY wrappers are forwarded without re-validating: a null `s` faults in
+// `strlen` here as on Android, and a quiet 0 would make a caller's bug look like
+// an answer.
 
 extern "C" fn strlen_chk(s: *const c_char, _bound: usize) -> usize {
     // SAFETY: the caller's NUL-terminated string, forwarded to the host.
@@ -488,39 +426,21 @@ extern "C" fn poll_chk(fds: *mut c_void, nfds: u64, timeout: c_int, _bound: usiz
     unsafe { poll(fds, nfds, timeout) }
 }
 
-extern "C" fn readlink_chk(
-    path: *const c_char,
-    buf: *mut c_char,
-    size: usize,
-    _bound: usize,
-) -> isize {
+extern "C" fn readlink_chk(path: *const c_char, buf: *mut c_char, size: usize, _bound: usize) -> isize {
     // SAFETY: the caller's path and buffer, forwarded with the caller's own size.
     unsafe { readlink(path, buf, size) }
 }
 
-extern "C" fn fread_chk(
-    ptr: *mut c_void,
-    size: usize,
-    n: usize,
-    stream: *mut c_void,
-    _bound: usize,
-) -> usize {
+extern "C" fn fread_chk(ptr: *mut c_void, size: usize, n: usize, stream: *mut c_void, _bound: usize) -> usize {
     // SAFETY: the caller's buffer and `FILE*`, forwarded with the caller's own counts.
     unsafe { fread(ptr, size, n, stream) }
 }
 
-/// What Cordial reports for `ro.*` system properties.
-///
-/// These are the values §4.2's "Roblox thinks you're mobile" fix turns on. They
-/// are guesses until the client is observed reacting to them; the point for now
-/// is that the call succeeds and returns something desktop-shaped rather than an
-/// empty string.
+/// What Cordial reports for `ro.*` system properties. Mostly guesses, meant to be
+/// desktop-shaped rather than empty.
 const PROPERTIES: &[(&str, &str)] = &[
-    // API 33 / Android 13, which is what the Waydroid capture reports the real
-    // client running as: `OS Ver. = 13, Lvl = 33`. Those are two different
-    // numbers and the engine wants both — the release string and the API level.
-    // Reporting a level the engine considers old costs real capability; at 15 it
-    // refused Vulkan outright ("Android version is too old to activate Vulkan").
+    // API 33 / Android 13, what the Waydroid capture's real client reports. Too
+    // old a level costs capability: at 15 the engine refused Vulkan.
     ("ro.build.version.sdk", "33"),
     ("ro.build.version.release", "13"),
     ("ro.product.model", "Cordial"),
@@ -529,36 +449,14 @@ const PROPERTIES: &[(&str, &str)] = &[
     ("ro.product.device", "linux"),
     ("ro.product.name", "cordial"),
     ("ro.hardware", "cordial"),
-    // **`ro.soc.manufacturer` is deliberately not here, and this comment is the
-    // answer to issue #12 rather than a note that nobody got round to it.**
-    //
-    // The engine asks for it twice a run and gets `""`, which is what an unset
-    // Android property returns -- plenty of real devices leave it unset, since
-    // it only arrived in API 31. So the empty answer is not a gap in the table;
-    // it is a value Android itself produces.
-    //
-    // The issue asked to establish what the field is used for before filling
-    // it. That was checked the way this repository checks such things first:
-    // `docs/traces/waydroid-roblox-startup.log.gz`, a capture of the same APK
-    // on real Android, does not mention `ro.soc` anywhere -- so there is no
-    // evidence the engine does anything with the answer, and none that a
-    // different one would change behaviour.
-    //
-    // Filling it in would mean choosing a SoC vendor. Cordial is not running on
-    // one, every plausible string is a lie the engine may act on, and AGENTS.md
-    // is explicit that a stub which lies is worse than one which fails. `""`
-    // fails honestly, so `""` stays. If something is ever traced to it, this is
-    // the comment to come back to and the trace is the thing that would settle
-    // it -- not a guess at a vendor name.
+    // **`ro.soc.manufacturer` is deliberately absent** (#12): `""` is what many
+    // real devices give, and any name would be a lie the engine may act on.
     ("ro.board.platform", "cordial"),
     ("ro.debuggable", "0"),
     ("ro.secure", "1"),
 ];
 
-/// bionic's `android_get_device_api_level()`.
-///
-/// Must agree with `ro.build.version.sdk`: code that reads both and finds them
-/// inconsistent is code that will believe the smaller one.
+/// Must agree with `ro.build.version.sdk`.
 extern "C" fn android_get_device_api_level() -> c_int {
     33
 }
@@ -573,21 +471,14 @@ extern "C" fn system_property_get(name: *const c_char, value: *mut c_char) -> c_
     let key = unsafe { cstr(name) };
     let found = property_value(&key);
 
-    // `CORDIAL_TRACE_PROPS=1` names every property the engine asks for and what
-    // it was told.
-    //
-    // An unknown key returns the empty string, and an empty string handed to
-    // something that then builds a path out of it is indistinguishable from a
-    // path that was never configured. `RbxStorage::init` fails during ELF
-    // construction on exactly that shape -- three `stat("")` in a row -- and
-    // system properties are one of the few things readable that early on
-    // Android and absent here. See docs/analysis/flag-init.md §26.
-    if std::env::var_os("CORDIAL_TRACE_PROPS").is_some() {
-        eprintln!(
-            "[props] {key} = {}",
-            if found.is_empty() { "<empty, not in table>" } else { found }
-        );
-    }
+    // `CORDIAL_LOG=linker::props=trace` names each property asked for. An unknown
+    // key returns `""`, which can surface later as an empty path
+    // (docs/analysis/flag-init.md §26).
+    tracing::trace!(
+        target: "linker::props",
+        "{key} = {}",
+        if found.is_empty() { "<empty, not in table>" } else { found }
+    );
 
     // The reply is at most PROP_VALUE_MAX bytes, NUL included, so the helper's
     // own length check is satisfied by the buffer the ABI promises. It writes
@@ -605,11 +496,7 @@ const PROP_VALUE_MAX: usize = 92;
 /// The value Cordial reports for `key`, or the empty string every unset
 /// Android property reads as.
 fn property_value(key: &str) -> &'static str {
-    PROPERTIES
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, v)| *v)
-        .unwrap_or("")
+    PROPERTIES.iter().find(|(k, _)| *k == key).map(|(_, v)| *v).unwrap_or("")
 }
 
 /// `value` as `__system_property_get` leaves it in the caller's buffer:
@@ -625,30 +512,59 @@ fn property_reply(value: &str) -> Vec<u8> {
 
 pub mod sysconf_table;
 
-extern "C" {
+unsafe extern "C" {
     fn sysconf(name: c_int) -> i64;
 }
 
-/// bionic's `sysconf`, translated.
-///
-/// The selectors are not shared: bionic's `_SC_PAGESIZE` is 39, glibc's is 30,
-/// and glibc reads 39 as `_SC_BC_STRING_MAX`. Roblox asks for the page size
-/// during static initialisation and, untranslated, is told 1000 — which is not a
-/// power of two, so the allocator that asked aborts. Nothing about that failure
-/// points back at `sysconf`, which is why the translation is worth its table.
+/// bionic's `sysconf`, translated, because the selectors differ: bionic's
+/// `_SC_PAGESIZE` (39) is `_SC_BC_STRING_MAX` to glibc, and the engine's
+/// allocator aborts on the answer.
 extern "C" fn bionic_sysconf(name: c_int) -> i64 {
     match classify_sysconf(name) {
         // SAFETY: `glibc` came from the generated table and is a valid selector.
         Sysconf::Host(glibc) => unsafe { sysconf(glibc) },
         Sysconf::Unsupported(sym) => {
-            eprintln!("[bionic] sysconf({sym}) has no glibc equivalent; returning -1");
+            tracing::warn!(target: "linker", "sysconf({sym}) has no glibc equivalent; returning -1");
             -1
         }
         Sysconf::Unknown => {
-            eprintln!("[bionic] sysconf({name}) is not a selector bionic defines; returning -1");
+            tracing::warn!(target: "linker", "sysconf({name}) is not a selector bionic defines; returning -1");
+            set_errno(libc::EINVAL);
             -1
         }
     }
+}
+
+/// bionic's `newlocale`: `""` is its built-in UTF-8 locale, not the user's.
+///
+/// The engine builds `std::locale("")` at app setup, which cannot fail on
+/// Android. glibc returns null if `LANG` or `LC_*` names an uninstalled locale,
+/// and the engine then calls through a null pointer (#109). `base` is ignored, as
+/// bionic ignores it.
+extern "C" fn bionic_newlocale(mask: c_int, name: *const c_char, _base: libc::locale_t) -> libc::locale_t {
+    let null = std::ptr::null_mut();
+    if mask & !libc::LC_ALL_MASK != 0 || name.is_null() {
+        set_errno(libc::EINVAL);
+        return null;
+    }
+    // SAFETY: a non-null C string from the engine.
+    let utf8 = match unsafe { CStr::from_ptr(name) }.to_bytes() {
+        b"" | b"C.UTF-8" | b"en_US.UTF-8" => true,
+        b"C" | b"POSIX" => false,
+        _ => {
+            set_errno(libc::ENOENT);
+            return null;
+        }
+    };
+    // "C" last, because glibc builds it in and C.UTF-8 is a file that a host
+    // may lack.
+    let names: &[&CStr] = if utf8 { &[c"C.UTF-8", c"C"] } else { &[c"C"] };
+    names
+        .iter()
+        // SAFETY: NUL-terminated literals, and a null base asks for a new locale.
+        .map(|n| unsafe { libc::newlocale(libc::LC_ALL_MASK, n.as_ptr(), null) })
+        .find(|l| !l.is_null())
+        .unwrap_or(null)
 }
 
 /// What a bionic `sysconf` selector means on this host.
@@ -663,10 +579,7 @@ enum Sysconf {
 }
 
 fn classify_sysconf(name: c_int) -> Sysconf {
-    if let Some(&(_, glibc, _)) = sysconf_table::SYSCONF_MAP
-        .iter()
-        .find(|(bionic, _, _)| *bionic == name)
-    {
+    if let Some(&(_, glibc, _)) = sysconf_table::SYSCONF_MAP.iter().find(|(bionic, _, _)| *bionic == name) {
         return Sysconf::Host(glibc);
     }
     match sysconf_table::UNSUPPORTED.iter().find(|(bionic, _)| *bionic == name) {
@@ -677,20 +590,14 @@ fn classify_sysconf(name: c_int) -> Sysconf {
 
 // --------------------------------------------------------------------- pathconf
 
-extern "C" {
+unsafe extern "C" {
     #[link_name = "pathconf"]
     fn host_pathconf(path: *const c_char, name: c_int) -> i64;
 }
 
-/// `(bionic _PC_* value, glibc value)`. The same problem as `sysconf` on a
-/// smaller scale: bionic numbers its twenty selectors in its own order,
-/// starting with `_PC_FILESIZEBITS` at 0, while glibc starts with
-/// `_PC_LINK_MAX` and puts `_PC_FILESIZEBITS` at 13. Not one of the twenty
-/// agrees, so forwarding untranslated would answer `_PC_NAME_MAX` when asked
-/// for `_PC_PATH_MAX`. Bionic's values are from
-/// `third_party/mcpelauncher-linker/bionic/libc/include/unistd.h`, glibc's from
-/// `bits/confname.h`; bionic has no `_PC_SOCK_MAXBUF`, so glibc's 12 is never a
-/// target.
+/// `(bionic _PC_* value, glibc value)`. None of the twenty agree, so forwarding
+/// would answer a different question. From bionic's `unistd.h` and glibc's
+/// `bits/confname.h`; bionic has no `_PC_SOCK_MAXBUF`.
 const PATHCONF_MAP: &[(c_int, c_int)] = &[
     (0, 13),  // _PC_FILESIZEBITS
     (1, 0),   // _PC_LINK_MAX
@@ -714,14 +621,8 @@ const PATHCONF_MAP: &[(c_int, c_int)] = &[
     (19, 9),  // _PC_SYNC_IO
 ];
 
-/// bionic's `pathconf`, translated.
-///
-/// The Quest build's OpenXR loader imports it and nothing else here did, so
-/// until now it was unresolvable without `--host-libc` -- and with it, the host
-/// would have been handed bionic's selector numbers and answered a different
-/// question without complaint. The path is passed through untouched: a caller
-/// asking about `/system` would want `system_paths.cpp`'s redirection, but
-/// nothing has been seen to, and redirecting on a guess is worse than not.
+/// bionic's `pathconf`, translated. The path is passed through untouched, with no
+/// `/system` redirection, since nothing has been seen to ask.
 extern "C" fn bionic_pathconf(path: *const c_char, name: c_int) -> i64 {
     match pathconf_selector(name) {
         // SAFETY: `path` is the caller's C string, forwarded as-is to the host
@@ -772,10 +673,7 @@ mod inner_tests {
 
     #[test]
     fn the_assertion_reports_name_file_line_and_text() {
-        assert_eq!(
-            assert_report("a.cpp", 12, "x > 0"),
-            "\n*** Roblox assertion failed ***\n    a.cpp:12: x > 0"
-        );
+        assert_eq!(assert_report("a.cpp", 12, "x > 0"), "\n*** Roblox assertion failed ***\n    a.cpp:12: x > 0");
         assert_eq!(
             assert2_report("a.cpp", 12, "run", "x > 0"),
             "\n*** Roblox assertion failed ***\n    a.cpp:12 in run\n    assertion: x > 0"
@@ -840,10 +738,7 @@ mod inner_tests {
         assert_eq!(classify_sysconf(39), Sysconf::Host(30));
         assert_eq!(classify_sysconf(99_999), Sysconf::Unknown);
         for &(bionic, _) in sysconf_table::UNSUPPORTED {
-            assert!(
-                matches!(classify_sysconf(bionic), Sysconf::Unsupported(_)),
-                "{bionic} is in the unsupported list"
-            );
+            assert!(matches!(classify_sysconf(bionic), Sysconf::Unsupported(_)), "{bionic} is in the unsupported list");
         }
         // The two lists never overlap, or the mapped one would win silently
         // over a selector the generator also marked unsupported.
@@ -922,7 +817,7 @@ mod inner_tests {
             Symbol { name: c"first".as_ptr(), addr: 0x10 as *mut c_void },
             Symbol { name: c"second".as_ptr(), addr: 0x20 as *mut c_void },
             // Not UTF-8: the name reads as empty rather than stopping the load.
-            Symbol { name: b"\xff\xfe\0".as_ptr() as *const c_char, addr: 0x30 as *mut c_void },
+            Symbol { name: c"\xff\xfe".as_ptr(), addr: 0x30 as *mut c_void },
         ]);
         // SAFETY: the real accessors do exactly this with their own count.
         unsafe { *count = TABLE.0.len() };
@@ -940,11 +835,7 @@ mod inner_tests {
         let got = symbol_table(fake_table);
         assert_eq!(
             got,
-            vec![
-                ("first", 0x10 as *mut c_void),
-                ("second", 0x20 as *mut c_void),
-                ("", 0x30 as *mut c_void),
-            ]
+            vec![("first", 0x10 as *mut c_void), ("second", 0x20 as *mut c_void), ("", 0x30 as *mut c_void),]
         );
     }
 
@@ -1014,11 +905,8 @@ struct Symbol {
 /// the argument and the first entry is returned.
 type SymbolFetch = unsafe extern "C" fn(count: *mut usize) -> *const Symbol;
 
-/// Read a table of `(name, address)` pairs a C++ translation unit exports.
-///
-/// Seven copies of this lived inline, one per table, each with its own pair of
-/// raw-pointer reads. A null table is an empty one, as every copy treated it,
-/// and a name that is not UTF-8 reads as `""` rather than stopping the load.
+/// Read a table of `(name, address)` pairs a C++ translation unit exports. A null
+/// table is empty, and a non-UTF-8 name reads as `""`.
 fn symbol_table(fetch: SymbolFetch) -> Vec<(&'static str, *mut c_void)> {
     let mut count = 0usize;
     // SAFETY: each table is a static in its `.cpp` and outlives the process.
@@ -1040,13 +928,10 @@ fn symbol_table(fetch: SymbolFetch) -> Vec<(&'static str, *mut c_void)> {
 
 // ----------------------------------------------------------------------- liblog
 
-/// Android's `liblog`, implemented in `native/liblog.cpp`.
-///
-/// Roblox narrates its own startup through these, so wiring them up is what turns
-/// every later failure from silent into explained. Implemented in C++ because
-/// three of the six are variadic.
+/// Android's `liblog`, in `native/liblog.cpp` (C++ because half of them are
+/// variadic). It carries the engine's own account of startup.
 pub fn liblog_overrides() -> Vec<(&'static str, *mut c_void)> {
-    extern "C" {
+    unsafe extern "C" {
         fn cordial_liblog_symbols(count: *mut usize) -> *const Symbol;
     }
     symbol_table(cordial_liblog_symbols)
@@ -1054,22 +939,13 @@ pub fn liblog_overrides() -> Vec<(&'static str, *mut c_void)> {
 
 // -------------------------------------------------------------------- OpenSL
 
-/// OpenSL ES, implemented in `native/opensles.cpp` and backed by PipeWire via
-/// `native/pipewire_backend.cpp`.
+/// OpenSL ES, in `native/opensles.cpp`, played through PipeWire.
 ///
-/// Seven of these eight are *data* symbols (`SLInterfaceID` is a pointer to a
-/// UUID struct), and a missing data symbol fails the `DT_NEEDED` walk outright
-/// rather than at first use. Current Roblox builds reference them directly,
-/// which is why `libOpenSLES.so` can no longer be an empty library.
-///
-/// The object model (engine, output mix, buffer-queue-sourced audio players)
-/// is implemented and plays through PipeWire when it is reachable. When it is
-/// not — no library, no session, or built without `pipewire-devel` — the same
-/// `slCreateEngine` reports failure rather than pretending, only for a more
-/// specific reason than "nothing is implemented yet". See `opensles.cpp` and
-/// `pipewire_backend.cpp` for the split.
+/// Most of these are *data* symbols, and a missing one fails the `DT_NEEDED` walk
+/// at load. Where PipeWire is unreachable, `slCreateEngine` reports failure
+/// rather than pretending.
 pub fn opensles_overrides() -> Vec<(&'static str, *mut c_void)> {
-    extern "C" {
+    unsafe extern "C" {
         fn cordial_opensles_symbols(count: *mut usize) -> *const Symbol;
     }
     symbol_table(cordial_opensles_symbols)
@@ -1077,54 +953,35 @@ pub fn opensles_overrides() -> Vec<(&'static str, *mut c_void)> {
 
 // -------------------------------------------------------------------- AAudio
 
-/// Whether `CORDIAL_AUDIO` selected an AAudio mode. True for an unset
-/// variable: AAudio is the default.
-///
-/// Read from `native/aaudio.cpp` rather than from `std::env` here so that
-/// there is exactly one parser of the variable in the process. The failure
-/// this forecloses is specific: `symtab` deciding to register
-/// `libaaudio.so` while `org.fmod.FMOD.supportsAAudio()` in
-/// `native/audio_classes.cpp` says false, which would leave FMOD on the Java
-/// path with a virtual library nobody opens — an experiment that looks like
-/// it ran and did not.
+/// Whether `CORDIAL_AUDIO` selected an AAudio mode (the default). Asked of
+/// `native/aaudio.cpp` so there is one parser: otherwise `libaaudio.so` could be
+/// registered while `supportsAAudio()` says false and nothing opens it.
 pub fn aaudio_selected() -> bool {
-    extern "C" {
+    unsafe extern "C" {
         fn cordial_audio_backend_is_aaudio() -> c_int;
     }
     // SAFETY: reads a process-wide `static` decided once in aaudio.cpp.
     unsafe { cordial_audio_backend_is_aaudio() != 0 }
 }
 
-/// Prints which audio backend is in force, during startup.
-///
-/// `CORDIAL_AUDIO` was described in conversation as the intended design and
-/// then tried on a live run before it existed, where it was silently ignored.
-/// That is indistinguishable from a feature that did nothing, so the switch
-/// announces itself rather than leaving the reader to infer it from whether
-/// sound comes out.
+/// Prints which audio backend is in force, so a switch that was ignored cannot
+/// look like one that did nothing.
 pub fn announce_audio_backend() {
-    extern "C" {
+    unsafe extern "C" {
         fn cordial_audio_backend_announce();
     }
     // SAFETY: no arguments, no return; writes one line to stderr.
     unsafe { cordial_audio_backend_announce() }
 }
 
-/// AAudio, implemented in `native/aaudio.cpp` over
-/// `native/pipewire_backend.cpp`'s `CallbackStream`.
+/// AAudio, in `native/aaudio.cpp` over `pipewire_backend.cpp`'s `CallbackStream`.
 ///
-/// Unlike OpenSL ES above, none of these are linked: `libroblox.so` has no
-/// undefined `AAudio*` symbols at all. It reaches them by `dlopen`ing
-/// `libaaudio.so` and `dlsym`ing the 25 names in
-/// `docs/analysis/aaudio-contract.md` — but only after
-/// `org.fmod.FMOD.supportsAAudio()` has said yes, which is the actual gate
-/// and which was measured, not assumed; see the comment on that method.
-///
-/// So this is registered the way `android::vulkan` and `mimalloc_lib` are, as
-/// a virtual library of its own — by default, since 2026-08-22, with
-/// `CORDIAL_AUDIO=java` the way back to FMOD's Java `AudioDevice` path.
+/// Nothing is linked against these: `libroblox.so` `dlopen`s `libaaudio.so` once
+/// `FMOD.supportsAAudio()` says yes (`docs/analysis/aaudio-contract.md`), so this
+/// is registered as a virtual library. `CORDIAL_AUDIO=java` selects FMOD's Java
+/// path instead.
 pub fn aaudio_overrides() -> Vec<(&'static str, *mut c_void)> {
-    extern "C" {
+    unsafe extern "C" {
         fn cordial_aaudio_symbols(count: *mut usize) -> *const Symbol;
     }
     symbol_table(cordial_aaudio_symbols)
@@ -1139,15 +996,8 @@ pub fn aaudio_overrides() -> Vec<(&'static str, *mut c_void)> {
 
 #[cfg(test)]
 mod aaudio_tests {
-    /// The 25 names `libroblox.so` 2.734.0.917 looks up, from
-    /// `docs/analysis/aaudio-contract.md`.
-    ///
-    /// Duplicated here on purpose rather than generated from the C++ table:
-    /// this is the assertion that the table and the measurement still agree.
-    /// A typo in one entry of `aaudio.cpp`'s `kSymbols` is otherwise silent —
-    /// the guest's `dlsym` returns null for that one name, FMOD carries on
-    /// with a null function pointer, and what surfaces is a crash or a mute
-    /// stream a long way from the cause.
+    /// Duplicated from the C++ table on purpose: a typo in `kSymbols` is otherwise
+    /// a null function pointer that surfaces a long way off.
     const MEASURED: &[&str] = &[
         "AAudio_createStreamBuilder",
         "AAudioStreamBuilder_delete",
@@ -1174,6 +1024,7 @@ mod aaudio_tests {
         "AAudioStream_requestStart",
         "AAudioStream_requestStop",
         "AAudioStream_setBufferSizeInFrames",
+        "AAudioStream_waitForStateChange",
     ];
 
     #[test]
@@ -1198,29 +1049,26 @@ mod aaudio_tests {
 
 // ------------------------------------------------------------------ /system
 
-/// The path-taking libc calls, redirected for `/system` — `native/system_paths.cpp`.
-///
-/// Roblox asks for `/system/fonts/NotoSansCJK-Regular.ttc`, and on a host with
-/// no `/system` the failed lookup becomes an empty path and an unhandled
-/// `Path does not exist: ""` during app startup. `open` is variadic, which is
-/// why this lives in C++ alongside liblog rather than in `trace.rs`.
+/// The path-taking libc calls, redirected for `/system`, in
+/// `native/system_paths.cpp`. Without it a failed font lookup becomes an empty
+/// path and an unhandled exception at startup. C++ because `open` is variadic.
 pub fn system_path_overrides() -> Vec<(&'static str, *mut c_void)> {
-    extern "C" {
+    unsafe extern "C" {
         fn cordial_system_symbols(count: *mut usize) -> *const Symbol;
+        fn cordial_set_overlay_resolver(
+            resolve: unsafe extern "C" fn(*const c_char, c_int, *mut c_char, usize) -> c_int,
+        );
     }
+    // Here rather than at startup so nothing can take the table without it.
+    // SAFETY: stores one function pointer in system_paths.cpp.
+    unsafe { cordial_set_overlay_resolver(crate::android::asset::cordial_overlay_resolve) };
     symbol_table(cordial_system_symbols)
 }
 
-/// `pthread_create` — `native/thread_trace.cpp`.
-///
-/// Off by default and behaviourally identical to the unwrapped host function
-/// either way; the flag only decides whether the new thread announces its
-/// creator, its start routine and its own tid before running anything else.
-/// See `docs/analysis/flag-init.md` §29 for why this exists: the thread that
-/// runs `RbxStorage::init`'s failing `stat("")` calls was never traced back to
-/// whoever spawned it.
+/// `pthread_create`, in `native/thread_trace.cpp`: gives each thread an alternate
+/// signal stack (ADR-078); `linker::threads` also logs who created it.
 pub fn thread_overrides() -> Vec<(&'static str, *mut c_void)> {
-    extern "C" {
+    unsafe extern "C" {
         fn cordial_thread_symbols(count: *mut usize) -> *const Symbol;
     }
     symbol_table(cordial_thread_symbols)
@@ -1234,13 +1082,11 @@ pub fn thread_overrides() -> Vec<(&'static str, *mut c_void)> {
 
 // ------------------------------------------------------------------- netdb
 
-/// `getaddrinfo`/`freeaddrinfo` in bionic's layout — `native/netdb_compat.cpp`.
-///
-/// Without these the engine cannot resolve a single hostname: bionic's
-/// `AI_DEFAULT` sets a bit glibc rejects with `EAI_BADFLAGS`, and a result that
-/// did come back would have its `ai_addr` and `ai_canonname` transposed.
+/// `getaddrinfo`/`freeaddrinfo` in bionic's layout (`native/netdb_compat.cpp`).
+/// Passed through, no hostname resolves (`AI_DEFAULT` is `EAI_BADFLAGS` to glibc)
+/// and `ai_addr`/`ai_canonname` come back transposed.
 pub fn netdb_overrides() -> Vec<(&'static str, *mut c_void)> {
-    extern "C" {
+    unsafe extern "C" {
         fn cordial_netdb_symbols(count: *mut usize) -> *const Symbol;
     }
     symbol_table(cordial_netdb_symbols)
@@ -1248,14 +1094,10 @@ pub fn netdb_overrides() -> Vec<(&'static str, *mut c_void)> {
 
 // ------------------------------------------------------------ foreign frees
 
-/// `vasprintf` and `getcwd` refused in their allocating forms —
-/// `native/foreign_alloc.cpp`.
-///
-/// The engine runs its own statically linked allocator and imports no `free`,
-/// so a block glibc allocated cannot be released by it. `s_realpath` established
-/// the pattern: never produce the host allocation. ADR-040 has the measurement.
+/// `vasprintf` and allocating `getcwd`, refused (`native/foreign_alloc.cpp`): the
+/// engine's own allocator cannot free a glibc block (ADR-040).
 pub fn alloc_overrides() -> Vec<(&'static str, *mut c_void)> {
-    extern "C" {
+    unsafe extern "C" {
         fn cordial_alloc_symbols(count: *mut usize) -> *const Symbol;
     }
     symbol_table(cordial_alloc_symbols)
@@ -1265,7 +1107,7 @@ pub fn alloc_overrides() -> Vec<(&'static str, *mut c_void)> {
 mod foreign_alloc_tests {
     use super::*;
 
-    extern "C" {
+    unsafe extern "C" {
         #[link_name = "__errno_location"]
         fn libc_errno() -> *mut c_int;
     }
@@ -1297,16 +1139,45 @@ mod foreign_alloc_tests {
             let got = getcwd(buf.as_mut_ptr(), buf.len());
             assert_eq!(got, buf.as_mut_ptr());
             let want = std::env::current_dir().unwrap();
-            assert_eq!(
-                CStr::from_ptr(buf.as_ptr()).to_str().unwrap(),
-                want.to_str().unwrap()
-            );
+            assert_eq!(CStr::from_ptr(buf.as_ptr()).to_str().unwrap(), want.to_str().unwrap());
         }
     }
 
     #[test]
     fn vasprintf_is_overridden() {
         assert!(!find("vasprintf").is_null());
+    }
+}
+
+#[cfg(test)]
+mod newlocale_tests {
+    use super::*;
+
+    /// Runs itself again with a locale nobody has installed (#109), because the
+    /// environment cannot be changed safely under the other tests.
+    #[test]
+    fn newlocale_works_when_the_users_locale_is_not_installed() {
+        const MISSING: &str = "xx_XX.UTF-8";
+        if std::env::var("LC_ALL").as_deref() != Ok(MISSING) {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "bionic::newlocale_tests::newlocale_works_when_the_users_locale_is_not_installed"])
+                .env("LC_ALL", MISSING)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        let null = std::ptr::null_mut();
+        // SAFETY: literals and a null base. The host's answer is the control.
+        assert!(unsafe { libc::newlocale(libc::LC_ALL_MASK, c"".as_ptr(), null) }.is_null());
+        for name in [c"", c"C", c"POSIX", c"C.UTF-8", c"en_US.UTF-8"] {
+            let l = bionic_newlocale(libc::LC_ALL_MASK, name.as_ptr(), null);
+            assert!(!l.is_null(), "{name:?}");
+            // SAFETY: made just above and freed once.
+            unsafe { libc::freelocale(l) };
+        }
+        assert!(bionic_newlocale(libc::LC_ALL_MASK, c"ru_RU.UTF-8".as_ptr(), null).is_null());
     }
 }
 
@@ -1325,10 +1196,8 @@ mod strerror_tests {
     type Xsi = unsafe extern "C" fn(c_int, *mut c_char, usize) -> c_int;
     type Gnu = unsafe extern "C" fn(c_int, *mut c_char, usize) -> *mut c_char;
 
-    /// The engine's int-returning import must land on the POSIX contract:
-    /// zero, and the text in the caller's buffer. Reads the table the loader
-    /// consults, so an entry that was dropped fails here rather than aborting
-    /// the engine the first time a `std::system_error` is built.
+    /// Reads the table the loader consults, so a dropped entry fails here rather
+    /// than aborting the engine.
     #[test]
     fn plain_strerror_r_is_the_posix_one() {
         // SAFETY: the address is `bionic_strerror_r`, which has this signature.
@@ -1396,12 +1265,8 @@ mod netdb_tests {
         ai_next: *mut BionicAddrinfo,
     }
 
-    type Getaddrinfo = unsafe extern "C" fn(
-        *const c_char,
-        *const c_char,
-        *const BionicAddrinfo,
-        *mut *mut BionicAddrinfo,
-    ) -> c_int;
+    type Getaddrinfo =
+        unsafe extern "C" fn(*const c_char, *const c_char, *const BionicAddrinfo, *mut *mut BionicAddrinfo) -> c_int;
     type Freeaddrinfo = unsafe extern "C" fn(*mut BionicAddrinfo);
 
     fn find(name: &str) -> usize {
@@ -1460,6 +1325,50 @@ mod netdb_tests {
         }
     }
 
+    /// What the engine's import of `name` binds to: Cordial's override, else the
+    /// host's.
+    fn bound(name: &str, host: usize) -> usize {
+        function_overrides().into_iter().find(|(n, _)| *n == name).map_or(host, |(_, a)| a as usize)
+    }
+
+    #[test]
+    fn getnameinfo_and_gai_strerror_take_bionics_numbers() {
+        type Getnameinfo = unsafe extern "C" fn(*const u8, u32, *mut c_char, usize, *mut c_char, usize, c_int) -> c_int;
+        type GaiStrerror = unsafe extern "C" fn(c_int) -> *const c_char;
+        // SAFETY: Cordial's shim or the host's own, which agree on the registers.
+        let (gni, strerror) = unsafe {
+            (
+                std::mem::transmute::<usize, Getnameinfo>(bound(
+                    "getnameinfo",
+                    libc::getnameinfo as *const () as usize,
+                )),
+                std::mem::transmute::<usize, GaiStrerror>(bound(
+                    "gai_strerror",
+                    libc::gai_strerror as *const () as usize,
+                )),
+            )
+        };
+        // AF_INET, port 443, 127.0.0.1.
+        let mut sa = [2u8, 0, 1, 0xbb, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (mut host, mut serv) = ([0 as c_char; 64], [0 as c_char; 16]);
+        let text = |p: *const c_char| {
+            // SAFETY: a NUL-terminated string from the call under test.
+            unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        };
+        // bionic's NI_NUMERICHOST | NI_NUMERICSERV.
+        // SAFETY: a whole sockaddr_in and two buffers with their lengths.
+        let rc = unsafe { gni(sa.as_ptr(), 16, host.as_mut_ptr(), 64, serv.as_mut_ptr(), 16, 2 | 8) };
+        assert_eq!((rc, text(host.as_ptr()).as_str(), text(serv.as_ptr()).as_str()), (0, "127.0.0.1", "443"));
+        // An unknown family is bionic's EAI_FAMILY, not glibc's -6.
+        sa[0] = 0xff;
+        // SAFETY: as above.
+        let rc = unsafe { gni(sa.as_ptr(), 16, host.as_mut_ptr(), 64, serv.as_mut_ptr(), 16, 2 | 8) };
+        assert_eq!(rc, 5);
+        // SAFETY: the host's own answer for its EAI_NONAME, and ours for bionic's 8.
+        let (ours, hosts) = unsafe { (strerror(8), libc::gai_strerror(libc::EAI_NONAME)) };
+        assert_eq!(text(ours), text(hosts));
+    }
+
     #[test]
     fn a_numeric_lookup_returns_the_bionic_layout() {
         lookup_numeric(gai(), freeai());
@@ -1491,9 +1400,8 @@ mod netdb_tests {
     #[test]
     fn concurrent_lookups_each_come_back_whole() {
         let (gai, free) = (gai(), freeai());
-        let threads: Vec<_> = (0..8)
-            .map(|_| std::thread::spawn(move || (0..300).for_each(|_| lookup_numeric(gai, free))))
-            .collect();
+        let threads: Vec<_> =
+            (0..8).map(|_| std::thread::spawn(move || (0..300).for_each(|_| lookup_numeric(gai, free)))).collect();
         for t in threads {
             t.join().expect("a lookup thread panicked");
         }

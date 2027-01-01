@@ -1,55 +1,23 @@
 //! Who is signed in, kept across a restart, because the cookie is not enough.
 //!
-//! **The bug this finishes.** [`crate::cookies`] made the session survive a
-//! restart and the user was still on the landing page. That was measured, not
-//! assumed: with a real signed-in store restored, the engine reports five
-//! cookies held for each of four domains and the run still ends
-//! `[roblox] app ready: Landing`.
+//! Roblox asks Cordial's Java mirrors (`NativeUserJavaInterface`,
+//! `StartAppParams`) who is signed in, and told user 0 it routes to Landing
+//! without touching the network, whatever cookie [`crate::cookies`] restored
+//! (`docs/design/sign-in.md` §9).
 //!
-//! **Why.** Roblox asks Cordial who is signed in, through two Java mirrors that
-//! were hardcoded to nobody — `NativeUserJavaInterface.getUserId` returning 0
-//! with an empty `getUsername`, and `StartAppParams`' `appUserId`/`username`/
-//! `isUnder13`/`membershipType` all zeroed. `PlatformAccountRouter` runs after
-//! the cookie restore, asks the mirrors, is told user 0 with an empty name, and
-//! routes to the landing page. It never gets as far as the network, which is
-//! why the cookie being correct changed nothing.
-//!
-//! `docs/design/sign-in.md` §1.3 said these mirrors were presentation-layer
-//! only and made redundant by the cookie. **That was wrong**, and §9 of that
-//! document now says so; this module is the correction in code.
-//!
-//! **Where the identity comes from — the engine hands it over.** Its own
-//! DataModel notification carries exactly the fields the mirrors want. From the
-//! owner's own sign-in, in the engine's FastLog, values elided here as they are
-//! everywhere else in this module:
+//! The identity comes from the engine's `DID_LOG_IN` notification:
 //!
 //! ```text
 //! onDataModelNotification: Received type(DID_LOG_IN, 28), data({"username":…,
 //!   "membershipType":0,"isUnder13":false,"hasRobloxSubscription":false,
 //!   "countryCode":…,"userId":…,"displayName":…})
-//! onDataModelNotification: Received type(APP_READY, 10), data(Home)
 //! ```
 //!
-//! Cordial received that on `NativeGLJavaInterface.onDataModelNotificationCallback`,
-//! printed it — username and user id and all — and dropped it. So this module
-//! catches it, and `native/android_classes.cpp` stopped printing it.
+//! It fires on a login, not on a restore, so the launch that signs in is the one
+//! that captures it.
 //!
-//! **The bootstrap is two launches, and that is inherent rather than a defect.**
-//! `DID_LOG_IN` fires when a login happens, not when a session is restored: a
-//! run with a restored cookie and no identity reaches `Landing` and emits no
-//! notification at all, measured. So the launch that signs in is the launch that
-//! captures the identity, and every launch after it restores one. Same shape as
-//! the cookie, and for the same reason — the engine keeps neither on disk.
-//!
-//! **Privacy.** A username and a user id identify a real person, so nothing here
-//! prints either at any verbosity. [`Identity`]'s `Debug` reports lengths;
-//! reaching a value takes a named accessor, and the only callers are the write
-//! to the store and the hand-off to the mirrors. The store itself is
-//! [`crate::secrets`], the same one the cookie goes into: an item in
-//! `org.freedesktop.secrets` keyed by profile path, falling back to the old
-//! `0600` file with a warning where there is no secret service. It used to be
-//! that file unconditionally, and ADR-012 records why that was wrong and whose
-//! argument made it so.
+//! **Never print a username or user id** at any verbosity: [`Identity`]'s `Debug`
+//! reports lengths. The store is [`crate::secrets`] (ADR-012).
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -60,20 +28,14 @@ use crate::secrets::{self, Kind, Store};
 /// store has none: it is not a document anybody should open.
 const KIND: Kind = Kind::Identity;
 
-/// Bumped if the field set ever stops being what the engine's own notification
-/// carries. A store from a future version is refused rather than half-read,
-/// because a half-read identity is a client claiming to be somebody it cannot
-/// authenticate as.
+/// A store from a future schema is refused rather than half-read.
 const SCHEMA: u64 = 1;
 
 /// The identity the mirrors answer from, once something has established one.
 static CURRENT: Mutex<Option<Identity>> = Mutex::new(None);
 
-/// Who is signed in, in the engine's own field names.
-///
-/// The names are `DID_LOG_IN`'s, deliberately: the store holds what the engine
-/// said, so the same extraction reads a notification and a saved file and there
-/// is only one place that can get a field name wrong.
+/// Who is signed in, in `DID_LOG_IN`'s own field names, so one extraction reads a
+/// notification and a saved file.
 #[derive(Clone, PartialEq)]
 pub struct Identity {
     user_id: i64,
@@ -127,21 +89,14 @@ impl Identity {
     }
 }
 
-/// Whether the identity is restored and captured at all.
-///
-/// The control for every measurement in this area: same binary, same profile,
-/// one thing different — shaped after `CORDIAL_SKIP_COOKIES` because a reader
-/// who knows one should not have to learn a second convention. Deliberately
-/// separate from it, so that "the cookie is restored and the router still says
-/// Landing" stays reproducible on a signed-in profile.
+/// Whether the identity is restored and captured at all. The control,
+/// `CORDIAL_SKIP_IDENTITY`, is separate from `CORDIAL_SKIP_COOKIES` on purpose.
 pub fn enabled() -> bool {
     std::env::var_os("CORDIAL_SKIP_IDENTITY").is_none()
 }
 
-/// Where the store would live as a file, for the profile this instance runs.
-///
-/// Kept because a `Store::File` fallback still puts one there. Use
-/// [`where_kept`] for anything a person reads.
+/// Where the store would live as a file, for the `Store::File` fallback. For
+/// anything a person reads, use [`where_kept`].
 pub fn path() -> PathBuf {
     crate::profile::active().join(KIND.name())
 }
@@ -151,17 +106,17 @@ pub fn where_kept() -> String {
     secrets::where_kept(secrets::active(), &crate::profile::active(), KIND)
 }
 
-/// Pull an identity out of the engine's field names.
+/// The account last known to be signed in, for telling accounts apart. Nothing
+/// may print it.
+pub fn current_user_id() -> Option<i64> {
+    CURRENT.lock().ok()?.as_ref().map(Identity::user_id)
+}
+
+/// Pull an identity out of the engine's field names, for both the notification and
+/// the disk.
 ///
-/// Shared by the notification path and the on-disk path on purpose: the store
-/// holds the same names, so a field renamed in one place fails in both rather
-/// than in whichever was forgotten.
-///
-/// **A zero user id is refused.** Zero is exactly what the mirrors said before
-/// this module existed, so storing it would persist "nobody is signed in" as
-/// though it were an account and hand it back on every launch thereafter. The
-/// same goes for an empty username: an identity that cannot name itself is not
-/// one the app shell can render, and the honest state is no identity at all.
+/// **A zero user id or empty username is refused**: it is "nobody is signed in",
+/// and storing it would hand that back as an account on every launch.
 fn from_fields(v: &serde_json::Value) -> Option<Identity> {
     let user_id = v.get("userId")?.as_i64()?;
     let username = v.get("username")?.as_str()?.to_string();
@@ -171,25 +126,14 @@ fn from_fields(v: &serde_json::Value) -> Option<Identity> {
     Some(Identity {
         user_id,
         username,
-        display_name: v
-            .get("displayName")
-            .and_then(|d| d.as_str())
-            .unwrap_or_default()
-            .to_string(),
+        display_name: v.get("displayName").and_then(|d| d.as_str()).unwrap_or_default().to_string(),
         // Absent rather than zero if the engine ever stops sending it: these
         // three are what a signed-out client already claims, so defaulting to
         // them cannot invent a membership or a subscription.
         membership_type: v.get("membershipType").and_then(|m| m.as_i64()).unwrap_or(0),
         is_under13: v.get("isUnder13").and_then(|u| u.as_bool()).unwrap_or(false),
-        has_subscription: v
-            .get("hasRobloxSubscription")
-            .and_then(|s| s.as_bool())
-            .unwrap_or(false),
-        country_code: v
-            .get("countryCode")
-            .and_then(|c| c.as_str())
-            .unwrap_or_default()
-            .to_string(),
+        has_subscription: v.get("hasRobloxSubscription").and_then(|s| s.as_bool()).unwrap_or(false),
+        country_code: v.get("countryCode").and_then(|c| c.as_str()).unwrap_or_default().to_string(),
     })
 }
 
@@ -199,13 +143,8 @@ pub fn parse(data: &str) -> Option<Identity> {
     from_fields(&v)
 }
 
-/// Read the store back.
-///
-/// Missing, unreadable, malformed and future-schema all mean "nobody is signed
-/// in", which is the honest answer and the one that presents as an ordinary
-/// signed-out launch rather than as a failure to start. Refusing to launch over
-/// a damaged identity file would turn "you were logged out" into "the client
-/// will not open", which is strictly worse.
+/// Read the store back. Missing, malformed and future-schema all mean "nobody is
+/// signed in"; a damaged file must not stop the client launching.
 pub fn load(dir: &Path) -> Option<Identity> {
     load_from(secrets::active(), dir)
 }
@@ -229,11 +168,7 @@ pub fn save(dir: &Path, id: &Identity) -> std::io::Result<()> {
 fn save_to(store: Store, dir: &Path, id: &Identity) -> std::io::Result<()> {
     let body = serde_json::json!({
         "schema": SCHEMA,
-        // Not decoration: this is a live account identity, and where it falls
-        // back to a file it lands in a directory people copy around. The one
-        // thing that stops it being pasted into an issue is somebody reading
-        // this line first. It used to say "keep this file at 0600", which is
-        // advice that only means anything in one of the two places it can be.
+        // A live account identity, possibly in a file people copy around.
         "warning": "a live Roblox identity; treat it as personal data and keep it out of any bug report",
         "userId": id.user_id,
         "username": id.username,
@@ -246,24 +181,15 @@ fn save_to(store: Store, dir: &Path, id: &Identity) -> std::io::Result<()> {
     secrets::save(store, dir, KIND, &format!("{body}\n"))
 }
 
-/// Remove the store.
-///
-/// Absent is success: there was nothing signed in, which is the state this is
-/// trying to reach. [`crate::secrets::erase`] removes the item *and* any
-/// plaintext file left over from a machine that once had no secret service, and
-/// it overwrites that file before unlinking it — an identity nobody signed out
-/// of is the failure `observe_logout` exists to prevent.
-pub fn erase(dir: &Path) -> std::io::Result<()> {
-    erase_from(secrets::active(), dir)
-}
-
+/// Remove the store. Absent is success. [`crate::secrets::erase`] also
+/// overwrites any plaintext fallback file, and may leave it empty.
 fn erase_from(store: Store, dir: &Path) -> std::io::Result<()> {
     secrets::erase(store, dir, KIND)
 }
 
 /// Push an identity into the mirrors `native/android_classes.cpp` answers from.
 fn publish(id: &Identity) {
-    cordial_linker_sys::game_activity::identity_publish(
+    cordial_native::game_activity::identity_publish(
         id.user_id,
         &id.username,
         &id.display_name,
@@ -273,34 +199,36 @@ fn publish(id: &Identity) {
     );
 }
 
-/// The sink `native/android_classes.cpp` calls with a `DID_LOG_IN` payload.
-///
-/// Runs on whichever thread the engine delivered the notification on, so it
-/// does the parse and the write here rather than setting a flag for the looper:
-/// unlike the cookie jar, none of this calls back into the engine, and a login
-/// that is not written before the process dies is a login the user has to do
-/// again.
+/// The sink `native/android_classes.cpp` calls with a `DID_LOG_IN` payload. Writes
+/// here, on the engine's thread, since none of it calls back into the engine and
+/// an unwritten login is lost with the process.
 ///
 /// # Safety
 ///
-/// `data`, if non-null, must be a nul-terminated C string valid for the
-/// duration of the call. Only `native/android_classes.cpp` ever calls this,
-/// through the function pointer [`cordial_linker_sys::game_activity::identity_set_sinks`]
-/// installs, and it holds to that contract.
+/// `data`, if non-null, must be a nul-terminated C string valid for the call.
 pub unsafe extern "C" fn observe_login(data: *const std::ffi::c_char) {
-    if data.is_null() || !enabled() {
+    // SAFETY: the C side passes a nul-terminated buffer that outlives the call.
+    if let Some(data) = unsafe { crate::ffi_util::borrow_request(data) } {
+        login_notification(data);
+    }
+}
+
+fn login_notification(data: &std::ffi::CStr) {
+    // Before the identity gate: a link held for the sign-in (#151) needs to know
+    // the shell signed in whether or not this module is keeping the identity.
+    crate::deeplink::note_sign_in();
+    if !enabled() {
         return;
     }
-    // SAFETY: the C side passes a nul-terminated buffer that outlives the call.
-    let data = unsafe { std::ffi::CStr::from_ptr(data) };
     let Ok(data) = data.to_str() else { return };
 
     let Some(id) = parse(data) else {
         // Said out loud, with a size rather than the payload. A notification
         // that arrived and did not parse is a different failure from one that
         // never arrived, and only one of them is Cordial's to fix.
-        println!(
-            "  [identity] a login notification of {} bytes did not carry a usable identity",
+        tracing::warn!(
+            target: "identity",
+            "[identity] a login notification of {} bytes did not carry a usable identity",
             data.len()
         );
         return;
@@ -311,71 +239,77 @@ pub unsafe extern "C" fn observe_login(data: *const std::ffi::c_char) {
         *current = Some(id.clone());
     }
     publish(&id);
+    crate::web_cookies::signed_in(id.user_id);
+    // Or a web window opened in the next half minute would be given the login
+    // from before this one.
+    crate::cookies::mark_dirty();
 
-    // Written every time, including when it matches what was already restored.
-    // Skipping the identical case was tried and is wrong twice over: the store
-    // can have been removed or damaged since the launch that read it, and — the
-    // reason it was noticed — "nothing was written because nothing changed" is
-    // indistinguishable from "the notification never reached the sink", which
-    // is the one thing this whole path needs to be able to demonstrate. A
-    // handful of small writes per session buys that.
+    // Written even when unchanged: the store may have been removed since it was
+    // read, and the log line shows the notification reached here.
     let dir = crate::profile::active();
     match save(&dir, &id) {
-        Ok(()) => println!(
-            "  [identity] signed in; saved to {} (username {} bytes)",
+        Ok(()) => tracing::info!(
+            target: "identity",
+            "[identity] signed in; saved to {} (username {} bytes)",
             where_kept(),
             id.username().len()
         ),
         // Named at the moment it happens rather than left to be discovered next
         // launch: "you are still signed out tomorrow" is a surprise, and this
         // is the only place that knows why.
-        Err(e) => eprintln!("[identity] the identity was not saved: {e}"),
+        Err(e) => tracing::warn!(target: "identity", "[identity] the identity was not saved: {e}"),
     }
 }
 
-/// The sink called on `DID_LOG_OUT`.
-///
-/// **A stale identity that outlives a logout is worse than none.** It would
-/// make the next launch present a signed-in shell for an account whose cookie
-/// the server has already invalidated — a client that looks logged in and
-/// cannot fetch anything, which is the hardest state to diagnose from a user's
-/// description of it.
+/// The sink called on `DID_LOG_OUT`. A stale identity after a logout would
+/// present a signed-in shell for a cookie the server has invalidated.
 pub extern "C" fn observe_logout() {
     if !enabled() {
         return;
     }
     let had = CURRENT.lock().map(|mut c| c.take().is_some()).unwrap_or(false);
-    cordial_linker_sys::game_activity::identity_clear();
-    let dir = crate::profile::active();
-    match erase(&dir) {
-        Ok(()) if had => println!("  [identity] signed out; the saved identity is gone"),
-        Ok(()) => {}
-        Err(e) => eprintln!("[identity] could not remove the saved identity: {e}"),
+    cordial_native::game_activity::identity_clear();
+    if had {
+        crate::web_cookies::forget();
+    }
+    forget_stored(had, crate::secrets::active(), &crate::profile::active());
+}
+
+/// The stored half of a sign-out. The engine also announces one when it starts with
+/// no login, which is what a locked keyring or a missing Secret portal gives it. What
+/// is stored then is only out of reach, and a marker would erase it at the next launch.
+fn forget_stored(had: bool, store: Store, dir: &Path) {
+    if !had {
+        return;
+    }
+    match erase_from(store, dir) {
+        Ok(()) => tracing::info!(target: "identity", "[identity] signed out; the saved identity is gone"),
+        Err(e) => tracing::warn!(target: "identity", "[identity] could not remove the saved identity: {e}"),
+    }
+    if crate::cookies::enabled()
+        && let Err(e) = crate::cookies::erase_from(store, dir, had)
+    {
+        tracing::warn!(target: "identity", "[identity] could not remove the saved cookies: {e}");
     }
 }
 
 /// Hand a saved identity to the mirrors, and say whether there was one.
 ///
-/// **Must run before `StartAppParams` is built**, which happens inside
-/// `nativeAppBridgeV2StartAppWithParams` — those four fields are copied out of
-/// the mirrors at construction and never asked for again, so an identity that
-/// arrives afterwards reaches `NativeUserJavaInterface` and not the app-start
-/// parameters, and the two then disagree about who is signed in.
-///
-/// Unlike the cookie restore this has no ordering constraint against the engine
-/// at all, because it touches none of it: the mirrors live in Cordial's own
-/// framework layer, not in `libroblox.so`. That is why it can run before the
-/// library is even loaded, and it does.
+/// **Must run before `StartAppParams` is built** (inside
+/// `nativeAppBridgeV2StartAppWithParams`), which copies these fields once. It
+/// touches only Cordial's framework layer, so it can run before the library is
+/// loaded.
 pub fn restore() -> bool {
     if !enabled() {
-        println!("  [identity] off (CORDIAL_SKIP_IDENTITY); the mirrors will report nobody");
+        tracing::info!(target: "identity", "[identity] off (CORDIAL_SKIP_IDENTITY); the mirrors will report nobody");
         return false;
     }
     let dir = crate::profile::active();
     let Some(id) = load(&dir) else { return false };
     publish(&id);
-    println!(
-        "  [identity] restored a signed-in user from {} (username {} bytes)",
+    tracing::debug!(
+        target: "identity",
+        "[identity] restored a signed-in user from {} (username {} bytes)",
         where_kept(),
         id.username().len()
     );
@@ -385,54 +319,42 @@ pub fn restore() -> bool {
     true
 }
 
-/// `NativeSettingsInterface.nativeSetUserId(String)` — the engine's own copy.
+/// `NativeSettingsInterface.nativeSetUserId(String)`: the engine's own copy.
 ///
-/// **A third place identity has to be threaded through, and the mirrors alone
-/// are not enough without it.** With the mirrors filled in and this one not
-/// called, `CORDIAL_TRACE_IDENTITY=1` shows the engine asking all six of
-/// `NativeUserJavaInterface`'s methods four times each and being told a real
-/// user, and the run still ends `app ready: Landing`. The mirrors are what
-/// Cordial's Java side answers; this is what the engine keeps for itself.
-///
-/// A `String`, not a number — that is the exported signature, read out of the
-/// dex in `docs/design/sign-in.md` §2.1, where it was recorded as never called
-/// by anything in this repository.
-///
-/// Called from `load.rs` beside the cookie restore, for the reason recorded
-/// there: the natives on this class do nothing until
+/// **The mirrors alone are not enough**: without this call the engine reads a
+/// real user from them and still lands on `Landing`. A `String`, not a number
+/// (`docs/design/sign-in.md` §2.1). Does nothing until
 /// `nativeAppBridgeV2InitWithParams` has run.
 ///
 /// # Safety
 ///
-/// `set_native` must be a live pointer to the exported `nativeSetUserId`,
-/// resolved via a symbol lookup against the loaded `libroblox.so` (never
-/// unloaded) -- the same contract
-/// [`cordial_linker_sys::game_activity::call_static_strings`] documents.
+/// `set_native` must be a live pointer to the exported `nativeSetUserId` of the
+/// loaded `libroblox.so`, the contract
+/// [`cordial_native::game_activity::call_static_strings`] documents.
 pub unsafe fn push_user_id(set_native: *mut std::ffi::c_void) -> bool {
     let Some(id) = CURRENT.lock().ok().and_then(|c| c.clone()) else {
         return false;
     };
     // SAFETY: `set_native` is a native resolved via a symbol lookup against the loaded libroblox.so, which is never unloaded.
-    match unsafe { cordial_linker_sys::game_activity::call_static_strings(
-        set_native,
-        "com/roblox/engine/jni/NativeSettingsInterface",
-        &[&id.user_id.to_string()],
-    ) } {
+    match unsafe {
+        cordial_native::game_activity::call_static_strings(
+            set_native,
+            "com/roblox/engine/jni/NativeSettingsInterface",
+            &[&id.user_id.to_string()],
+        )
+    } {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("[identity] nativeSetUserId failed: {e}");
+            tracing::warn!(target: "identity", "[identity] nativeSetUserId failed: {e}");
             false
         }
     }
 }
 
-/// Install the sinks the notification handler reports through.
-///
-/// Separate from anything that registers with the engine, so that the control
-/// run — same binary, `CORDIAL_SKIP_IDENTITY=1` — differs in exactly whether
-/// anything is listening, rather than in whether a class exists.
+/// Install the sinks the notification handler reports through. Separate, so that
+/// the control run differs only in whether anything is listening.
 pub fn listen() {
-    cordial_linker_sys::game_activity::identity_set_sinks(observe_login, observe_logout);
+    cordial_native::game_activity::identity_set_sinks(observe_login, observe_logout);
 }
 
 #[cfg(test)]
@@ -443,11 +365,8 @@ mod tests {
     /// The name the file store uses, for the tests that look at the file.
     const FILE: &str = KIND.name();
 
-    /// Pinned to the file store rather than run against whatever
-    /// `secrets::active()` resolves to on this machine — a unit test that
-    /// reached into a developer's real keyring would behave differently on the
-    /// one machine where behaviour matters, and would leave rows in it. The
-    /// keyring path is tested as itself, in `secrets.rs`.
+    /// Pinned to the file store: a unit test must not touch a developer's real
+    /// keyring. That path is tested in `secrets.rs`.
     fn save(dir: &Path, id: &Identity) -> std::io::Result<()> {
         save_to(Store::File, dir, id)
     }
@@ -474,11 +393,17 @@ mod tests {
     }
 
     #[test]
+    fn a_logout_with_nobody_signed_in_leaves_no_sign_out_behind() {
+        let dir = scratch("nobody-out");
+        forget_stored(false, Store::None, &dir);
+        assert!(!dir.join(FILE).exists() && !dir.join("cookies").exists());
+        forget_stored(true, Store::None, &dir);
+        assert!(dir.join(FILE).exists() && dir.join("cookies").exists());
+    }
+
+    #[test]
     fn the_notification_the_engine_sends_yields_an_identity() {
-        // The field names are the engine's, read off a real `DID_LOG_IN` line
-        // in the engine's own FastLog. Getting one of them wrong is silent —
-        // the parse returns None and the client is simply logged out again —
-        // so the names are worth pinning down in a test.
+        // The engine's field names; a wrong one parses as silently logged out.
         let id = parse(SAMPLE).expect("a real DID_LOG_IN payload must parse");
         assert_eq!(id.user_id(), 12345);
         assert_eq!(id.username(), "testuser");
@@ -491,9 +416,8 @@ mod tests {
 
     #[test]
     fn nobody_signed_in_is_not_an_identity() {
-        // Zero is exactly what the mirrors answered before this module existed.
-        // Persisting it would hand "nobody" back on every launch afterwards as
-        // though it were an account, and the restore would report success.
+        // Persisted, "nobody" would come back on every launch as though it were
+        // an account, and the restore would report success.
         assert!(parse(r#"{"userId":0,"username":""}"#).is_none());
         assert!(parse(r#"{"userId":0,"username":"someone"}"#).is_none());
         assert!(parse(r#"{"userId":12345,"username":""}"#).is_none());
@@ -544,7 +468,8 @@ mod tests {
         save(&dir, &parse(SAMPLE).unwrap()).unwrap();
         erase(&dir).unwrap();
         assert!(load(&dir).is_none());
-        assert!(!dir.join(FILE).exists());
+        // Only the empty marker is left (`secrets::erase`).
+        assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), b"");
         // And erasing what is not there is success, not an error to report.
         assert!(erase(&dir).is_ok());
     }

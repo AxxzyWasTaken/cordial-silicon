@@ -15,7 +15,7 @@
 # and CORDIAL_XR_FRAME_LOG=<file> for one line per xrEndFrame.
 # CORDIAL_XR_INPUT_LOG=1 logs, in the run log on one clock, every action
 # state, space-location flag and event that changes, each haptic call, and a
-# one-second summary (guest_xr_input.rs).
+# one-second summary (guest/xr/input.rs).
 #
 # The frame log's format, two decimal integers a line, one line per
 # xrEndFrame the engine calls: the monotonic time of that call in
@@ -51,4 +51,9 @@ rc=${PIPESTATUS[0]}
 end=$(date +%s.%N)
 echo "exit=$rc elapsed=$(echo "$end - $start" | bc)s" | tee -a $S/runs/$name.log
 flog=$(ls -t $XDG_DATA_HOME/cordial/profiles/vrprobe/quest/data/files/appData/logs/*_last.log 2>/dev/null | head -1)
-[ -n "$flog" ] && cp "$flog" $S/runs/$name.flog
+# Only this run's: one that dies early leaves the previous run's as the newest.
+if [ -n "$flog" ] && [ "$(stat -c %Y "$flog")" -ge "${start%.*}" ]; then
+  cp "$flog" $S/runs/$name.flog
+else
+  echo "no engine log from this run" | tee -a $S/runs/$name.log
+fi

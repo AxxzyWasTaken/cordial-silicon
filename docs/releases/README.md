@@ -6,6 +6,11 @@ See any recent one for the shape; `AGENTS.md` has the rules that govern the
 prose, including the one that matters most: **release notes say what is
 broken**, about a third of the way down.
 
+Wrap the notes like any other file here. GitHub shows every newline in a release
+body as a line break, so `attach-to-release.yml` joins the lines with
+`.github/scripts/unwrap_notes.py` when it creates the page. If you create or edit
+a release page by hand, run the notes through that script first.
+
 This page is the other half — the mechanical part, which until v0.15.1 was
 written down nowhere.
 
@@ -19,24 +24,24 @@ name. That check earned its keep; nothing else would have noticed.
 
 | File | Why it matters |
 |---|---|
-| `Cargo.toml` (`[workspace.package] version`) | The one true version. `crates/cordial-shell/src/version.rs` reads it, the window title shows it, `cordial-update` sends it in the User-Agent. A CI gate refuses a tag that disagrees with it. |
-| `Cargo.lock` | Holds all five workspace crates' versions. `cargo update --workspace` rewrites them; `cargo metadata` alone does **not**. |
+| `Cargo.toml` (`[workspace.package] version`) | The one true version. `crates/cordial-host-core/src/version.rs` reads it, the window title shows it, `cordial-update` sends it in the User-Agent. A CI gate refuses a tag that disagrees with it. |
+| `Cargo.lock` | Holds every workspace crate's version. `cargo update --workspace` rewrites them; `cargo metadata` alone does **not**. |
 | `docs/releases/vX.Y.Z.md` | The notes. |
-| `packaging/aur/cordial/PKGBUILD` (`pkgver`) | Its `source=` pins `#tag=v$pkgver`, so a stale value publishes the wrong release. |
-| `packaging/aur/cordial/.SRCINFO` (`pkgver` **and** the `source =` line) | Hand-maintained deliberately — there is no `makepkg` on the development host. Two lines, not one. See [PUBLISHING.md](../../packaging/aur/PUBLISHING.md). |
+| `packaging/aur/cordial/PKGBUILD` (`pkgver`, and the first checksum back to `SKIP`) | Its `source=` pins `#tag=v$pkgver`, so a stale value publishes the wrong release. |
+| `packaging/aur/cordial/.SRCINFO` (`pkgver` **and** the `source =` line) | Two lines, not one. Generate it with `makepkg --printsrcinfo`; see [PUBLISHING.md](../../packaging/aur/PUBLISHING.md). |
 | `packaging/io.github.luohoa97.Cordial.metainfo.xml` | AppStream shows the newest `<release>` as "what's new", so the top entry is the one that is read. |
 
 `CHANGELOG.md` is **not** in this list. It stops at 0.6.0 by design; everything
-from 0.7.0 onward lives here instead.
+from 0.8.0 onward lives here instead, and 0.7.0's notes are only on its release page.
 
 ## Two traps worth knowing before you tag
 
-**`release.yml` has a `paths` filter, and a tag can miss it entirely.** It
-builds on `crates/**`, `native/**`, `third_party/**`, `Cargo.lock` and
-`Cargo.toml`. A tag placed on a commit already on `main` pushes no new commits,
-so nothing matches and no build runs — which left v0.11.0 tagged twice with
-nothing built. A release commit that bumps `Cargo.toml` and `Cargo.lock` clears
-the filter by construction; a tag on an older commit does not.
+**If a tag has no `Native packages` run, start one by hand.** GitHub does not
+apply a workflow's `paths` filter to tag pushes, so every tag should get one.
+v0.11.0 was tagged twice with no build and no release page, and why is not known.
+`release.yml` keeps `workflow_dispatch` for that: run it on the tag. The apt,
+dnf, pacman and AUR checksum workflows do not follow a run started by hand, so
+start the first three with that run's `run_id` and the last with the tag.
 
 **Publishing is tag-only.** apt, dnf and pacman publish only when the triggering
 run's `head_branch` starts with `v`. A push to `main` builds and is then
@@ -54,25 +59,25 @@ it needs a `v*` policy added there first.
 
    `packaging/aur/cordial-bin/` is bumped *after* the release exists, in its own
    commit (`Bump cordial-bin to 0.20.1` was one), because its PKGBUILD pins the
-   release asset's URL and sha256 and neither exists until CI has built the
-   package.
+   release asset's sha256, which does not exist until CI has built the
+   package. That commit also fills in `cordial`'s checksum of the tag.
 4. Watch `Native packages`, `Flatpak` and `Publish Arch packaging` on the tag.
    The three publishers should run for the tag and skip for `main`. The Flatpak
    remote follows the push to `main` instead: a run whose commit carries a `v*`
    tag points `stable` at that build, and any other run carries the published
    `stable` forward unchanged.
 
-   Pushing to the AUR is not part of any workflow. See
+   The AUR is pushed by `aur-push.yml` if it has a key, and by hand if not. See
    [PUBLISHING.md](../../packaging/aur/PUBLISHING.md).
-5. Avoid pushing again to `main` while those are in flight — each push
-   supersedes the previous run through its concurrency group, and a runs list
-   full of `cancelled` reads exactly like breakage.
+5. Avoid pushing again to `main` while those are in flight: `release.yml` cancels
+   its previous run for the same branch, and a runs list full of `cancelled`
+   reads exactly like breakage.
 
 If `Publish Arch packaging` does refuse a tag after the fact, fix `pkgver` on
 `main` and re-run it with `workflow_dispatch` and the tag as its input: it
 checks out the ref it is dispatched on, so a corrected `main` satisfies it
 without moving the tag. Moving a published tag is not the answer — workflows are
-usually still building against it.
+usually still building against it, and the AUR's checksums stop matching.
 
 ## The docs site lists releases by itself
 

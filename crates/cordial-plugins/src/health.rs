@@ -1,25 +1,7 @@
 //! The last thing that went wrong with each plugin, for the settings window.
 //!
-//! **A plugin that fails is currently invisible, and that is the gap.** If its
-//! process cannot start -- no Deno on the machine, an `entry` naming a file
-//! that is not there, a syntax error -- or if it exits on its own mid-session,
-//! the only trace is a `println!` that a packaged launch has no terminal for
-//! and a line in `plugin.log` that nobody thinks to open. In Settings the row
-//! looks exactly like a plugin that is working and simply has not done
-//! anything yet.
-//!
-//! Same shape as [`crate::denials`], deliberately: a small JSON file in the
-//! profile, written by the runtime and read by the shell, because those are two
-//! processes and a file is the only thing they both already agree on. It is
-//! per profile for the same reason grants are (ADR-013) -- a plugin can fail in
-//! one profile's environment and be fine in another's, and reporting the first
-//! against the second would be a lie about the profile you are looking at.
-//!
-//! **Only the most recent failure per plugin is kept.** A history would need
-//! rotation and a cap and a policy about what to discard, which is the scope
-//! `plugin_host::append_plugin_log` already declines to take on for the same
-//! reason. What a person needs in a settings window is "is this thing broken,
-//! and what did it say" -- and the answer to that is the last one.
+//! Without it a plugin that cannot start looks like a working one. A per-profile JSON file
+//! (ADR-013), written by the runtime and read by the shell.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,12 +18,8 @@ pub struct Failure {
     pub when: u64,
 }
 
-/// How the message for an update that is waiting on the user begins.
-///
-/// The runtime writes it and the settings window recognises it, so it lives
-/// here: an update the profile has not approved is not a failure, and a row
-/// that said "Failed" over it would send someone looking for a fault that is
-/// not there.
+/// How the message for an update waiting on the user begins. Shared by the runtime that writes it
+/// and the settings window that recognises it: it is not a failure and must not show as one.
 pub const NEEDS_APPROVAL: &str = "Update needs approval";
 
 /// Whether `message` is a [`NEEDS_APPROVAL`] notice rather than a failure.
@@ -57,17 +35,10 @@ pub fn path_in(profile_dir: &Path) -> PathBuf {
     profile_dir.join("plugin-health.json")
 }
 
-/// Read the record, or an empty one.
-///
-/// **A malformed file reads as "nothing has failed" rather than as an error.**
-/// This is the diagnostic; making the diagnostic itself able to fail loudly
-/// would be the same inversion `append_plugin_log` avoids, and the worst case
-/// is a settings window that does not warn about something it could have.
+/// Read the record, or an empty one. A malformed file reads as nothing failed: the diagnostic
+/// must not itself fail loudly.
 pub fn load(path: &Path) -> Record {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
 }
 
 fn save(path: &Path, record: &Record) -> std::io::Result<()> {
@@ -75,39 +46,33 @@ fn save(path: &Path, record: &Record) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let text = serde_json::to_string_pretty(record).unwrap_or_else(|_| "{}".into());
-    // Written aside and renamed, like `denials::save` and
-    // `flag_document::write`: the shell reads this file while the runtime
-    // writes it, and a half-written document would read as "nothing has
-    // failed" -- which is the one wrong answer this module must not give.
+    // Written aside and renamed: the shell reads this while the runtime writes it, and a half
+    // document would read as "nothing has failed".
     let tmp = path.with_extension("json.new");
     std::fs::write(&tmp, format!("{text}\n"))?;
     std::fs::rename(&tmp, path)
 }
 
 fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// Record that `plugin` failed, replacing whatever it last said.
 pub fn record(path: &Path, plugin: &str, message: &str) -> std::io::Result<()> {
+    // One plugin can crash, on its own thread, while another is being started.
+    let _lock = crate::denials::lock(path)?;
     let mut rec = load(path);
     rec.insert(plugin.to_string(), Failure { message: message.to_owned(), when: now() });
     save(path, &rec)
 }
 
-/// Forget `plugin`'s failure, because it has just started cleanly.
-///
-/// **Clearing is as important as recording.** A warning that stays after the
-/// thing is fixed teaches people to ignore warnings, which costs more than the
-/// one it was pointing at -- and with hot reload the ordinary case is a plugin
-/// that fails, gets edited, and works, several times a minute.
-///
-/// Writes nothing when there was nothing to clear, so a healthy launch does not
-/// touch the disk once per plugin.
+/// Forget `plugin`'s failure, because it has just started cleanly: a warning that stays after the
+/// fix teaches people to ignore warnings. Writes nothing if there was nothing to clear.
 pub fn clear(path: &Path, plugin: &str) -> std::io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let _lock = crate::denials::lock(path)?;
     let mut rec = load(path);
     if rec.remove(plugin).is_none() {
         return Ok(());
@@ -120,11 +85,7 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("cordial-health-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        path_in(&dir)
+        path_in(&crate::scratch(name))
     }
 
     #[test]
@@ -161,6 +122,19 @@ mod tests {
         let rec = load(&p);
         assert!(!rec.contains_key("a"), "a's failure must be gone");
         assert!(rec.contains_key("b"), "b's must not be");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn plugins_failing_at_the_same_moment_are_all_recorded() {
+        let p = scratch("together");
+        std::thread::scope(|scope| {
+            for plugin in 0..8 {
+                let p = &p;
+                scope.spawn(move || record(p, &format!("p{plugin}"), "boom").unwrap());
+            }
+        });
+        assert_eq!(load(&p).len(), 8);
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 

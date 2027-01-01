@@ -1,7 +1,7 @@
 # ADR-028: X11 input comes from XInput2, with the warp as the fallback
 
 **Status:** accepted
-**Related:** [ADR-024](ADR-024-x11-is-supported-again.md), [ADR-011](ADR-011-wayland-and-libadwaita.md), [ADR-009](ADR-009-input-capture-and-injection.md)
+**Related:** [ADR-024](ADR-024-x11-is-supported-again.md), [ADR-011](ADR-011-wayland-and-libadwaita.md), [ADR-009](ADR-009-capture-yes-overlay-injection-no.md)
 
 ## Decision
 
@@ -18,7 +18,7 @@ rather than asking its author to wait for XI2: the work is not a stopgap that
 gets thrown away, it is the branch that runs when the modern one is
 unavailable.
 
-Concretely, in `crates/cordial-runtime/src/android/window.rs`:
+Concretely, in `crates/cordial-runtime/src/android/x11.rs`:
 
 - **Pointer motion comes from `XI_RawMotion`**, not `MotionNotify`, and the
   pointer lock stops warping. `XIQueryVersion` negotiates, `XISelectEvents`
@@ -27,13 +27,13 @@ Concretely, in `crates/cordial-runtime/src/android/window.rs`:
 - **The grab and the cursor hiding do not change.** `XGrabPointer` with
   `confine_to` set to Cordial's own window, and `XDefineCursor` with a 1×1
   bitmap. Not `XFixesHideCursor`: the bitmap needs no library Cordial does not
-  already have open, and `window.rs` loads Xlib by `dlsym` by hand rather than
+  already have open, and `x11.rs` loads Xlib by `dlsym` by hand rather than
   through a crate, so every additional `.so` is a new failure mode on somebody
   else's distribution.
 - **Scroll comes from valuator axes** rather than core buttons 4–7, which needs
   XI 2.1.
 - **Touch becomes available** through `XI_TouchBegin`/`Update`/`End`, which
-  needs XI 2.2. `window.rs` already records that "X11 core input has no touch at
+  needs XI 2.2. `x11.rs` already records that "X11 core input has no touch at
   all"; this is what changes that, if anyone wants it.
 
 ## Why
@@ -90,25 +90,25 @@ deduce; on XI2 it is a field.
 
 ## What the user sees when XI2 is missing
 
-**The "Use system mouse acceleration settings" row is disabled, pinned to
+**The "Mouse acceleration" row is disabled, pinned to
 "Cursor and camera", and says why.** Not merely greyed out: pinned to the value
 that is actually in force.
 
-That row offers "Only the cursor" and "Cursor and camera", and what it really
+That row offers "Cursor only" and "Cursor and camera", and what it really
 decides is whether the desktop's pointer profile reaches the *camera*. On
 Wayland both are answerable, because `zwp_relative_pointer_v1` delivers the
 accelerated and unaccelerated delta side by side and the setting picks one. On
 X11 with XI2 the same is true of `raw_values` and `valuators`. Without XI2
-there is only the accelerated number, so "Only the cursor" cannot be honoured
+there is only the accelerated number, so "Cursor only" cannot be honoured
 and the camera follows the desktop profile whatever the row says.
 
-Greying the row while it still displayed "Only the cursor" would therefore
+Greying the row while it still displayed "Cursor only" would therefore
 state something false about the running system. Disabling it *and* moving it to
 "Cursor and camera" states the truth, and the subtitle carries the reason —
 that this X session offers no XInput2, so Cordial cannot separate the
 acceleration the server already applied.
 
-This is the same judgement `settings.rs` already made one step away, and its
+This is the same judgement `settings/general.rs` already made one step away, and its
 comment is worth honouring rather than re-deriving: there is no "never" option
 because while the cursor is unlocked the compositor hands over an
 already-accelerated absolute position, and an entry that silently does nothing
@@ -125,7 +125,7 @@ when the greying goes in, and the fix is the same code.
 
 **After [PR #22](https://github.com/luohoa97/cordial/pull/22) lands, not
 alongside it.** That change rewrites the same pointer path, and CLAUDE.md names
-`window.rs` as a file parallel work has already collided on more than once.
+`x11.rs` as a file parallel work has already collided on more than once.
 PR #22's warp-based lock is a working improvement on the grab-only capture that
 preceded it and should land on its own terms. The warp and its
 `ignore_next_warp` latch are **not** deleted afterwards: they become the branch
@@ -145,3 +145,15 @@ reasoning about what the field ought to mean.
 **The keyboard took a week and the answer was one number.** `nativePassKeyEvent` wants Linux evdev codes; it was being handed Android keycodes. Exactly one key worked, `D`, because `AKEYCODE_D` and `KEY_D` are both 32, and Alt made the character jump, because `AKEYCODE_ALT_LEFT` is 57 and so is `KEY_SPACE`. Four theories were measured and disproved first, every one of them assuming a number was wrong somewhere. The numbers were fine; the vocabulary was.
 
 The camera uses the compositor's *unaccelerated* motion pair: using the accelerated one made sensitivity depend on the desktop's mouse settings and made the camera speed up through a fast sweep.
+
+## A quiet X socket does not mean an empty queue (#167)
+
+The pump once checked only `poll` on the connection descriptor. Issue #167
+measured 915 to 3253 pumps a session where `XPending` still found events after
+`poll` had reported nothing: median per-second maximum mouse delay 145 ms, keys
+up to 2.7 s, against 6 to 16 ms with the queue checked too. libX11 batch-reads,
+and Mesa's Vulkan WSI shares the `Display` and reads through xcb underneath.
+Per X(3) on libX11 1.8.14, `XPending` returns a non-empty queue's count without
+I/O. On a private Xvnc its empty path never hung across 3-second runs of idle
+ticks, and it saw all 200 stranded events where `XQLength` saw none.
+`CORDIAL_X11_DRAIN=0` restores the socket-only check.

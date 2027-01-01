@@ -1,15 +1,10 @@
-//! "Get it from your Quest": the step-by-step pages that copy Roblox off the
-//! user's own headset over USB (ADR-053).
+//! "Get it from your Quest": the pages that copy Roblox off the user's headset
+//! (ADR-053), as subpages of the Settings dialog so its back button steps back.
+//! Each step checks for itself, since a cable can be pulled between two clicks.
 //!
-//! Subpages of the Settings dialog, pushed one after another, the way a
-//! plugin's own page is (`plugin_preferences::push`): the dialog's back button
-//! goes back a step and nothing floats free of Settings. Each step checks for
-//! itself rather than trusting the one before -- a cable can be pulled between
-//! two clicks -- and says what is wrong and what to do about it.
-//!
-//! Every `adb` call runs on a worker; the first one starts adb's server and
-//! takes a second or two, and a headset that is slow to answer must not freeze
-//! the window. Nothing is ever changed on the headset: see `quest_adb`.
+//! Every `adb` call runs on a worker: the first starts adb's server, and a slow
+//! headset must not freeze the window. Nothing on the headset is changed
+//! (`quest_adb`).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -48,7 +43,7 @@ pub fn open(dialog: &adw::PreferencesDialog, on_imported: Rc<dyn Fn(String)>) {
         return;
     };
     let w2 = w.clone();
-    crate::updater::on_worker_reporting(
+    crate::worker::on_worker_reporting(
         move |_: &dyn Fn(())| quest_adb::probe(adb.as_ref()),
         |_| {},
         move |probed| match probed {
@@ -75,10 +70,10 @@ pub fn open_at(dialog: &adw::PreferencesDialog, on_imported: Rc<dyn Fn(String)>,
         "developer" => push_developer_mode(&w),
         "connect" => push_connect(&w),
         "roblox" => {
-            if let Some(adb) = w.adb.borrow().clone() {
-                if let Ok(Headset::Ready(d)) = quest_adb::probe(adb.as_ref()) {
-                    *w.device.borrow_mut() = Some(d);
-                }
+            if let Some(adb) = w.adb.borrow().clone()
+                && let Ok(Headset::Ready(d)) = quest_adb::probe(adb.as_ref())
+            {
+                *w.device.borrow_mut() = Some(d);
             }
             push_roblox(&w)
         }
@@ -92,11 +87,7 @@ fn find_adb() -> Option<Arc<dyn Adb>> {
 
 /// A step: a header with the dialog's back button, the content, and one main
 /// action at the bottom.
-fn step(
-    title: &str,
-    content: &adw::PreferencesPage,
-    action: Option<&gtk::Button>,
-) -> adw::NavigationPage {
+fn step(title: &str, content: &adw::PreferencesPage, action: Option<&gtk::Button>) -> adw::NavigationPage {
     let view = adw::ToolbarView::new();
     view.add_top_bar(&adw::HeaderBar::new());
     view.set_content(Some(content));
@@ -112,11 +103,8 @@ fn step(
 }
 
 fn row(title: &str, subtitle: &str) -> adw::ActionRow {
-    adw::ActionRow::builder()
-        .title(title)
-        .subtitle(subtitle)
-        .subtitle_selectable(true)
-        .build()
+    // Plain text: these carry what `adb` and the headset said.
+    adw::ActionRow::builder().title(title).subtitle(subtitle).subtitle_selectable(true).use_markup(false).build()
 }
 
 // --- 1. What you need -----------------------------------------------------
@@ -129,19 +117,13 @@ fn push_need(w: &Rc<Wizard>) {
         )
         .build();
     let group = adw::PreferencesGroup::builder().title("You need").build();
-    group.add(&row(
-        "A Meta Quest with Roblox installed",
-        "From the Meta Horizon Store, on the headset.",
-    ));
+    group.add(&row("A Meta Quest with Roblox installed", "From the Meta Horizon Store, on the headset."));
     group.add(&row(
         "A USB-C cable that carries data",
         "A charge-only cable is the most common reason a headset never shows up.",
     ));
     let adb_row = row("adb on this computer", "");
-    let check = gtk::Button::builder()
-        .label("Check Again")
-        .valign(gtk::Align::Center)
-        .build();
+    let check = gtk::Button::builder().label("Check Again").valign(gtk::Align::Center).build();
     adb_row.add_suffix(&check);
     group.add(&adb_row);
     page.add(&group);
@@ -169,8 +151,7 @@ fn push_need(w: &Rc<Wizard>) {
     check.connect_clicked(move |_| show());
     let w2 = w.clone();
     next.connect_clicked(move |_| push_developer_mode(&w2));
-    w.dialog
-        .push_subpage(&step("Get Roblox from Your Quest", &page, Some(&next)));
+    w.dialog.push_subpage(&step("Get Roblox from Your Quest", &page, Some(&next)));
 }
 
 // --- 2. Developer mode ----------------------------------------------------
@@ -179,15 +160,10 @@ fn push_developer_mode(w: &Rc<Wizard>) {
     let page = adw::PreferencesPage::builder()
         .description("A Quest only lets a computer copy apps off it once developer mode is on.")
         .build();
-    let group = adw::PreferencesGroup::builder()
-        .title("In the Meta Horizon app on your phone")
-        .build();
+    let group = adw::PreferencesGroup::builder().title("In the Meta Horizon app on your phone").build();
     group.add(&row("1. Open Devices, then your headset", ""));
     group.add(&row("2. Open Headset settings, then Developer mode", ""));
-    group.add(&row(
-        "3. Turn Developer mode on",
-        "Restart the headset if the setting does not seem to take.",
-    ));
+    group.add(&row("3. Turn Developer mode on", "Restart the headset if the setting does not seem to take."));
     page.add(&group);
 
     let help = adw::PreferencesGroup::new();
@@ -207,8 +183,7 @@ fn push_developer_mode(w: &Rc<Wizard>) {
     let next = gtk::Button::with_label("Continue");
     let w2 = w.clone();
     next.connect_clicked(move |_| push_connect(&w2));
-    w.dialog
-        .push_subpage(&step("Turn On Developer Mode", &page, Some(&next)));
+    w.dialog.push_subpage(&step("Turn On Developer Mode", &page, Some(&next)));
 }
 
 // --- 3. Connect -----------------------------------------------------------
@@ -252,10 +227,7 @@ fn push_connect(w: &Rc<Wizard>) {
         .build();
     let group = adw::PreferencesGroup::new();
     let status = row("Looking for the headset…", "");
-    let spinner = gtk::Spinner::builder()
-        .spinning(true)
-        .valign(gtk::Align::Center)
-        .build();
+    let spinner = gtk::Spinner::builder().spinning(true).valign(gtk::Align::Center).build();
     status.add_prefix(&spinner);
     group.add(&status);
     page.add(&group);
@@ -267,10 +239,7 @@ fn push_connect(w: &Rc<Wizard>) {
         .description("Try these in order. The status above updates by itself.")
         .build();
     let restart = row("Restart adb", "Clears a stuck connection: adb kill-server.");
-    let restart_button = gtk::Button::builder()
-        .label("Restart")
-        .valign(gtk::Align::Center)
-        .build();
+    let restart_button = gtk::Button::builder().label("Restart").valign(gtk::Align::Center).build();
     restart.add_suffix(&restart_button);
     trouble.add(&restart);
     trouble.add(&row("Unplug the cable and plug it back in", ""));
@@ -278,14 +247,8 @@ fn push_connect(w: &Rc<Wizard>) {
         "Revoke and ask again",
         "In the headset: Settings, System, Developer, revoke USB debugging authorisations. Then replug.",
     ));
-    trouble.add(&row(
-        "Check developer mode is still on",
-        "It can turn itself off after a headset update.",
-    ));
-    trouble.add(&row(
-        "Use a port on the computer itself",
-        "Not a hub or a monitor's USB port.",
-    ));
+    trouble.add(&row("Check developer mode is still on", "It can turn itself off after a headset update."));
+    trouble.add(&row("Use a port on the computer itself", "Not a hub or a monitor's USB port."));
     page.add(&trouble);
 
     let next = gtk::Button::with_label("Continue");
@@ -313,7 +276,7 @@ fn push_connect(w: &Rc<Wizard>) {
             let next = next.clone();
             let trouble = trouble.clone();
             let asking = asking.clone();
-            crate::updater::on_worker_reporting(
+            crate::worker::on_worker_reporting(
                 move |_: &dyn Fn(())| quest_adb::probe(adb.as_ref()),
                 |_| {},
                 move |state| {
@@ -343,7 +306,7 @@ fn push_connect(w: &Rc<Wizard>) {
             b.set_sensitive(false);
             let b = b.clone();
             let ask = ask.clone();
-            crate::updater::on_worker_reporting(
+            crate::worker::on_worker_reporting(
                 move |_: &dyn Fn(())| adb.run(&["kill-server"]),
                 |_| {},
                 move |_| {
@@ -386,16 +349,11 @@ fn push_connect(w: &Rc<Wizard>) {
 
 fn push_roblox(w: &Rc<Wizard>) {
     let page = adw::PreferencesPage::builder()
-        .description(
-            "Cordial looks for Roblox on the headset and copies the version installed there.",
-        )
+        .description("Cordial looks for Roblox on the headset and copies the version installed there.")
         .build();
     let group = adw::PreferencesGroup::new();
     let status = row("Looking for Roblox on the headset…", "");
-    let check = gtk::Button::builder()
-        .label("Check Again")
-        .valign(gtk::Align::Center)
-        .build();
+    let check = gtk::Button::builder().label("Check Again").valign(gtk::Align::Center).build();
     status.add_suffix(&check);
     group.add(&status);
     page.add(&group);
@@ -410,8 +368,7 @@ fn push_roblox(w: &Rc<Wizard>) {
         let copy = copy.clone();
         let found = found.clone();
         Rc::new(move || {
-            let (Some(adb), Some(device)) = (w.adb.borrow().clone(), w.device.borrow().clone())
-            else {
+            let (Some(adb), Some(device)) = (w.adb.borrow().clone(), w.device.borrow().clone()) else {
                 status.set_title("The headset is not connected");
                 status.set_subtitle("Go back a step and connect it.");
                 return;
@@ -422,8 +379,11 @@ fn push_roblox(w: &Rc<Wizard>) {
             let status = status.clone();
             let copy = copy.clone();
             let found = found.clone();
-            crate::updater::on_worker_reporting(
-                move |_: &dyn Fn(())| quest_adb::roblox(adb.as_ref(), &device.serial),
+            crate::worker::on_worker_reporting(
+                move |_: &dyn Fn(())| {
+                    quest_adb::roblox(adb.as_ref(), &device.serial)
+                        .inspect_err(|e| log_failure("the headset did not answer", e, &device.serial))
+                },
                 |_| {},
                 move |answer| match answer {
                     Ok(Roblox::Installed { version, paths }) => {
@@ -440,19 +400,18 @@ fn push_roblox(w: &Rc<Wizard>) {
                         // Compared before copying, because the commonest
                         // reason to be here is Roblox refusing an old build,
                         // and copying the same old build again fixes nothing.
-                        let (subtitle, worth_copying) = match quest_adb::freshness(kept.as_deref(), version.as_deref()) {
+                        let (subtitle, worth_copying) = match quest_adb::freshness(kept.as_deref(), version.as_deref())
+                        {
                             Freshness::Same => (
-                                format!(
-                                    "Cordial already has this version. If Roblox said it is out of date, \
-                                     update Roblox on the headset from the Meta Horizon Store first, then \
-                                     check again."
-                                ),
+                                "Cordial already has this version. If Roblox said it is out of date, \
+                                 update Roblox on the headset from the Meta Horizon Store first, then \
+                                 check again."
+                                    .to_string(),
                                 false,
                             ),
-                            Freshness::HeadsetNewer => (
-                                format!("Newer than the {} Cordial has. {files}", kept.unwrap_or_default()),
-                                true,
-                            ),
+                            Freshness::HeadsetNewer => {
+                                (format!("Newer than the {} Cordial has. {files}", kept.unwrap_or_default()), true)
+                            }
                             Freshness::HeadsetOlder => (
                                 format!(
                                     "Older than the {} Cordial already has. Update Roblox on the headset first.",
@@ -472,8 +431,7 @@ fn push_roblox(w: &Rc<Wizard>) {
                     }
                     Err(e) => {
                         status.set_title("The headset did not answer");
-                        status
-                            .set_subtitle(&format!("{e}\nCheck it is still plugged in and awake."));
+                        status.set_subtitle(&format!("{e}\nCheck it is still plugged in and awake."));
                     }
                 },
             );
@@ -492,12 +450,17 @@ fn push_roblox(w: &Rc<Wizard>) {
     w.dialog.push_subpage(&nav);
 }
 
+/// adb names the headset by its serial number, which has no place in a log that
+/// gets attached to a public issue.
+fn log_failure(what: &str, why: &str, serial: &str) {
+    let why = crate::download_progress::loggable(why).replace(serial, "<serial>");
+    tracing::warn!(target: "update", "{what}: {why}");
+}
+
 // --- 5. Copy --------------------------------------------------------------
 
 fn push_copy(w: &Rc<Wizard>, paths: Vec<String>) {
-    let page = adw::PreferencesPage::builder()
-        .description("Keep the headset plugged in until this finishes.")
-        .build();
+    let page = adw::PreferencesPage::builder().description("Keep the headset plugged in until this finishes.").build();
     let group = adw::PreferencesGroup::new();
     let status = row("Copying from the headset…", "");
     group.add(&status);
@@ -513,8 +476,7 @@ fn push_copy(w: &Rc<Wizard>, paths: Vec<String>) {
         let bar = bar.clone();
         let retry = retry.clone();
         Rc::new(move || {
-            let (Some(adb), Some(device)) = (w.adb.borrow().clone(), w.device.borrow().clone())
-            else {
+            let (Some(adb), Some(device)) = (w.adb.borrow().clone(), w.device.borrow().clone()) else {
                 return;
             };
             retry.set_visible(false);
@@ -527,37 +489,24 @@ fn push_copy(w: &Rc<Wizard>, paths: Vec<String>) {
             let status_d = status.clone();
             let retry = retry.clone();
             let w = w.clone();
-            crate::updater::on_worker_reporting(
+            crate::worker::on_worker_reporting(
                 move |report: &dyn Fn((f64, String))| {
                     let staging = quest::root().join(format!(".pulling.{}", std::process::id()));
                     let _ = std::fs::remove_dir_all(&staging);
-                    let result = quest_adb::pull(
-                        adb.as_ref(),
-                        &device.serial,
-                        &paths,
-                        &staging,
-                        &|done, of| {
-                            // The copy is most of the time; checking and filing the rest.
-                            report((
-                                0.8 * done as f64 / of.max(1) as f64,
-                                format!("Copying file {} of {of}…", (done + 1).min(of)),
-                            ))
-                        },
-                    )
-                    .and_then(|files| {
+                    let result = quest_adb::pull(adb.as_ref(), &device.serial, &paths, &staging, &|done, of| {
+                        // The copy is most of the time; checking and filing the rest.
                         report((
-                            0.85,
-                            "Checking Roblox's signature and filing the build…".into(),
-                        ));
-                        quest::import_files(
-                            &files,
-                            &quest::root(),
-                            &cordial_update::apk_signature::pinned_quest(),
-                        )
-                        .map_err(|e| e.to_string())
+                            0.8 * done as f64 / of.max(1) as f64,
+                            format!("Copying file {} of {of}…", (done + 1).min(of)),
+                        ))
+                    })
+                    .and_then(|files| {
+                        report((0.85, "Checking Roblox's signature and filing the build…".into()));
+                        quest::import_files(&files, &quest::root(), &cordial_update::apk_signature::pinned_quest())
+                            .map_err(|e| e.to_string())
                     });
                     let _ = std::fs::remove_dir_all(&staging);
-                    result
+                    result.inspect_err(|e| log_failure("the copy from the headset did not finish", e, &device.serial))
                 },
                 move |(fraction, line): (f64, String)| {
                     bar_p.set_fraction(fraction);
@@ -570,9 +519,7 @@ fn push_copy(w: &Rc<Wizard>, paths: Vec<String>) {
                     }
                     Err(e) => {
                         status_d.set_title("The copy did not finish");
-                        status_d.set_subtitle(&format!(
-                            "{e}\nNothing was changed. Check the cable and try again."
-                        ));
+                        status_d.set_subtitle(&format!("{e}\nNothing was changed. Check the cable and try again."));
                         retry.set_visible(true);
                     }
                 },
@@ -593,13 +540,10 @@ fn push_copy(w: &Rc<Wizard>, paths: Vec<String>) {
 fn push_done(w: &Rc<Wizard>, version: &str) {
     let page = adw::PreferencesPage::builder().build();
     let group = adw::PreferencesGroup::new();
-    group.add(&row(
-        &format!("Roblox {version} is ready for Play in VR"),
-        "You can unplug the headset.",
-    ));
+    group.add(&row(&format!("Roblox {version} is ready for Play in VR"), "You can unplug the headset."));
     group.add(&row(
         "When Roblox updates on your Quest",
-        "Come back to Settings, VR, Get It from Your Quest. Once this computer is allowed, updating \
+        "Come back to Settings, VR, Get it from your Quest. Once this computer is allowed, updating \
          is one click.",
     ));
     page.add(&group);
@@ -607,4 +551,18 @@ fn push_done(w: &Rc<Wizard>, version: &str) {
     let dialog = w.dialog.clone();
     done.connect_clicked(move |_| while dialog.pop_subpage() {});
     w.dialog.push_subpage(&step("Done", &page, Some(&done)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs a display; run alone with --ignored"]
+    fn what_adb_says_is_shown_as_written() {
+        adw::init().unwrap();
+        let row = row("Quest <3 is ready", "adb: a & b");
+        assert!(crate::shows(&row, "Quest <3 is ready"));
+        assert!(crate::shows(&row, "adb: a & b"));
+    }
 }

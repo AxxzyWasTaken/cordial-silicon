@@ -271,7 +271,7 @@ fn select_performance_tier_cpus<'a>(
     let top: Vec<&OnlineCpuInfo> = cpus
         .iter()
         .zip(values.iter())
-        .filter(|(_, &v)| u128::from(v) * 100 >= top_threshold)
+        .filter(|(_, v)| u128::from(**v) * 100 >= top_threshold)
         .map(|(info, _)| info)
         .collect();
     if top.is_empty() || top.len() == cpus.len() {
@@ -288,7 +288,7 @@ fn select_performance_tier_cpus<'a>(
     let widened: Vec<&OnlineCpuInfo> = cpus
         .iter()
         .zip(values.iter())
-        .filter(|(_, &v)| u128::from(v) * 100 > e_threshold)
+        .filter(|(_, v)| u128::from(**v) * 100 > e_threshold)
         .map(|(info, _)| info)
         .collect();
     if !widened.is_empty()
@@ -784,7 +784,7 @@ fn register_thread_exit_cleanup() {
     }
 }
 
-extern "C" {
+unsafe extern "C" {
     #[link_name = "pthread_setname_np"]
     fn host_pthread_setname_np(thread: libc::pthread_t, name: *const c_char) -> c_int;
 }

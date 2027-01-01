@@ -81,7 +81,7 @@ Two things worth knowing that are easy to assume are bugs and are not:
   directory` on every click before this was fixed. If this reads like a typo
   in a future pass, it is not one.
 - **`StartupWMClass=Cordial` is enforced by a compiled-in test**, not just a
-  comment: `crates/cordial-shell/src/host_window.rs` has
+  comment: `crates/cordial-window/src/host_window.rs` has
   `app_id_matches_the_desktop_entry`, which `include_str!`s the `.desktop`
   file at compile time and asserts its `StartupWMClass` equals the
   `host_window::APP_ID` constant GTK actually sets on the toplevel. A drift
@@ -113,7 +113,7 @@ every packaging path checked (`packaging/io.github.luohoa97.Cordial.yml`,
 `packaging/aur/cordial-git/PKGBUILD`, and referenced identically in
 `packaging/rpm/cordial.spec`'s comments): `io.github.luohoa97.Cordial.svg`, the
 real icon, and `io.github.luohoa97.Cordial.Frostbite.svg`, the twice-a-year
-alternate `crates/cordial-shell/src/branding.rs` switches to — installed
+alternate `crates/cordial-host-core/src/branding.rs` switches to — installed
 unconditionally, with the reasoning recorded in the Flatpak manifest's own
 comment, because Flatpak only exports files whose names begin with the app ID
 and a name resolving to nothing on the one day nobody is watching for it is
@@ -168,7 +168,7 @@ Neither asks for configuration a first-time user would have to look up.
 ## 6. First run: the one real friction point, already root-caused, not yet resolved
 
 **The rendering surface defaults to 720p at `dpiScale` 1.0** — README §5 and
-`docs/NEXT.md`'s "Solved, for reference" table both record this, the latter
+`docs/analysis/working-notes.md`'s "Solved, for reference" table both record this, the latter
 under "Interface looked like a low-end phone: Surface hardcoded to 720p and
 `dpiScale` to 1.0 — Roblox lays out in dp and picks asset resolutions from
 exactly those." That is a phone's density, not a desktop monitor's, and fixing
@@ -193,6 +193,12 @@ new default would, on a screen, after a build. **Flagged for the maintainer
 rather than changed here**, precisely because closing it responsibly means
 running the client at a new default and looking at it, which this session was
 asked not to do.
+
+**Resolved on Wayland (PR #144).** The canvas is rendered at the output's scale,
+fractional ones included, and the engine is told the matching density, with no
+environment variables. See `docs/analysis/log-platform.md`, "Superseded 2026-11-08".
+This used to add that X11 has no scale to follow. It has one per desktop, `Xft.dpi`,
+and the X11 window and density follow it since 2026-12-24.
 
 ## Summary for the maintainer
 

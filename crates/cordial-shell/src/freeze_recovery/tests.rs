@@ -9,11 +9,7 @@ fn secs(n: u64) -> Duration {
 
 #[test]
 fn a_log_that_has_not_reached_the_finalize_is_undecided() {
-    let before: String = FROZEN
-        .lines()
-        .take_while(|l| !l.contains(FINALIZE))
-        .map(|l| format!("{l}\n"))
-        .collect();
+    let before: String = FROZEN.lines().take_while(|l| !l.contains(FINALIZE)).map(|l| format!("{l}\n")).collect();
     assert!(!before.is_empty());
     assert_eq!(scan(&before), Scan::Undecided);
     assert_eq!(scan(""), Scan::Undecided);
@@ -106,26 +102,9 @@ fn only_an_explicit_value_turns_the_recovery_off() {
     assert!(!enabled(Some("true")));
 }
 
-#[test]
-fn a_relaunch_does_not_read_the_log_of_the_client_it_stopped() {
-    let dir = std::env::temp_dir().join(format!("cordial-freeze-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let old = dir.join("old_last.log");
-    std::fs::write(&old, FROZEN).unwrap();
-    std::fs::write(dir.join("notes.txt"), "not a log").unwrap();
-
-    // Everything in the directory predates the launch.
-    let after = SystemTime::now() + Duration::from_secs(60);
-    assert_eq!(newest_log_since(&dir, after), None);
-    // And before the launch the old one is found, which is why `since` exists.
-    assert_eq!(newest_log_since(&dir, SystemTime::UNIX_EPOCH), Some(old));
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// Not a test of the code but of the claim: runs the classifier over every
-/// engine log under the colon-separated directories in `CORDIAL_FREEZE_CORPUS`
-/// and prints how many land where. `cargo test -p cordial-shell --lib
-/// freeze_corpus -- --ignored --nocapture`.
+/// Runs the classifier over every engine log under the colon-separated
+/// directories in `CORDIAL_FREEZE_CORPUS` and prints how many land where:
+/// `cargo test -p cordial-shell --lib freeze_corpus -- --ignored --nocapture`.
 #[test]
 #[ignore = "reads logs from this machine, which CI does not have"]
 fn freeze_corpus() {
@@ -155,10 +134,8 @@ fn freeze_corpus() {
         if !seen.insert(key) {
             continue;
         }
-        let signed_in = text
-            .split("cachedUserId:")
-            .nth(1)
-            .is_some_and(|r| r.chars().next().is_some_and(|c| c.is_ascii_digit()));
+        let signed_in =
+            text.split("cachedUserId:").nth(1).is_some_and(|r| r.chars().next().is_some_and(|c| c.is_ascii_digit()));
         // The check that does not depend on the rule: a finalize that finished
         // logs the controller's destructor sooner or later, whatever came
         // before it, so the two must agree on every log.

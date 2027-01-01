@@ -13,15 +13,11 @@ fn matching_browser_account_never_maps_profile_picker() {
     }
     // When the browser join resolves and invokes the existing launch action.
     let task = shell
-        .queue_with_lookup(
-            "roblox-player:1+launchmode:play+gameinfo:FAKE+placelauncherurl:x".into(),
-            |_| Some("browser-account".into()),
-        )
+        .queue_with_lookup("roblox-player:1+launchmode:play+gameinfo:FAKE+placelauncherurl:x".into(), |_| {
+            Some("browser-account".into())
+        })
         .unwrap();
-    assert!(
-        !shell.window.is_visible(),
-        "lookup must not reveal the picker"
-    );
+    assert!(!shell.window.is_visible(), "lookup must not reveal the picker");
     glib::MainContext::default().block_on(task).unwrap();
     // Then a player is launched without ever mapping the picker.
     assert_eq!(launches.get(), 1);
@@ -37,10 +33,7 @@ fn unmatched_browser_account_reveals_manual_picker() {
     let (shell, launches, _root) = super::tests::fallback_shell();
     // When lookup completes without a match.
     let task = shell
-        .queue_with_lookup(
-            "roblox-player:1+launchmode:play+gameinfo:FAKE+placelauncherurl:x".into(),
-            |_| None,
-        )
+        .queue_with_lookup("roblox-player:1+launchmode:play+gameinfo:FAKE+placelauncherurl:x".into(), |_| None)
         .unwrap();
     assert!(!shell.window.is_visible());
     glib::MainContext::default().block_on(task).unwrap();
@@ -74,21 +67,53 @@ fn shell_construction_stays_hidden_until_explicitly_opened() {
 
 #[test]
 #[ignore = "requires a GTK display; run alone with isolated XDG directories"]
+fn return_in_settings_does_not_press_play() {
+    // Given the launcher with Settings open, which is a dialog inside its window.
+    adw::init().unwrap();
+    let app = adw::Application::builder()
+        .application_id("org.cordial.ReturnInSettingsTest")
+        .flags(adw::gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&adw::gtk::gio::Cancellable>).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let config = Rc::new(RefCell::new(ShellConfig::default()));
+    let shell = super::super::build(&app, config, Rc::new(root.path().join("shell.json")), false);
+    shell.present();
+    shell.window.activate_action("win.settings", Some(&"".to_variant())).unwrap();
+    // The focus moves into it, and a button presses, a moment later.
+    let wait = |ms| glib::MainContext::default().block_on(glib::timeout_future(std::time::Duration::from_millis(ms)));
+    wait(500);
+    assert!(shell.window.visible_dialog().is_some());
+    let launches = Rc::new(Cell::new(0));
+    let launch = adw::gtk::gio::SimpleAction::new("launch", None);
+    launch.connect_activate({
+        let launches = launches.clone();
+        move |_, _| launches.set(launches.get() + 1)
+    });
+    let actions = adw::gtk::gio::SimpleActionGroup::new();
+    actions.add_action(&launch);
+    shell.window.insert_action_group("win", Some(&actions));
+    // When Return reaches the window, as it does from a row with no use for it.
+    shell.window.emit_activate_default();
+    wait(500);
+    // Then Roblox does not start behind Settings.
+    assert_eq!(launches.get(), 0);
+    shell.window.close();
+}
+
+#[test]
+#[ignore = "requires a GTK display; run alone with isolated XDG directories"]
 fn failed_hidden_launch_reveals_recovery_ui() {
     // Given a hidden shell whose selected APK no longer exists.
     let (shell, launches, root) = super::tests::fallback_shell();
     shell.config.borrow_mut().roblox.apk = Some(root.path().join("missing.apk"));
     let toasts = adw::ToastOverlay::new();
     // When the real launch path refuses that installation before spawning.
-    super::super::launch_now(
-        &shell.window.clone().upcast(),
-        &toasts,
-        &shell.config,
-        &shell.join,
-    );
+    super::super::start_game::launch_now(&shell.window.clone().upcast(), &toasts, &shell.config, &shell.join);
     // Then the recovery dialog has a visible parent.
     assert!(shell.window.is_visible());
     assert_eq!(launches.get(), 0);
+    super::super::browser_lifecycle_tests::draw_windows();
     shell.window.close();
 }
 
@@ -99,7 +124,7 @@ fn hidden_browser_launch_does_not_show_starting_dialog() {
     adw::init().unwrap();
     let parent = adw::Window::new();
     // When the normal launch path creates its progress dialog.
-    let dialog = super::super::starting_dialog(&parent.clone().upcast(), "fixture", true);
+    let dialog = super::super::start_game::starting_dialog(&parent.clone().upcast(), "fixture", true);
     // Then neither launcher surface appears ahead of the player.
     assert!(dialog.is_none());
     assert!(!parent.is_visible());
@@ -146,10 +171,10 @@ fn hidden_application_stays_alive_until_browser_launch_dispatch() {
             });
             actions.add_action(&launch);
             shell.window.insert_action_group("win", Some(&actions));
-            let _task = shell.queue_with_lookup(
-                "roblox-player:1+launchmode:play+gameinfo:FAKE+placelauncherurl:x".into(),
-                |_| Some("browser-account".into()),
-            );
+            let _task = shell
+                .queue_with_lookup("roblox-player:1+launchmode:play+gameinfo:FAKE+placelauncherurl:x".into(), |_| {
+                    Some("browser-account".into())
+                });
         });
     }
     let timed_out = Rc::new(Cell::new(false));
@@ -188,10 +213,9 @@ fn closing_visible_picker_cancels_pending_browser_launch() {
     let shell = super::super::build(&app, config, Rc::new(root.path().join("shell.json")), false);
     shell.present();
     let task = shell
-        .queue_with_lookup(
-            "roblox-player:1+launchmode:play+gameinfo:FAKE+placelauncherurl:x".into(),
-            |_| Some("browser-account".into()),
-        )
+        .queue_with_lookup("roblox-player:1+launchmode:play+gameinfo:FAKE+placelauncherurl:x".into(), |_| {
+            Some("browser-account".into())
+        })
         .unwrap();
     // When the user closes the picker before lookup completion.
     shell.window.close();

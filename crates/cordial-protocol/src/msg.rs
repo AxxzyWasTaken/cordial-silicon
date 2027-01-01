@@ -1,13 +1,10 @@
 //! Typed payloads for the version-1 verbs and events (spec section 5).
 //!
-//! Every payload is a plain struct with `serde` derives and **no**
-//! `deny_unknown_fields`: a receiver ignores fields it does not know, which is
-//! how a later minor adds some. What a receiver does refuse is a field of the
-//! wrong type, a bound broken, or a closed enumeration given a value outside it.
-//!
-//! The verb set is closed per spec version. There is nothing here that carries
-//! engine memory, code, a command, a descriptor or a generic "set raw" or
-//! "call", and exactly one message carries a path: [`AssetsOverlaySet`].
+//! No payload uses `deny_unknown_fields`, so a later minor can add fields. A
+//! wrong type, a broken bound or a value outside a closed enumeration is refused.
+//! The verb set is closed per spec version: nothing carries engine memory, code,
+//! a command, a descriptor or a generic "set raw" or "call", and only
+//! [`AssetsOverlaySet`] carries a path.
 
 use crate::error::Violation;
 use crate::frame::{Event, Reply, Request};
@@ -69,10 +66,9 @@ pub enum Gate {
     Capability(&'static str),
 }
 
-/// The gate for a known verb or event name, or `None` for a name this spec does
-/// not define. An unknown request is answered `unsupported` and an unknown
-/// event is ignored; a name the spec defines but whose capability was not
-/// negotiated is the same `unsupported`, and a launcher never sends one.
+/// The gate for a known verb or event name, or `None` for one this spec does not
+/// define. An unknown request, or one whose capability was not negotiated, is
+/// answered `unsupported`; an unknown event is ignored.
 pub fn gate(name: &str) -> Option<Gate> {
     use names::*;
     Some(match name {
@@ -317,10 +313,9 @@ pub struct EventsDropped {
     pub count: u64,
 }
 
-/// `game.presence`: the BloxstrapRPC presence as the game has built it up so
-/// far, folded from a stream of partial updates. Only fields the game set are
-/// present; an empty string is the game clearing one. The picture fields carry
-/// Cordial's own key for an image, never an asset id or a URL.
+/// `game.presence`: the BloxstrapRPC presence folded from partial updates. Only
+/// fields the game set are present, and an empty string is the game clearing
+/// one. Picture fields carry Cordial's own image key, never an asset id or URL.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct GamePresence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -452,10 +447,9 @@ pub struct FlagsLiveReply {
 
 // ---- assets.overlay ---------------------------------------------------------
 
-/// `assets.overlay.set`: **the one message that carries a path.** `root` is an
-/// absolute directory the launcher has canonicalised, checked to sit inside a
-/// plugin's install directory, and confirmed to exist. The runtime treats it as
-/// read-only and confines its reads to it.
+/// `assets.overlay.set`: **the one message that carries a path.** `root` is absolute,
+/// canonicalised by the launcher, inside a plugin's install directory and existing.
+/// The runtime treats it as read-only and confines its reads to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetsOverlaySet {
     pub plugin: String,
@@ -515,7 +509,10 @@ impl Validate for FlagsLive {
             // `DF*` only: a live flag is a dynamic one. The static `F*` flags are
             // read once at startup, and applying one to a running engine would
             // be a claim the engine cannot keep.
-            if !name.starts_with("DF") || name.len() < 3 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            if !name.starts_with("DF")
+                || name.len() < 3
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
                 return Err(Violation::new(format!("p.flags.{name}"), "flags.live takes DF* names only"));
             }
         }
@@ -546,10 +543,16 @@ impl Validate for AssetsOverlaySet {
 impl Validate for DiagnosticsReply {
     fn validate(&self) -> Result<(), Violation> {
         if self.lines.len() > MAX_DIAGNOSTIC_LINES {
-            return Err(Violation::new("p.lines", format!("{} lines is over {MAX_DIAGNOSTIC_LINES}", self.lines.len())));
+            return Err(Violation::new(
+                "p.lines",
+                format!("{} lines is over {MAX_DIAGNOSTIC_LINES}", self.lines.len()),
+            ));
         }
         if let Some((i, l)) = self.lines.iter().enumerate().find(|(_, l)| l.len() > MAX_DIAGNOSTIC_LINE) {
-            return Err(Violation::new(format!("p.lines[{i}]"), format!("{} bytes is over {MAX_DIAGNOSTIC_LINE}", l.len())));
+            return Err(Violation::new(
+                format!("p.lines[{i}]"),
+                format!("{} bytes is over {MAX_DIAGNOSTIC_LINE}", l.len()),
+            ));
         }
         Ok(())
     }
@@ -675,13 +678,13 @@ mod tests {
     #[test]
     fn settings_replies_name_applied_keys_and_carry_notes() {
         let r = SettingsReply {
-            applied: vec!["audio_output".into()],
+            applied: vec!["gamemode".into()],
             ignored: vec![],
-            notes: BTreeMap::from([("audio_output".to_string(), "nothing was playing".to_string())]),
+            notes: BTreeMap::from([("gamemode".to_string(), "not installed".to_string())]),
         };
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
-            r#"{"applied":["audio_output"],"notes":{"audio_output":"nothing was playing"}}"#
+            r#"{"applied":["gamemode"],"notes":{"gamemode":"not installed"}}"#
         );
     }
 
@@ -696,7 +699,9 @@ mod tests {
 
     #[test]
     fn flags_live_takes_dynamic_names_only() {
-        let ok: FlagsLive = payload(&json!({"flags": {"DFIntTaskSchedulerTargetFps": 144, "DFFlagX": true, "DFStringY": "v"}})).unwrap();
+        let ok: FlagsLive =
+            payload(&json!({"flags": {"DFIntTaskSchedulerTargetFps": 144, "DFFlagX": true, "DFStringY": "v"}}))
+                .unwrap();
         assert_eq!(ok.flags["DFIntTaskSchedulerTargetFps"], FlagValue::Int(144));
         assert_eq!(ok.flags["DFFlagX"], FlagValue::Bool(true));
         for bad in ["FIntX", "DF", "dfFlagX", "DFFlag X", "../DFFlag"] {
@@ -729,9 +734,25 @@ mod tests {
     fn every_defined_name_has_a_gate_and_unknown_names_have_none() {
         use names::*;
         for n in [
-            HELLO, LIFECYCLE_STOP, STATE_GET, SETTINGS_SET, SETTINGS_GET, FLAGS_APPLY, FLAGS_LIVE, ASSETS_OVERLAY_SET,
-            ASSETS_OVERLAY_CLEAR, DIAGNOSTICS_GET, BYE, LIFECYCLE_READY, HEALTH, EVENTS_DROPPED, GAME_JOINED, GAME_LEFT,
-            SESSION_STATE, ENGINE_VERSION, GAME_PRESENCE,
+            HELLO,
+            LIFECYCLE_STOP,
+            STATE_GET,
+            SETTINGS_SET,
+            SETTINGS_GET,
+            FLAGS_APPLY,
+            FLAGS_LIVE,
+            ASSETS_OVERLAY_SET,
+            ASSETS_OVERLAY_CLEAR,
+            DIAGNOSTICS_GET,
+            BYE,
+            LIFECYCLE_READY,
+            HEALTH,
+            EVENTS_DROPPED,
+            GAME_JOINED,
+            GAME_LEFT,
+            SESSION_STATE,
+            ENGINE_VERSION,
+            GAME_PRESENCE,
         ] {
             assert!(gate(n).is_some(), "{n}");
         }

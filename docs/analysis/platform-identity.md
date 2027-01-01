@@ -2,8 +2,8 @@
 
 **What changed:** `NativeUserJavaInterface.getPlatformName()` answered `"Android"`,
 then `"Linux"`, and since 2026-09-14 follows the profile's device identity:
-`pc-windows-11` (the default) answers `"Windows"`, `android-tablet` and
-`roblox-app` answer `"Android"`. `CORDIAL_PLATFORM_NAME=<name>` still overrides
+`roblox-app` (the default since 2026-12-25, `pc-windows-11` before that) and
+`android-tablet` answer `"Android"`, `pc-windows-11` answers `"Windows"`. `CORDIAL_PLATFORM_NAME=<name>` still overrides
 it. §1 records why `Linux` was chosen and why that was reversed; the rest of
 this file measured `Linux` against `Android` and still stands as a measurement.
 
@@ -236,6 +236,42 @@ alternatives all return HTTP 400 from that endpoint. On that reading it is not
 the device platform and pointing it at `Linux` would break the flag fetch, which
 is why it was left alone rather than tested.
 
+### 2g. What `isTouchDevice` does inside a game
+
+Measured 2026-12-22 for [#152](https://github.com/luohoa97/cordial/issues/152):
+cordial-git 0.36.2.r4, Roblox 2.749.0.1427, a hidden KWin with a touchscreen
+added by `tools/touch-compositor`. The arms alternated and differed only in
+`CORDIAL_INPUT_TOUCH`: unset (`isTouchDevice=true`) or `0` (`false`). `wl_touch`
+was bound and one tap was delivered in both. Mouse and keys came from the
+control socket. Read by eye from a screenshot at join, after keys and mouse,
+after the tap, and after the mouse again.
+
+| Place | Joins per arm | `true` | `false` |
+|---|---|---|---|
+| Doomspire Brickbattle | 3 | on-screen lock button, also with the mouse in use | never shown |
+| Innovation Arctic Base | 3 | large phone layout, also with the mouse in use | desktop layout, also after the tap |
+| Bee Swarm Simulator | 3 | thumbstick and jump button after the tap, gone after the mouse | neither, also after the tap |
+| Crossroads | 3 | toolbar follows the last device, except after the tap in one join | toolbar follows the last device |
+| [UP] Just a baseplate. | 1 | no touch controls | the same |
+
+The mouse moved throughout loading in every Innovation Arctic, Bee Swarm and
+baseplate join counted here and in two of the three Doomspire pairs, so those
+do not come from the centre hover that `NewGameSeed` sends only when no
+touchscreen is reported. One earlier Bee Swarm pair is left out: a loading
+screen and the tutorial covered the controls.
+
+So the engine follows the last device used, and a game that reads it (Crossroads)
+switches both ways. The declared touchscreen is a separate, lasting signal, and
+it cuts both ways: declaring it gives a mouse player the phone layout in some
+games, and not declaring it takes the thumbstick from a finger player in others.
+That games read this through `UserInputService.TouchEnabled` is `INFERRED`; no
+script printed it.
+
+What Cordial does about it is [ADR-079](../adr/ADR-079-games-are-told-about-a-touchscreen-by-a-setting.md).
+
+Not covered: a real touchscreen, a seat with a real pointer (this one had only a
+keyboard), and aarch64, which is what the reporter has.
+
 ## 3. What was measured
 
 All runs: same binary, `--host-libc --game-activity`, nobody signed in, cold
@@ -364,3 +400,38 @@ How to read it:
   the actual complaint. If keys print here but the character does not move, the
   break is above the engine's input layer and below Lua, and neither this change
   nor `PlatformParams` is where to look next.
+
+## 5. What roblox.com serves each `User-Agent`, 2026-08-22
+
+`https://www.roblox.com/games/1818` fetched four times, only the `User-Agent`
+changed:
+
+```text
+User-Agent shape             data-app-type  data-device-type  data-is-desktop  site nav bar
+ROBLOX Windows App .. Desktop uwp            computer          true             absent
+ROBLOX Android App .. Tablet  android        tablet            false            absent
+RobloxApp/<v>(GlobalDist;..)  universalapp   computer          true             absent
+an ordinary browser           unknown        computer          true             PRESENT
+```
+
+The same page read again on 2026-12-25 gives the same first and third rows. The
+two differ in `data-is-uwp-app` (`true` for the Windows string only) and
+`data-operating-system` (`windows` against `unknown`), and agree on
+`data-is-in-app`, `data-is-desktop` and `data-is-universal-app`, all `true`.
+
+The in-experience web view gets the embedded layout for every app identity and
+the full site only for a browser. Sober's string (`appData/LocalStorage/
+appStorage.json`, key `WebViewUserAgent`) is `Mozilla/5.0 AppleWebKit/605.1.15
+(KHTML, like Gecko)  ROBLOX Android App 2.730.790 Tablet Hybrid()
+GooglePlayStore RobloxApp/2.730.790(GlobalDist; GooglePlayStore)`, with no
+parenthesised device block.
+
+## 6. The APK's signing certificate
+
+The supplied APK carries Roblox's certificate in its v2 and v3 signing blocks
+(`O=Roblox Corporation, OU=Mobile`, self-signed, 2014 to 2039, DER SHA-256
+`44932ea35a17a267372d71b54d1a0cb3da0dca5113e94406ae2fe18090ba1477` on the build
+measured). It can be read with no key material: End of Central Directory, back to
+the `APK Sig Block 42` footer, first signer's first certificate. So if the
+`PackageManager`/`SigningInfo` chain were ever needed there is a truthful answer;
+nothing has been observed asking for it.

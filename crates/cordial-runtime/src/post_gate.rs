@@ -1,28 +1,14 @@
 //! The late post-settings call waits for the engine's first render step (#92).
 //!
-//! On a launch with no usable flag cache the engine answers Cordial's bootstrap
-//! with `onFlagsFailed`, waits for `nativePostClientSettingsLoadedInitialization3`
-//! and only then fetches its flags and starts its Lua app. The startup freeze is
-//! that call landing *before* the render job's first step
-//! (`stepDataModelJob: No DM yet`) and the first app's teardown still being
-//! under way when the step arrives; a call that lands after the step has never
-//! frozen (docs/NEXT.md, ADR-065).
+//! With no usable flag cache, `nativePostClientSettingsLoadedInitialization3`
+//! restarts the Lua app, and a post that lands before the render job's first step
+//! freezes startup (docs/analysis/log-startup.md, ADR-065). So this waits on the
+//! engine, not on the clock.
 //!
-//! Which side of the step the call falls on used to be an accident of the
-//! clock: Home arrives at a different time every launch and the call is made a
-//! fixed 250 ms after the handoff. This waits on the engine instead of on the
-//! clock.
-//!
-//! **The marker is read from the engine's own log file, not from liblog.**
-//! FLog lines reach `appData/logs/*_Player_*.log` and not `__android_log_print`:
-//! of 395 lines of Cordial's stderr in a signed-in launch, none was a render
-//! step, and the only engine tags that passed through liblog were
-//! `rbx.JNIRobloxSettings`, `GameActivity` and three others. The file is the
-//! channel `game_log` already follows, for the same reason it is not a hook:
-//! the engine writes a file into a directory Cordial made and Cordial reads it.
-//!
-//! The gate runs on a thread of its own and never sleeps the pump: a pump held
-//! for 330 ms or more stalls the window for good (docs/NEXT.md).
+//! **The marker is read from the engine's log file**: FLog lines do not pass
+//! through `__android_log_print`. The gate runs on its own thread and **never
+//! sleeps the pump**, since a pump held 330 ms or more stalls the window for
+//! good.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -37,22 +23,14 @@ pub const MARKERS: [&str; 2] = ["stepDataModelJob: No DM yet", "Bind workspace n
 /// How long to wait for the step before posting anyway.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// How long to look for the engine's log before giving up on reading one.
-///
-/// The engine has been logging for a quarter of a second by the time the gate
-/// starts, so a log that is not there after this is not coming, and waiting out
-/// the whole timeout for a marker nobody can see would only delay the post.
+/// How long to look for the engine's log before giving up. It exists by the time
+/// the gate starts, or never.
 const FIND_LOG_FOR: Duration = Duration::from_millis(1000);
 
 const TICK: Duration = Duration::from_millis(1);
 
-/// How long to let the step get under way before the post follows it.
-///
-/// The marker is the *start* of the step: it is logged before the workspace is
-/// bound, 40 to 100 microseconds ahead of "Bind workspace now". Every healthy
-/// first-regime launch measured had the post 24 to 46 ms behind it, so this
-/// reproduces that margin, 10 ms of it, rather than posting in the same
-/// millisecond. `CORDIAL_POST_GATE_SETTLE_MS` overrides it (0 for none).
+/// The marker is logged at the *start* of the step, and healthy launches posted
+/// tens of ms after it. `CORDIAL_POST_GATE_SETTLE_MS` overrides.
 const SETTLE: Duration = Duration::from_millis(10);
 
 /// What an unset `CORDIAL_POST_GATE` means. The variable is parsed by the loader's
@@ -119,11 +97,8 @@ pub enum Outcome {
     NoLog { waited: Duration },
 }
 
-/// Wait for `probe` to say [`Probe::Seen`].
-///
-/// The first probe is made before any sleep, which is what makes "the step
-/// came before the gate started" cost nothing. `nap` is how the caller sleeps,
-/// so the logic can be exercised without a clock.
+/// Wait for `probe` to say [`Probe::Seen`], probing before the first sleep. `nap`
+/// is the caller's sleep, so tests need no clock.
 pub fn wait(
     mut probe: impl FnMut() -> Probe,
     timeout: Duration,
@@ -169,7 +144,7 @@ impl LogProbe {
                 return Probe::NoLog;
             }
             self.last_scan = Some(Instant::now());
-            match newest_since(&self.dir, self.since).and_then(|p| std::fs::File::open(p).ok()) {
+            match cordial_host_core::newest_log_since(&self.dir, self.since).and_then(|p| std::fs::File::open(p).ok()) {
                 Some(f) => self.file = Some(f),
                 None => return Probe::NoLog,
             }
@@ -190,38 +165,59 @@ impl LogProbe {
     }
 }
 
-/// The most recently modified `*.log` in `dir` that was touched at or after `since`.
-fn newest_since(dir: &Path, since: SystemTime) -> Option<PathBuf> {
-    let mut best: Option<(SystemTime, PathBuf)> = None;
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|e| e != "log") {
-            continue;
-        }
-        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else { continue };
-        if modified < since {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(t, _)| modified > *t) {
-            best = Some((modified, path));
-        }
-    }
-    best.map(|(_, p)| p)
-}
-
-/// Hold the calling thread until the engine's first render step, or until it is
-/// clear it will not be seen. Prints one line saying which.
-///
-/// Call it from a thread that is not the pump.
+/// Hold the calling thread until the first render step or giving up, and say
+/// which. Never call it from the pump.
 pub fn hold(logs_dir: &Path) -> Outcome {
     let since = STARTED.get().copied().unwrap_or_else(|| SystemTime::now() - Duration::from_secs(120));
     let mut p = LogProbe::new(logs_dir, since);
     let outcome = wait(|| p.probe(), DEFAULT_TIMEOUT, FIND_LOG_FOR, || std::thread::sleep(TICK));
-    println!("  post gate: {}", describe(outcome));
+    tracing::info!(target: "startup", "post gate: {}", describe(outcome));
     if matches!(outcome, Outcome::Seen { .. }) {
         std::thread::sleep(settle());
     }
     outcome
+}
+
+/// How long a restored session gets to announce Home before it is treated as
+/// one that will not (it routed to `Landing`, say).
+const HOME_WITHIN: Duration = Duration::from_secs(2);
+
+/// How long to wait for `HOME_PAGE_INTERACTIVE` once Home is announced.
+/// `CORDIAL_POST_INTERACTIVE_MS` overrides it.
+const INTERACTIVE_WITHIN: Duration = Duration::from_secs(30);
+
+/// Whether the post should wait for the home page instead (ADR-076). Not when a
+/// link is waiting: the join would be held as long.
+pub fn waits_for_home(signed_in_at_start: bool, has_link: bool) -> bool {
+    signed_in_at_start && !has_link
+}
+
+/// Hold the calling thread until the home page is interactive (ADR-076), falling
+/// back to [`hold`]. Never call it from the pump.
+pub fn hold_for_home(logs_dir: &Path) {
+    use cordial_native::game_activity::{home_interactive, home_ready};
+    let until = |count: fn() -> u32, limit: Duration| {
+        wait(|| if count() == 0 { Probe::NotYet } else { Probe::Seen }, limit, limit, || std::thread::sleep(TICK))
+    };
+    if matches!(until(home_ready, HOME_WITHIN), Outcome::TimedOut { .. }) {
+        hold(logs_dir);
+        return;
+    }
+    let limit = std::env::var("CORDIAL_POST_INTERACTIVE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(INTERACTIVE_WITHIN, Duration::from_millis);
+    match until(home_interactive, limit) {
+        Outcome::TimedOut { waited } => tracing::info!(
+            target: "startup",
+            "post gate: the home page was not interactive after {} ms; posting anyway",
+            waited.as_millis()
+        ),
+        Outcome::Seen { waited } => {
+            tracing::info!(target: "startup", "post gate: home page interactive after {} ms; posting", waited.as_millis())
+        }
+        _ => tracing::info!(target: "startup", "post gate: the home page was already interactive; posting"),
+    }
 }
 
 fn settle() -> Duration {
@@ -252,8 +248,16 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn a_waiting_link_keeps_the_early_post() {
+        assert!(waits_for_home(true, false));
+        assert!(!waits_for_home(true, true), "the post would restart the app under the join");
+        assert!(!waits_for_home(false, false));
+    }
+
+    #[test]
     fn a_marker_cut_across_two_chunks_is_still_found() {
-        let line = b"... [FLog::SurfaceController] SurfaceController::RenderJob::stepDataModelJob: No DM yet. Continue...";
+        let line =
+            b"... [FLog::SurfaceController] SurfaceController::RenderJob::stepDataModelJob: No DM yet. Continue...";
         for cut in 1..line.len() {
             let mut s = MarkerScan::default();
             let a = s.feed(&line[..cut]);
@@ -283,7 +287,11 @@ mod tests {
         let out = wait(
             || {
                 n.set(n.get() + 1);
-                if n.get() >= 4 { Probe::Seen } else { Probe::NotYet }
+                if n.get() >= 4 {
+                    Probe::Seen
+                } else {
+                    Probe::NotYet
+                }
             },
             Duration::from_secs(3),
             Duration::from_secs(1),
@@ -295,9 +303,12 @@ mod tests {
 
     #[test]
     fn no_step_posts_anyway_after_the_timeout() {
-        let out = wait(|| Probe::NotYet, Duration::from_millis(30), Duration::from_secs(1), || {
-            std::thread::sleep(Duration::from_millis(2))
-        });
+        let out = wait(
+            || Probe::NotYet,
+            Duration::from_millis(30),
+            Duration::from_secs(1),
+            || std::thread::sleep(Duration::from_millis(2)),
+        );
         match out {
             Outcome::TimedOut { waited } => assert!(waited >= Duration::from_millis(30), "{waited:?}"),
             other => panic!("{other:?}"),
@@ -306,9 +317,12 @@ mod tests {
 
     #[test]
     fn no_log_gives_up_early_rather_than_waiting_out_the_timeout() {
-        let out = wait(|| Probe::NoLog, Duration::from_secs(60), Duration::from_millis(20), || {
-            std::thread::sleep(Duration::from_millis(2))
-        });
+        let out = wait(
+            || Probe::NoLog,
+            Duration::from_secs(60),
+            Duration::from_millis(20),
+            || std::thread::sleep(Duration::from_millis(2)),
+        );
         assert!(matches!(out, Outcome::NoLog { .. }), "{out:?}");
     }
 
@@ -333,8 +347,10 @@ mod tests {
 
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new().append(true).open(&new).unwrap();
-        f.write_all(b"[FLog::SurfaceController] SurfaceController::RenderJob::stepDataModelJob: No DM yet. Continue...\n")
-            .unwrap();
+        f.write_all(
+            b"[FLog::SurfaceController] SurfaceController::RenderJob::stepDataModelJob: No DM yet. Continue...\n",
+        )
+        .unwrap();
         assert_eq!(p.probe(), Probe::Seen);
         let _ = std::fs::remove_dir_all(&dir);
     }

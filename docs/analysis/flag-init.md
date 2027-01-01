@@ -102,8 +102,8 @@ generic `find`; the JNI calls are all standard, guarded ones).
 
 ## 2. The live bug: Cordial is passing the entire ClientSettings document as a single flag *name*
 
-`native/init_params.cpp`'s `cordial_init_flags` (the C++ side of `cordial_init_flags`,
-called from `crates/cordial-runtime/src/bin/load.rs`) contains this, **as of this
+`native/settings_calls.cpp`'s `cordial_init_flags` (the C++ side of `cordial_init_flags`,
+called from `crates/cordial-runtime/src/bin/cordial-run/`) contains this, **as of this
 session, unedited by this investigation**:
 
 ```cpp
@@ -298,7 +298,7 @@ registration itself.** This rules it out as the missing piece.
   builds `NativeFlagsInitResult` exactly as Cordial's Java-side stub expects
   (§1), takes a `String[]` of flag *names* (not a document), and cannot itself
   call `onFlagsFailed` or crash on the input it's given.
-- `native/init_params.cpp`'s `cordial_init_flags` currently packs the entire
+- `native/settings_calls.cpp`'s `cordial_init_flags` currently packs the entire
   settings document as element 0 of that array when `--client-settings` is
   supplied, contradicting its own comment (§2) — reproduced live.
 - The sole reference to `"gameActivity_onFlagsFailed"` in the binary, its sole
@@ -330,7 +330,7 @@ registration itself.** This rules it out as the missing piece.
 
 ## 6. Recommendation
 
-1. **Fix the discrepancy in `native/init_params.cpp`'s `cordial_init_flags`
+1. **Fix the discrepancy in `native/settings_calls.cpp`'s `cordial_init_flags`
    (§2) to match its own comment** — always construct a zero-length array,
    regardless of whether `settings_json` is non-empty. This is confirmed-wrong
    today and reproducibly wastes a multi-KB log line and a hash lookup on a
@@ -1353,6 +1353,14 @@ failure that takes sixty seconds to reproduce would tell us nothing.
 
 ### §13.1 The tracker cookie comes through the WebView, not from an API call
 
+**Wrong, corrected 2026-12-25.** The engine makes this request itself, with no
+web view: on a new signed-out profile it posts `device/initialize` during its
+first start and gets `RBXEventTrackerV2`, `GuestData` and
+`RBXAppDeviceIdentifier` back (3 of 3 new profiles, build 2.749.0.1427; status
+200 in a recording). That was with the `pc-windows-11` identity, the only one
+that gets the last of the three (ADR-063). Its log then says `BTID = <number>`; `BTID = -1` means the
+request failed. The reasoning below is kept as it was written.
+
 Tried, and it does not work the way §13 assumed.
 
 `browser-tracker-api/device/initialize` refuses a plain request. `GET` answers
@@ -1385,9 +1393,10 @@ nothing here shows the missing cookie causes the 304.** But the ordering is now
 the right way round to test: build the web window, sign in through it, and see
 whether the cookie arrives on its own.
 
-`crates/cordial-runtime/src/browser_tracker.rs` is written and tested and
-**deliberately not called from anywhere**. Wiring in a request that returns 500
-would put a line in the log saying Cordial had done something it had not.
+A `browser_tracker.rs` that made this request was written and deliberately
+never called, because wiring in a request that returns 500 would put a line in
+the log saying Cordial had done something it had not. It has since been removed:
+§14 found the 304 gone without it.
 
 ## §14. The 304 no longer reproduces, and the device profile is not why
 
@@ -2864,7 +2873,7 @@ and is simply not the one taken.
 The caller label at that one call is **`"RbxStorage"`**, not `"flagLoaded"`, and
 it fires **during `libroblox.so`'s ELF constructors — before `JNI_OnLoad`**.
 Backtrace: `notifylldb` ← `soinfo::call_constructors` ← `do_dlopen` ←
-`cordial_linker_sys::dlopen` ← `load.rs`.
+`cordial_native::dlopen` ← `load.rs`.
 
 And it fails. Under `CORDIAL_TRACE_PATHS=1`, same thread, two runs:
 
@@ -3090,6 +3099,10 @@ needs a retry no matter what the gate turns out to be.
 ## setup — and that is coherent but does not help, and going further is not
 ## coherent at all
 
+*(2026-12-21: `CORDIAL_DEFER_CTORS` and `CORDIAL_DEFER_PAST_SETTINGS` were
+removed from `load.rs`, this section having settled what they asked. The
+linker patch stays, for `CORDIAL_TIME_CTORS`.)*
+
 Cordial owns its loader (`third_party/mcpelauncher-linker`, vendored), and
 `do_dlopen` (`bionic/linker/linker.cpp:2178`) already does its work in two
 separable steps: `find_library` maps and relocates the object, and only then,
@@ -3103,7 +3116,7 @@ called late instead of immediately without changing what a normal load does.
 `mcpelauncher_defer_next_ctors(1)` makes the next `dlopen` skip the
 constructor step; `mcpelauncher_run_deferred_ctors(handle)` runs it later.
 Both are new exports, called from nowhere in the default path —
-`crates/cordial-runtime/src/bin/load.rs` only reaches them behind
+`crates/cordial-runtime/src/bin/cordial-run/` only reaches them behind
 `CORDIAL_DEFER_CTORS=1` (defer past the four `NativeSettingsInterface`
 directory setters, then run constructors) and `CORDIAL_DEFER_PAST_SETTINGS=1`
 (additionally defer past a direct, out-of-band call to
@@ -3186,7 +3199,7 @@ precisely:
 
     CRASH: signal SIGSEGV: address not mapped to object (fault address=0x10)
     #3 cordial_init_client_settings
-    #4 cordial_linker_sys::game_activity::init_client_settings
+    #4 cordial_native::game_activity::init_client_settings
     #5 cordial_run::main (load.rs:1214, the CORDIAL_DEFER_PAST_SETTINGS call site)
 
 Fault address `0x10` — a small, fixed offset from a null pointer — is the
@@ -3291,7 +3304,7 @@ tried first and **produced a self-contradictory result**: it reported the
 cannot exist that early — `load.rs` performs a genuine, unconditional
 `std::thread::sleep(Duration::from_millis(250))` before the `late post:
 postClientSettingsLoadedInitialization3 ok (after 250 ms)` line
-(`crates/cordial-runtime/src/bin/load.rs:2977`), and that line was already
+(`crates/cordial-runtime/src/bin/cordial-run/`), and that line was already
 present in a file read 150ms after process launch. Six lldb-instrumented runs
 (three with the trace env vars, three as a control without them) all showed
 this same impossible compression, consistently. The most likely mechanism:
@@ -3576,14 +3589,17 @@ aimed at the right one.
 
 ## §32. The self-path hypothesis is wrong — measured, not one route eliminated by assumption but all three tried
 
+*(2026-12-21: `CORDIAL_ANDROID_LIBPATH` was removed from `load.rs`, the
+hypothesis it tested being retracted here.)*
+
 §31 named three ways native code can ask "where am I" before `JNI_OnLoad` and
 said to establish which one the engine reads before patching one and hoping.
-`patches/0004-android-libpath-experiment.patch` (applied) makes all three
+`patches/0004-android-libpath-experiment.patch` (applied then, since deleted) makes all three
 observable and one of them controllable: `mcpelauncher_set_realpath`
 overwrites what the linker's `soinfo` reports as a loaded library's own path
 — pure metadata, nothing reopened or remapped — and `CORDIAL_TRACE_DLADDR=1`
 traces every `dladdr()` and `dl_iterate_phdr()` call. Wired into
-`crates/cordial-runtime/src/bin/load.rs` behind `CORDIAL_ANDROID_LIBPATH=1`:
+`crates/cordial-runtime/src/bin/cordial-run/` behind `CORDIAL_ANDROID_LIBPATH=1`:
 defer `libroblox.so`'s constructors, overwrite its realpath to
 `/data/app/~~cordialAAAAAAAAAAAAAA==/com.roblox.client-cordialBBBBBBBBBBBB==
 /lib/x86_64/libroblox.so`, run the deferred constructors.
@@ -3706,7 +3722,7 @@ untested.
 
 **`nativeSetExceptionReasonFilename` — dead.** The one path-shaped native in
 `jni-natives.tsv` that is exported, has no caller, and was not already accounted
-for (`nativeSetBaseUrl`'s omission is explained in `load.rs`'s own comments).
+for (`nativeSetBaseUrl` was the other; it is called since 2026-12-19, see §46.2).
 Dex prototype `(Ljava/lang/String;)V`, wired temporarily into the pre-constructor
 path with a distinctive marker directory and run under `CORDIAL_TRACE_PATHS=1`.
 The call succeeds and prints before storage runs; storage's failure is
@@ -4567,7 +4583,7 @@ Same build, six runs, one profile root each, 25 s apiece.
 Before the fix, the same call on the same tree gave 13 `weakRef` exceptions and
 exit 133, reproduced twice. That warning disappearing is the only direct evidence
 the engine accepted the implementation rather than taking it and failing quietly,
-and it is why `crates/cordial-runtime/src/bin/load.rs` now makes the call
+and it is why `crates/cordial-runtime/src/bin/cordial-run/` now makes the call
 unconditionally instead of behind `CORDIAL_LOCAL_STORAGE_SET_PLATFORM_IMPL`.
 Three further runs on the new default path: exit 0, `setPlatformImpl ok`, no
 djinni exception, no `LocalStorageHandler` warning.
@@ -5284,7 +5300,8 @@ being handed neither. Against a base rate of roughly one store in twenty-six
 launches, twelve for twelve is not the base rate.
 
 `CORDIAL_EARLY_DIRS` now defaults to `files,cache`. It defaulted to `cache`,
-which is measured here to do nothing for storage.
+which is measured here to do nothing for storage. (Since 2026-12-19 the default
+is `files,cache,baseurl`; the third is §46.2's, not this section's.)
 
 ### §46.2 The ordering hypothesis was testable, was tested, and is wrong
 
@@ -5306,9 +5323,21 @@ same scoring, BRIDGE_FIRST — their logged post is the late one at ~2.9 s. So t
 store appears without the ordering and the ordering appears without the store.
 The two are independent, and §45.4's `INFERRED` causal note is withdrawn.
 
-One curiosity from the pre-bridge site, not chased: the block prints
-`The base url is` with nothing after it, where the late call prints
-`https://www.roblox.com`.
+From the pre-bridge site the block printed `The base url is` with nothing after
+it, where the late call prints `https://www.roblox.com/`. This was noted here as
+a curiosity and not chased. **It was a bug.** Chased on 2026-12-19, signed out on
+2.750.0.2046: the engine names its local store after the site, and
+`initializeNativeCode` loads that store before Cordial had said which site. So it
+loaded `_appStorage.json` and later saved it over `appStorage.json`, and every
+launch lost what the last one had kept there, the downloaded app Lua patch's
+record included. With a patch record seeded, the old binary started on the
+bundled Lua (18820) and dropped the record in 2 of 2 runs; with
+`nativeSetBaseUrl` called before `initializeNativeCode` it started on the patch
+(19672) and kept the record in 2 of 2.
+
+Same site, same day, `CORDIAL_POST_BEFORE_BRIDGE=500`: the line reads
+`https://www.roblox.com/` with the early call and is empty with
+`CORDIAL_EARLY_DIRS=files,cache`, one run each.
 
 ### §46.3 §45.4's separation could not have come out any other way
 
@@ -5711,7 +5740,7 @@ report (Flatpak, also CachyOS) both hit exactly:
 
 This is §19's crash, not a new one, and §19–§23 already explain the mechanism
 in full: `nativeGameGlobalInit` (`call_globals` in
-`crates/cordial-runtime/src/bin/load.rs`) makes the engine spawn its own "Main"
+`crates/cordial-runtime/src/bin/cordial-run/`) makes the engine spawn its own "Main"
 thread, which "independently races through the same StartLuaAppDM machinery"
 Cordial's own explicit `nativeAppBridgeStartLuaAppDM` /
 `nativeAppBridgeV2StartAppWithParams` calls drive on the caller's thread — a

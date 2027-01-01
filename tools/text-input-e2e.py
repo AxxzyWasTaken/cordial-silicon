@@ -14,10 +14,9 @@ Three instruments here are different from that script's, and each replaces one
 that could not see a failure:
 
   * **sway, not cage.** cage advertises no `zwp_text_input_manager_v3` and its
-    seat never gains a keyboard. Cordial reads seat capabilities once, at
-    `open()`, so under cage it never binds its own `wl_keyboard` -- and the
-    guard that stops GDK and Cordial both inserting the same character never
-    runs. `docs/NEXT.md` labelled that guard `INFERRED` for exactly this
+    seat never gains a keyboard. Cordial binds its own `wl_keyboard` only when
+    the seat has one, so under cage it never does -- and the guard that stops
+    GDK and Cordial both inserting the same character never runs. `docs/analysis/log-text-entry.md` labelled that guard `INFERRED` for exactly this
     reason.
 
   * **A virtual keyboard that is held open from before the client starts**, so
@@ -50,7 +49,7 @@ control is `--client-env CORDIAL_X11_EDITOR=off`, which must fail every
 visibility assertion and none of the readback ones.
 
 `--visibility` is the one case here that asks whether typed text can be *seen*:
-it photographs the compositor's output with grim (the only instrument that sees
+it photographs the compositor's output (the only instrument that sees
 a GTK widget) and compares the editor's rectangle with and without the text.
 Its controls are `--client-env CORDIAL_VISIBILITY_ANCHOR=off` (fullscreen and
 tiled-after must fail, ADR-056) and, with `--gles`, `VK_ICD_FILENAMES=/nonexistent
@@ -59,21 +58,20 @@ give the client its own data, cache and config; redirecting XDG_* for the harnes
 itself breaks `distrobox`.
 """
 
-import argparse, json, os, re, shutil, socket, subprocess, sys, time
+import argparse, json, os, re, socket, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from headless_compositor import Execution, start  # noqa: E402
+
 HOLDERS = os.environ.get("CORDIAL_HOLDER_BIN", "/tmp/cordial-wl-holders")
-BOX = "cordial"                       # the distrobox with sway, grim and the holders
+BOX = "cordial"                       # the distrobox the X11 mode runs in
 OUT = os.environ.get("CORDIAL_E2E_OUT", "/tmp/cordial-text-e2e")
+COMP = None                           # the running Session, once main() starts one
 
 
 def sh(argv, **kw):
     return subprocess.run(argv, capture_output=True, text=True, **kw)
-
-
-def in_box(cmd):
-    """Run a shell command inside the container that has the compositor."""
-    return sh(["distrobox", "enter", BOX, "--", "bash", "-lc", cmd])
 
 
 class Devctl:
@@ -103,10 +101,8 @@ class Devctl:
         """Parse the `textbox` reply into a dict; `text` stays a real string."""
         line = self.send("textbox")
         head, _, text = line.partition(" text=")
-        # Quoted values, not just bare ones: `family` reports what fontconfig
-        # calls the face and half of Roblox's shipped families have a space in
-        # them ("Builder Sans", "Press Start 2P"). A plain `head.split()` cut
-        # those in half and silently kept the first word.
+        # Quoted values too: half of Roblox's font families have a space in them ("Builder Sans"),
+        # which `head.split()` would cut.
         d = {k: json.loads(v) if v.startswith('"') else v
              for k, v in re.findall(r'(\w+)=("[^"]*"|\S*)', head)}
         # `redacted` emits Rust's `{:?}`, which for these strings is JSON.
@@ -124,11 +120,9 @@ class Devctl:
 class Holder:
     """A persistent virtual input device, driven a line at a time."""
 
-    def __init__(self, binary, display, args=()):
-        self.p = subprocess.Popen(
-            ["distrobox", "enter", BOX, "--", "bash", "-lc",
-             f"export WAYLAND_DISPLAY={display}; exec {binary} {' '.join(args)}"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    def __init__(self, binary, args=()):
+        self.p = COMP.popen([binary] + list(args), stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         # The holder prints "ready" once the device exists. Waiting for it is
         # the difference between a keyboard the seat has and one it is about
         # to have; every key sent before it is silently dropped.
@@ -184,81 +178,20 @@ class Case:
         return [r for r in self.results if not r[0]]
 
 
-SWAY_CFG = """xwayland disable
-output HEADLESS-1 mode {w}x{h}
-default_border none
-default_floating_border none
-focus_follows_mouse no
-{extra}
-exec sh -c 'printf %s "$WAYLAND_DISPLAY" > {stamp}'
-"""
+def start_compositor(width, height, backend=None, direct=False):
+    """A compositor with everything this file's window checks need.
 
-
-def start_sway(width, height):
-    """A headless sway, which reports the display it bound rather than being guessed at.
-
-    sway picks its own socket name -- `WAYLAND_DISPLAY` on its command line
-    names the display it would *connect* to, not the one it serves -- so it is
-    asked from an exec block. Guessing cost two runs.
+    KWin has the window model and the screenshot, but no wlroots virtual-input
+    globals and no output-mode change after start, so asking for all of them
+    selects sway rather than silently running half of this.
     """
-    # Under OUT and not a fixed /tmp name: two agents running this at once
-    # shared one stamp file and each read the other's display.
+    global COMP
     os.makedirs(OUT, exist_ok=True)
-    stamp, cfg = os.path.join(OUT, "sway-display"), os.path.join(OUT, "sway.cfg")
-    sway_log = os.path.join(OUT, "sway.log")
-    for f in (stamp, cfg):
-        if os.path.exists(f):
-            os.unlink(f)
-    with open(cfg, "w") as fh:
-        fh.write(SWAY_CFG.format(w=width, h=height, stamp=stamp,
-                                 extra=os.environ.get("CORDIAL_E2E_SWAY_EXTRA", "")))
-    # Detached from this process's stdout. Inheriting it means the compositor
-    # holds the pipe open after the script exits, and anything reading the
-    # script through a pipe -- `| tail`, a harness, an agent -- waits forever
-    # for an EOF that only arrives when the compositor dies. One whole run's
-    # results were lost that way before this line existed.
-    subprocess.Popen(
-        ["distrobox", "enter", BOX, "--", "bash", "-lc",
-         f"exec env -u WAYLAND_DISPLAY -u DISPLAY WLR_BACKENDS=headless "
-         f"WLR_LIBINPUT_NO_DEVICES=1 WLR_HEADLESS_OUTPUTS=1 "
-         f"sway -c {cfg} > {sway_log} 2>&1"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        if os.path.exists(stamp) and os.path.getsize(stamp):
-            global SWAY_PID
-            SWAY_PID = sway_pid(cfg)
-            return SWAY_PID, open(stamp).read().strip()
-        time.sleep(0.2)
-    raise RuntimeError(f"sway never reported a display; see {sway_log}")
-
-
-SWAY_PID = None
-
-
-def swaymsg(args, raw=True):
-    """Run swaymsg against *this run's* compositor.
-
-    `ls -t sway-ipc.*.sock | head -1` picked the newest socket, which is
-    another agent's compositor whenever two of these run at once; the socket
-    name carries the compositor's pid, so name it.
-    """
-    return in_box(f"SWAYSOCK=$XDG_RUNTIME_DIR/sway-ipc.$(id -u).{SWAY_PID}.sock "
-                  f"swaymsg {'-r ' if raw else ''}{args}")
-
-
-def sway_pid(cfg):
-    """The compositor's own pid, so cleanup kills it rather than its launcher.
-
-    Killing the `distrobox enter` wrapper leaves sway running, and a stale
-    compositor holding a display is indistinguishable from a fresh one until
-    the seat comes back with no keyboard on it.
-    """
-    for pid in in_box("pidof sway").stdout.split():
-        argv = in_box(f"tr '\\0' ' ' < /proc/{pid}/cmdline").stdout
-        if cfg in argv:
-            return int(pid)
-    return None
+    COMP = start(width, height, out_dir=OUT, backend=backend,
+                 execution=Execution.from_env(direct=direct),
+                 required=("launch", "ipc", "screenshot", "virtual_input", "output_resize"),
+                 extra_config=os.environ.get("CORDIAL_E2E_SWAY_EXTRA", ""))
+    return COMP
 
 
 def profile_holder(profile):
@@ -320,6 +253,9 @@ def main():
                     help="output scale for the nested compositor (1.5 is fractional)")
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=800)
+    ap.add_argument("--backend", help="compositor backend (default: first with the needed capabilities)")
+    ap.add_argument("--direct", action="store_true",
+                    help="run the compositor on this host rather than in the distrobox")
     args = ap.parse_args()
 
     if args.x11:
@@ -327,11 +263,7 @@ def main():
 
     os.makedirs(OUT, exist_ok=True)
     log_path = os.path.join(OUT, "client.log")
-    # Overridable for the same reason CORDIAL_APK/CORDIAL_LIB_DIR already are:
-    # AGENTS.md's build split means a host that builds in the toolbox
-    # container has no `target/release` at all, and building bare cargo into
-    # one to satisfy this default would be the two-CARGO_TARGET_DIRs mistake
-    # that file warns about, not a fix.
+    # Overridable because a host that builds in the toolbox container has no `target/release`.
     binary = os.environ.get("CORDIAL_E2E_BINARY", os.path.join(ROOT, "target/release/cordial-run"))
     apk = os.environ.get(
         "CORDIAL_APK",
@@ -350,42 +282,39 @@ def main():
         sys.exit(f"FAIL: profile {args.profile!r} is already open in pid {held}. "
                  f"Pick another with --profile; do not kill a client someone is using.")
 
-    sway = client = kbd = ptr = None
+    comp = client = kbd = ptr = None
     case = Case()
     try:
         if args.scale:
             os.environ["CORDIAL_E2E_SWAY_EXTRA"] = (
                 os.environ.get("CORDIAL_E2E_SWAY_EXTRA", "") + f"\noutput HEADLESS-1 scale {args.scale}")
-        sway, display = start_sway(args.width, args.height)
-        print(f"== nested sway on {display}, {args.width}x{args.height}")
+        comp = start_compositor(args.width, args.height, args.backend, args.direct)
+        display = comp.wayland_display
+        print(f"== nested {comp.backend.name} on {display}, {args.width}x{args.height}")
 
-        # Both devices before the client, so the seat advertises a keyboard and
-        # a pointer at the moment Cordial reads its capabilities. This is the
-        # whole reason the double-insert guard has never been exercised.
-        kbd = Holder(f"{HOLDERS}/wl-keyboard-holder", display)
-        ptr = Holder(f"{HOLDERS}/wl-pointer-holder", display, [str(args.width), str(args.height)])
-        caps = swaymsg("-t get_seats").stdout
-        print(f"== seat: {caps.strip()[:200]}")
-        if '"capabilities":3' not in caps.replace(" ", ""):
+        # Both devices before the client, so the seat advertises a keyboard and a pointer when
+        # Cordial reads its capabilities; the double-insert guard is not exercised otherwise.
+        kbd = Holder(f"{HOLDERS}/wl-keyboard-holder")
+        ptr = Holder(f"{HOLDERS}/wl-pointer-holder", [str(args.width), str(args.height)])
+        caps = comp.seat_capabilities()
+        print(f"== seat: {caps}")
+        if caps & 3 != 3:
             sys.exit("FAIL: the seat does not advertise both a keyboard and a pointer; "
                      "every reading below would be taken with Cordial's key path switched off")
 
-        env = dict(os.environ)
-        env.update(
-            WAYLAND_DISPLAY=display,
-            GDK_BACKEND="wayland",
-            CORDIAL_DEV_CONTROL="1",
-            CORDIAL_TRACE_TEXT="1",
+        env = comp.env({
+            "GDK_BACKEND": "wayland",
+            "CORDIAL_DEV_CONTROL": "1",
+            "CORDIAL_LOG": "info,engine=debug,input::text=trace",
             # The readback. Safe here and nowhere else: this harness types its
             # own known strings into a search box and never touches a sign-in
             # field. It also puts the clipboard in the log, so the log stays in
             # /tmp and is not something to paste into an issue.
-            CORDIAL_TRACE_TEXT_SHOW_PASSWORDS="1",
-        )
-        # **Redirecting XDG_* for the whole script breaks `distrobox`**, which
-        # finds its container store through XDG_DATA_HOME: sway never starts and
-        # nothing says why. CORDIAL_E2E_XDG_ROOT redirects the client alone
-        # (all three variables, as AGENTS.md requires) and leaves the harness's.
+            "CORDIAL_TRACE_TEXT_SHOW_PASSWORDS": "1",
+        })
+        # Redirecting XDG_* for the whole script breaks `distrobox`, which finds its container store
+        # through XDG_DATA_HOME, and sway then never starts. CORDIAL_E2E_XDG_ROOT redirects the
+        # client alone, all three variables as AGENTS.md requires.
         xdg_root = os.environ.get("CORDIAL_E2E_XDG_ROOT")
         if xdg_root:
             env.update(XDG_DATA_HOME=f"{xdg_root}/data", XDG_CACHE_HOME=f"{xdg_root}/cache",
@@ -407,10 +336,8 @@ def main():
                 sys.exit(f"FAIL: the client exited with {client.returncode} before it was ready; "
                          f"see {log_path}")
             text = open(log_path, errors="replace").read()
-            # Specifically Home or Landing. The shell announces several routers
-            # before either -- `PlatformAccountRouter` arrives first and is not
-            # a screen with a search box on it -- and taking the first `app
-            # ready` cost a whole run clicking at a page that had not loaded.
+            # Home or Landing only: the shell announces routers such as `PlatformAccountRouter`
+            # first, and those have no search box.
             m = re.search(r"app ready: (Home|Landing)", text)
             if m:
                 ready = m.group(1)
@@ -422,20 +349,14 @@ def main():
         # Ready is not laid out, and nothing in the log marks that.
         time.sleep(14)
 
-        # XDG_DATA_HOME-aware: AGENTS.md tells agents to redirect it so a
-        # throwaway run does not collide with someone else's `default`
-        # profile, and a hardcoded `~/.local/share` here would silently watch
-        # the wrong socket (or none) for exactly the run that most needs
-        # isolation -- confirmed the hard way, `ConnectionRefusedError`
-        # against the real home directory while the client's actual socket
-        # sat under the redirected one.
+        # XDG_DATA_HOME-aware: a redirected run has its socket there, not under `~/.local/share`.
         data_home = env.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
         dev = Devctl(os.path.join(data_home, "cordial", "profiles", args.profile, "devctl.sock"))
         print(f"== {dev.send('info')}")
 
         # **Is this client actually running?** About a third of launches hit the
         # startup freeze -- the engine reaches Home, presents a frame or two and
-        # stops (docs/NEXT.md §0). Every assertion below would then fail, and
+        # stops (docs/analysis/log-startup.md §0). Every assertion below would then fail, and
         # they would fail describing the text editor, which is not what broke.
         # A test that blames the wrong thing is worse than one that refuses.
         def presents():
@@ -444,7 +365,7 @@ def main():
         time.sleep(6)
         if presents() == first and first < 10 and not args.gles:
             sys.exit(f"SKIPPED: this launch hit the startup freeze -- presents stuck at "
-                     f"{first}. That is docs/NEXT.md §0 and not a text-entry result. "
+                     f"{first}. That is docs/analysis/log-startup.md §0 and not a text-entry result. "
                      f"Run it again; it is about a third of launches.")
         if args.visibility:
             run_visibility(case, dev, kbd, client.pid, display, args)
@@ -463,8 +384,8 @@ def main():
                     client.wait(timeout=15)
                 except Exception:
                     client.kill()
-            if sway:
-                in_box(f"kill {sway}")
+            if comp:
+                comp.stop()
 
     print()
     if case.failed:
@@ -599,7 +520,7 @@ def run_enter_and_engine_text(case, dev, kbd, log_path):
 
     def last_synced():
         """The last text Cordial handed the engine, from the `text ->` trace line."""
-        got = re.findall(r'\[cordial\] text -> ("(?:[^"\\]|\\.)*") caret', log())
+        got = re.findall(r'text -> ("(?:[^"\\]|\\.)*") caret', log())
         return json.loads(got[-1]) if got else None
 
     print("\n-- 15. Enter in a multi-line editor (SYNTHETIC box): a newline in the text, no raw Return")
@@ -812,7 +733,10 @@ def run_cases(case, dev, kbd, ptr, log_path, args, display):
     case.check("a TextBox has focus", box["focus"] != "none", True)
     if box["focus"] == "none":
         shot = os.path.join(OUT, "no-focus.png")
-        in_box(f"WAYLAND_DISPLAY={display} grim {shot}")
+        try:
+            COMP.screenshot(shot)
+        except Exception as e:
+            case.note("composited capture", f"refused: {e}")
         try:
             dev.send(f"screenshot {os.path.join(OUT, 'no-focus-swapchain.png')}")
         except Exception as e:
@@ -827,11 +751,8 @@ def run_cases(case, dev, kbd, ptr, log_path, args, display):
     placed = re.findall(r"text editor placed from ([a-z ]+) x=", log)
     case.check("the editor ends up on the box", placed[-1] if placed else None,
                "engine geometry")
-    # The editor must never be *seen* anywhere else on the way there. A focus
-    # whose geometry has not arrived yet used to drop the editor into a bar at
-    # the bottom of the window for about a second and then jump it back up,
-    # which is visible and is a large part of what "the text field looks wrong"
-    # means.
+    # The editor must never be seen elsewhere on the way there: a focus whose geometry has not
+    # arrived must not flash in the fallback bar.
     case.check("the editor never flashed in the fallback bar",
                placed.count("fallback bar"), 0)
 
@@ -981,45 +902,25 @@ def run_cases(case, dev, kbd, ptr, log_path, args, display):
         case.check("typing works after a refocus", s["text"], "second")
 
     print("\n-- 12c. the editor follows the window when it resizes")
-    # **The case docs/NEXT.md says was never tested.** `editor_rect` is in
-    # surface coordinates and the input region is punched from it, and the
-    # region is rebuilt on placement and stacking changes -- not on a
-    # configure. So the question is whether anything re-places the editor after
-    # the surface changes size, or whether the hole is left where the box used
-    # to be.
-    #
-    # It is not obviously broken: `sync_text_overlay` runs off the pump about
-    # twenty times a second, re-reads the engine's geometry every 100ms, and
-    # rebuilds when what it is about to draw differs from what it drew. If the
-    # engine re-lays-out on resize, that should self-heal within a tick or two.
-    # This asserts it rather than assuming it either way.
-    #
-    # Sober #1026 is the reason to care: same engine, same kind of desktop, and
-    # users report the textbox dying *only* in fullscreen, only on Wayland, one
-    # of them pinning it to the surface being exactly the output size.
+    # **Resize with an editor open** (docs/analysis/log-text-entry.md). `editor_rect` is in surface
+    # coordinates and the input region is punched from it, rebuilt on placement and stacking changes
+    # but not on a configure. `sync_text_overlay` should re-place the editor if the engine
+    # re-lays-out; this asserts that. Sober #1026 reports the textbox dying only in fullscreen on
+    # Wayland.
     if box2["focus"] != "none":
         before = dev.textbox()
         case.note("editor rect before resize",
                   f"x={before.get('x')} y={before.get('y')} "
                   f"w={before.get('w')} h={before.get('h')}")
         new_w, new_h = int(args.width) - 120, int(args.height) - 80
-        r = swaymsg(f"output HEADLESS-1 mode {new_w}x{new_h}")
-        # **Prove the resize happened before asserting anything about it.**
-        # The first version of this case did not, and passed while reporting a
-        # byte-identical rectangle either side -- which is exactly what a
-        # swaymsg that silently did nothing would produce. An instrument that
-        # cannot fail is not evidence, and this suite exists because that
-        # mistake has already been made here more than once.
-        modes = swaymsg("-t get_outputs").stdout
-        case.note("swaymsg said", (r.stdout or r.stderr).strip()[:120])
-        got_mode = ""
         try:
-            for o in json.loads(modes):
-                if o.get("name") == "HEADLESS-1":
-                    cm = o.get("current_mode") or {}
-                    got_mode = f"{cm.get('width')}x{cm.get('height')}"
+            COMP.resize_output(new_w, new_h)
+            got_mode = "{}x{}".format(*COMP.output_mode())
         except Exception as e:
-            case.note("could not read the output mode", str(e))
+            got_mode = f"error: {e}"
+        # **Prove the resize happened before asserting anything**: a compositor that silently does
+        # nothing gives identical rectangles and a pass.
+        case.note("compositor output", got_mode)
         case.check("the output really did change size",
                    got_mode, f"{new_w}x{new_h}")
         # Generous: the engine has to notice the configure, re-lay-out, and
@@ -1044,7 +945,7 @@ def run_cases(case, dev, kbd, ptr, log_path, args, display):
         s = state()
         case.check("typing still reaches the box after a resize", s["text"], "resized")
 
-        swaymsg(f"output HEADLESS-1 mode {args.width}x{args.height}")
+        COMP.resize_output(args.width, args.height)
         time.sleep(2.0)
 
     run_enter_and_engine_text(case, dev, kbd, log_path)
@@ -1086,8 +987,8 @@ def run_cases(case, dev, kbd, ptr, log_path, args, display):
 # while the surface that would show them is never presented, is covered, or
 # draws them in the colour of what is behind them. `cordial_screenshot` reads
 # the engine's swapchain and cannot see a GTK widget, so these cases photograph
-# the *compositor's* output with grim and compare the editor's rectangle with and
-# without the typed text.
+# the *compositor's* output through `Session.screenshot` and compare the editor's
+# rectangle with and without the typed text.
 
 
 def write_png(path, w, h, rgb):
@@ -1103,12 +1004,10 @@ def write_png(path, w, h, rgb):
                 + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
 
 
-def grab(display, name):
+def grab(name):
     """Photograph the compositor's output; returns (w, h, rgb bytes) and writes `name`.png."""
     ppm = os.path.join(OUT, name + ".ppm")
-    r = in_box(f"WAYLAND_DISPLAY={display} grim -t ppm {ppm}")
-    if r.returncode != 0:
-        raise RuntimeError(f"grim failed: {r.stderr.strip()}")
+    COMP.screenshot(ppm)
     data = open(ppm, "rb").read()
     os.unlink(ppm)
     parts = data.split(b"\n", 3)
@@ -1165,36 +1064,6 @@ FAKE_INK = (0xd5, 0xd5, 0xdd)
 VIS_INK_MIN = 8
 
 
-def window_origin(pid):
-    """Where the client's surface starts on the output, in logical pixels, plus the output size."""
-    tree = json.loads(swaymsg("-t get_tree").stdout)
-    out = json.loads(swaymsg("-t get_outputs").stdout)[0]["rect"]
-    found = []
-
-    def walk(n):
-        if n.get("pid") == pid and n.get("type") in ("con", "floating_con"):
-            found.append(n)
-        for c in n.get("nodes", []) + n.get("floating_nodes", []):
-            walk(c)
-    walk(tree)
-    if not found:
-        # An Xwayland client's pid is not always the one sway records; with a
-        # single window on the output the only leaf view is the client.
-        def leaves(n):
-            kids = n.get("nodes", []) + n.get("floating_nodes", [])
-            if not kids and n.get("type") in ("con", "floating_con") and (n.get("window") or n.get("app_id")):
-                found.append(n)
-            for c in kids:
-                leaves(c)
-        leaves(tree)
-    if not found:
-        return None
-    n = found[0]
-    return (n["rect"]["x"] + n["window_rect"]["x"] - out["x"],
-            n["rect"]["y"] + n["window_rect"]["y"] - out["y"], out["width"], out["height"],
-            n["window_rect"]["width"], n["window_rect"]["height"])
-
-
 VIS_TEXT = "MMMMMMMMMMMM"
 # A twelve-character run of capital Ms at the synthetic box's 16 px is several
 # hundred strokes of ink; the caret alone is a column of about twenty. The floor
@@ -1208,20 +1077,15 @@ def visibility_case(case, label, dev, kbd, pid, display, multiline=False):
     """Type into a synthetic box and assert the composited output changed where the editor is."""
     dev.send("fakeblur")
     time.sleep(0.6)
-    # Inside the canvas at whatever size it is. A box that does not fit is
-    # refused for the fallback bar (`info_fits_canvas`), correctly, and the
-    # engine's space is the canvas's, which at output scale 2 is 640 wide: the
-    # first scale-2 run put a box at x=300 w=400 and read the fallback bar's
-    # behaviour as a finding.
-    org = window_origin(pid)
+    # Inside the canvas at whatever size it is: a box that does not fit is refused for the fallback
+    # bar (`info_fits_canvas`). The engine's space is the canvas's physical pixels.
+    org = COMP.window_origin(pid)
     ext = re.search(r"extent=(\d+)x(\d+)", dev.send("info"))
     cw, ch = int(ext.group(1)), int(ext.group(2))
     if cw == 0 or ch == 0:
-        # The GLES engine reports no swapchain extent (`extent=0x0`), and a box
-        # sized from it is zero-sized, which the client answers with the
-        # fallback bar -- the first no-Vulkan run measured that bar and called
-        # it the editor's placement. Size from the window instead: its content
-        # is the window less a 46 px header bar, unless it fills the output.
+        # The GLES engine reports `extent=0x0`, and a box sized from that goes to the fallback bar.
+        # Size from the window instead: its content is the window less a 46 px header bar, unless it
+        # fills the output.
         _, _, _, oh_, win_w_, win_h_ = org
         cw, ch = win_w_, win_h_ - (0 if win_h_ >= oh_ - 1 else 46)
     bw, bh = min(400, int(cw * 0.6)), (120 if multiline else 40)
@@ -1238,21 +1102,21 @@ def visibility_case(case, label, dev, kbd, pid, display, multiline=False):
                dev.textbox().get("placed"), "engine")
     kbd.cmd("key ctrl+a"); kbd.cmd("key BackSpace")
     time.sleep(0.8)
-    origin = window_origin(pid)
+    origin = COMP.window_origin(pid)
     if origin is None:
-        case.check(f"[{label}] the client's window was found in sway's tree", False, True)
+        case.check(f"[{label}] the client's window was found in the compositor's window list", False, True)
         return
     ox, oy, ow, oh, win_w, win_h = origin
     box = dev.textbox()
-    # The editor's rectangle is in the engine's surface coordinates, and the
-    # surface is the window less its header bar. Taking the window's own origin
-    # put the rectangle 46 px too high, and four single-line cases "failed"
-    # photographing empty space above the box.
+    # The editor's rectangle is in the engine's surface coordinates, and the surface is the window
+    # less its header bar, so the window's own origin puts the rectangle 46 px too high.
     ext = re.search(r"extent=(\d+)x(\d+)", dev.send("info"))
-    ext_h = int(ext.group(2)) or (win_h - (0 if win_h >= oh - 1 else 46))
+    # Engine pixels per logical one: the output's scale, since #144.
+    px = int(ext.group(1)) / win_w or 1.0
+    ext_h = round(int(ext.group(2)) / px) or (win_h - (0 if win_h >= oh - 1 else 46))
     header = max(0, win_h - ext_h) if (win_h - ext_h) > 1 else 0
-    rect = (ox + float(box["x"]) - 4, oy + header + float(box["y"]) - 4,
-            float(box["w"]) + 8, float(box["h"]) + 8)
+    rect = (ox + float(box["x"]) / px - 4, oy + header + float(box["y"]) / px - 4,
+            float(box["w"]) / px + 8, float(box["h"]) / px + 8)
     if int(ext.group(1)) == 0:
         # No swapchain extent means the GLES engine, whose canvas geometry does
         # not follow the window (it still read 1184x658 after a resize), so the
@@ -1261,14 +1125,14 @@ def visibility_case(case, label, dev, kbd, pid, display, multiline=False):
         # proves two photographs of it agree.
         rect = (ox, oy, win_w, win_h)
     slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
-    empty1 = grab(display, f"{slug}-empty")
-    empty2 = grab(display, f"{slug}-empty-again")
+    empty1 = grab(f"{slug}-empty")
+    empty2 = grab(f"{slug}-empty-again")
     scale = empty1[0] / ow
     noise = crop_diff(empty1, empty2, scale, rect)
     kbd.cmd(f"type {VIS_TEXT}")
     wait_for(dev, lambda b: b["chars"] == len(VIS_TEXT))
     time.sleep(1.0)                     # a frame for the compositor to show the new text
-    typed = grab(display, f"{slug}-typed")
+    typed = grab(f"{slug}-typed")
     delta = crop_diff(empty1, typed, scale, rect)
     held = dev.textbox()
     case.note("window origin / header / output", f"{ox},{oy} +{header} on {ow}x{oh}, image {empty1[0]}x{empty1[1]} (scale {scale:.2f})")
@@ -1289,6 +1153,13 @@ def visibility_case(case, label, dev, kbd, pid, display, multiline=False):
                f"(>= {VIS_INK_MIN} more pixels of #d5d5dd)", ink - ink_before >= VIS_INK_MIN, True)
 
 
+def client_window(pid):
+    win = COMP.window(pid)
+    if win is None:
+        sys.exit("FAIL: could not find the client's window to change its mode")
+    return win
+
+
 def run_visibility(case, dev, kbd, pid, display, args):
     modes = [m.strip() for m in args.visibility.split(",") if m.strip()]
     print(f"\n-- V. typed text is visible in the composited output: {', '.join(modes)}"
@@ -1297,14 +1168,16 @@ def run_visibility(case, dev, kbd, pid, display, args):
         if mode == "windowed":
             pass
         elif mode == "fullscreen":
-            swaymsg("fullscreen enable")
+            COMP.set_fullscreen(client_window(pid), True)
             time.sleep(3.0)
         elif mode == "tiled-after":
-            swaymsg("fullscreen enable"); time.sleep(2.0)
-            swaymsg("fullscreen disable"); time.sleep(3.0)
+            win = client_window(pid)
+            COMP.set_fullscreen(win, True); time.sleep(2.0)
+            COMP.set_fullscreen(win, False); time.sleep(3.0)
         elif mode == "floating":
-            swaymsg("floating enable"); time.sleep(0.5)
-            swaymsg("resize set 900 600"); swaymsg("move position 100 80")
+            win = client_window(pid)
+            COMP.set_floating(win, True); time.sleep(0.5)
+            COMP.set_geometry(win, 100, 80, 900, 600)
             time.sleep(3.0)
         else:
             sys.exit(f"unknown visibility mode {mode!r}")
@@ -1312,9 +1185,9 @@ def run_visibility(case, dev, kbd, pid, display, args):
         visibility_case(case, mode + " single-line", dev, kbd, pid, display, multiline=False)
         visibility_case(case, mode + " multi-line", dev, kbd, pid, display, multiline=True)
         if mode == "floating":
-            swaymsg("floating disable"); time.sleep(2.0)
+            COMP.set_floating(client_window(pid), False); time.sleep(2.0)
         elif mode == "fullscreen":
-            swaymsg("fullscreen disable"); time.sleep(2.0)
+            COMP.set_fullscreen(client_window(pid), False); time.sleep(2.0)
 
 
 # --------------------------------------------------------------------- X11
@@ -1340,8 +1213,16 @@ class XSession:
         self.xwayland = xwayland
         self.rt = os.path.join(OUT, "rt")
         os.makedirs(self.rt, mode=0o700, exist_ok=True)
-        if xwayland:
-            return self._init_xwayland(width, height)
+        self.p, self.pids = None, []
+        try:
+            (self._init_xwayland if xwayland else self._init_xvfb)(width, height)
+        except BaseException:
+            # The caller has no object to close yet, and the servers are detached.
+            if self.p:
+                self.close()
+            raise
+
+    def _init_xvfb(self, width, height):
         self.num = self._free_display()
         self.display = f":{self.num}"
         self.p = subprocess.Popen(
@@ -1352,7 +1233,6 @@ class XSession:
              f"XDG_CONFIG_HOME={OUT}/wm-config; mkdir -p $XDG_CONFIG_HOME; "
              'while IFS= read -r l; do eval "$l"; echo "__END__ $?"; done'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        self.pids = []
         xvfb = self.sh(f"nohup setsid Xvfb {self.display} -screen 0 {width}x{height}x24 +extension COMPOSITE "
                        f">{OUT}/xvfb.log 2>&1 & echo $!")
         self.pids.append(xvfb.strip())
@@ -1363,7 +1243,7 @@ class XSession:
         else:
             raise RuntimeError(f"Xvfb never came up on {self.display}; see {OUT}/xvfb.log")
         wm_cmd = {"openbox": "openbox", "xfwm4": "xfwm4 --compositor=off", "xfwm4c": "xfwm4 --compositor=on",
-                  "icewm": "icewm", "none": ""}[wm]
+                  "icewm": "icewm", "none": ""}[self.wm]
         if wm_cmd:
             self.pids.append(self.sh(f"nohup setsid {wm_cmd} >{OUT}/wm.log 2>&1 & echo $!").strip())
             time.sleep(2.0)
@@ -1398,7 +1278,6 @@ exec sh -c 'printf %s "$WAYLAND_DISPLAY" > {stamp("wl.display")}; printf %s "$DI
         self.p = subprocess.Popen(
             ["distrobox", "enter", BOX, "--", "bash", "-c", 'while IFS= read -r l; do eval "$l"; echo "__END__ $?"; done'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        self.pids = []
         pid = self.sh(f"nohup setsid unshare -Urm sh -c 'mount -t tmpfs none /tmp/.X11-unix && "
                       f"exec env -u WAYLAND_DISPLAY -u DISPLAY -u SWAYSOCK XDG_RUNTIME_DIR={self.rt} "
                       f"WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_HEADLESS_OUTPUTS=1 "
@@ -1656,7 +1535,7 @@ def run_x11(case, dev, xs, log_path, args):
     def x1():
         print("\n-- X1. the editor started on this display")
         case.check("the log says the X11 text editor started",
-                   "[android] X11 text editor: a GTK window" in log(), editor_on)
+                   "X11 text editor: a GTK window" in log(), editor_on)
         case.check("the engine is on the X11 backend",
                    "display backend: X11 (forced by CORDIAL_X11" in log(), True)
 
@@ -1750,12 +1629,10 @@ def run_x11(case, dev, xs, log_path, args):
         bx, by, bw, bh = (int(float(box[k])) for k in ("x", "y", "w", "h"))
 
         def refocus(dy):
-            # A fresh spec for the box, `dy` pixels lower. A resize does not make
-            # the engine re-report a box, and `text_geometry::Resolver` (the same
-            # rule Wayland has) treats a rectangle repeated *exactly* under a
-            # different canvas as stale and sends it to the fallback bar -- which
-            # is a different assertion, and was read here as a failure of the
-            # origin. sway resizes the window in the same step as it moves it.
+            # A fresh spec for the box, `dy` pixels lower. A resize does not make the engine
+            # re-report a box, and `text_geometry::Resolver` treats a rectangle repeated exactly
+            # under a different canvas as stale and uses the fallback bar. sway resizes the window
+            # in the same step as it moves it.
             dev.send("fakeblur"); time.sleep(0.5)
             dev.send(f"fakefocus 0 {bx} {by + dy} {bw} {bh}")
             wait_for(dev, lambda b: b["focus"] != "none" and b["x"] != "none" and float(b["w"]) > 0, timeout=5.0)
@@ -1797,7 +1674,6 @@ def run_x11(case, dev, xs, log_path, args):
         # fullscreen toggle, which the editor would otherwise swallow.
         eng, _, _, _ = x11_box(dev, xs, False)
         full = (args.width, args.height)
-        was = tuple(xs.info(eng)[2:4])
         xs.cmd("key F11")
         time.sleep(3.5)
         now = tuple(xs.info(eng)[2:4])
@@ -1875,10 +1751,8 @@ def run_x11(case, dev, xs, log_path, args):
             xs.cmd("key ctrl+a"); xs.cmd("key BackSpace")
             wait_for(dev, lambda b: b["chars"] == 0)
 
-    # X10 clicks fixed fractions of the landing page, whose layout moves after
-    # any resize or fullscreen round trip (it was 30 px lower after X7 and X8,
-    # and the click then missed the Sign In button). So it runs first, on the
-    # page as it is when the client comes up.
+    # X10 clicks fixed fractions of the landing page, whose layout moves after a resize or
+    # fullscreen round trip, so it runs first.
     every = [("X1", x1), ("X10", x10), ("X2", x2), ("X3", x3), ("X4", x4), ("X5", x5), ("X6", x6),
              ("X7", x7), ("X8", x8), ("X9", x9)]
     chosen = {c.strip().upper() for c in args.cases.split(",")} if args.cases else None
@@ -1919,7 +1793,7 @@ def main_x11(args):
         env = dict(os.environ)
         for k in ("WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "GDK_BACKEND"):
             env.pop(k, None)
-        env.update(DISPLAY=xs.display, CORDIAL_X11="1", CORDIAL_DEV_CONTROL="1", CORDIAL_TRACE_TEXT="1",
+        env.update(DISPLAY=xs.display, CORDIAL_X11="1", CORDIAL_DEV_CONTROL="1", CORDIAL_LOG="info,engine=debug,input::text=trace",
                    CORDIAL_TRACE_TEXT_SHOW_PASSWORDS="1",
                    XDG_DATA_HOME=f"{xdg_root}/data", XDG_CACHE_HOME=f"{xdg_root}/cache",
                    XDG_CONFIG_HOME=f"{xdg_root}/config")

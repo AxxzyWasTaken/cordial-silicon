@@ -12,11 +12,9 @@ struct SavedIdentity {
     user_id: AccountId,
 }
 
-/// Exact saved values that established an automatic account match.
-///
-/// Deliberately carries opaque bytes rather than parsed credentials. The
-/// launcher compares them after acquiring the profile lock and never exposes,
-/// formats or logs them.
+/// The saved values that established an automatic account match, as opaque
+/// bytes so the launcher never parses or logs them. It compares them again once
+/// it holds the profile lock.
 pub(crate) struct ProfileMatch {
     name: String,
     store: Store,
@@ -25,6 +23,14 @@ pub(crate) struct ProfileMatch {
 }
 
 impl ProfileMatch {
+    /// What this profile holds now, or `None` unless both halves are there.
+    pub(crate) fn read(name: &str, profile_dir: &Path, store: Store) -> Option<ProfileMatch> {
+        let read = |kind, max_bytes| secrets::snapshot(SnapshotRequest { store, profile_dir, kind, max_bytes });
+        let identity = read(Kind::Identity, MAX_IDENTITY_BYTES)?;
+        let cookies = read(Kind::Cookies, MAX_COOKIE_BYTES)?;
+        Some(ProfileMatch { name: name.to_string(), store, identity, cookies })
+    }
+
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -80,8 +86,7 @@ pub(super) fn matching_profile_with(
             kind: Kind::Identity,
             max_bytes: MAX_IDENTITY_BYTES,
         })?;
-        let identity: SavedIdentity = serde_json::from_slice(&identity_before).ok()?;
-        if identity.schema != 1 || identity.user_id != query.account {
+        if account_in(&identity_before) != Some(query.account) {
             return None;
         }
         let cookies_before = secrets::snapshot(SnapshotRequest {
@@ -94,10 +99,9 @@ pub(super) fn matching_profile_with(
         if authenticate(&session) != Some(query.account) {
             return None;
         }
-        // The client reads these values after routing. A periodic cookie flush
-        // or identity save during the HTTP check makes that future read a
-        // different session, so fail closed instead of launching from the stale
-        // decision.
+        // The client reads these values after routing. A cookie flush or
+        // identity save during the HTTP check would make that read a different
+        // session, so fail closed.
         (secrets::snapshot(SnapshotRequest {
             store: query.store,
             profile_dir: &profile_dir,
@@ -114,39 +118,28 @@ pub(super) fn matching_profile_with(
             })?
             .as_slice()
                 == cookies_before)
-            .then_some(ProfileMatch {
-                name,
-                store: query.store,
-                identity: identity_before,
-                cookies: cookies_before,
-            })
+            .then_some(ProfileMatch { name, store: query.store, identity: identity_before, cookies: cookies_before })
     });
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
 }
 
-#[cfg(test)]
-pub(crate) fn snapshot_for_test(
-    name: &str,
-    profile_dir: &Path,
-    store: Store,
-) -> Option<ProfileMatch> {
-    Some(ProfileMatch {
-        name: name.to_string(),
-        store,
-        identity: secrets::snapshot(SnapshotRequest {
-            store,
-            profile_dir,
-            kind: Kind::Identity,
-            max_bytes: MAX_IDENTITY_BYTES,
-        })?,
-        cookies: secrets::snapshot(SnapshotRequest {
-            store,
-            profile_dir,
-            kind: Kind::Cookies,
-            max_bytes: MAX_COOKIE_BYTES,
-        })?,
-    })
+/// Whose identity a saved one is.
+fn account_in(identity: &[u8]) -> Option<AccountId> {
+    let identity: SavedIdentity = serde_json::from_slice(identity).ok()?;
+    (identity.schema == 1).then_some(identity.user_id)
+}
+
+/// The account this profile is signed in to, by what the client saved.
+pub(super) fn account(profile_dir: &Path, store: Store) -> Option<AccountId> {
+    let kind = Kind::Identity;
+    account_in(&secrets::snapshot(SnapshotRequest { store, profile_dir, kind, max_bytes: MAX_IDENTITY_BYTES })?)
+}
+
+/// The session this profile is signed in with, without changing it.
+pub(super) fn session(profile_dir: &Path, store: Store) -> Option<SessionCookie> {
+    let kind = Kind::Cookies;
+    session_from_store(&secrets::snapshot(SnapshotRequest { store, profile_dir, kind, max_bytes: MAX_COOKIE_BYTES })?)
 }
 
 fn session_from_store(bytes: &[u8]) -> Option<SessionCookie> {

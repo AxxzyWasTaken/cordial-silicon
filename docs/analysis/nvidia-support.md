@@ -21,7 +21,7 @@ Sources, and how far each can be trusted:
 - **Cordial's own tracker and notes**: `gh issue list --state all` (51 issues)
   has nothing about NVIDIA, 550, device loss or explicit sync;
   [`docs/NEXT.md`](../NEXT.md) has nothing NVIDIA-specific; the only NVIDIA item
-  is TASKS.md T2 and [`nvidia-texture-manager2.md`](nvidia-texture-manager2.md).
+  is docs/analysis/mocktail-backlog.md T2 and [`nvidia-texture-manager2.md`](nvidia-texture-manager2.md).
 - **mocktail** (`~/Projects/mocktail`, Apache-2.0), read for ideas and never
   copied.
 - **Web sources**, labelled DOC (NVIDIA README or release notes, Khronos,
@@ -123,7 +123,7 @@ says what this repository does about it now.
   engine build as much as the driver. That Cordial hits it too. Nobody has run
   Cordial on a 535 or 550.
 - **Cordial:** a one-line advisory at device creation naming the evidence
-  (`driver_advisory` in `crates/cordial-shell/src/nvidia.rs`), a hint on the
+  (`driver_advisory` in `crates/cordial-host-core/src/nvidia.rs`), a hint on the
   crash page, and a pointer to Settings, Graphics, Renderer, OpenGL ES. It does
   **not** switch renderer by itself: the choice is made before any Vulkan device
   exists, so the gate this work uses (the device's vendor id) is not readable in
@@ -279,7 +279,7 @@ says what this repository does about it now.
   says "in EGL"), the kernel needs drm-syncobj fixes present from 6.8, and a
   Vulkan client does nothing itself.
 - **Cordial:** does not use SDL, so the specific bug cannot recur. Whether
-  Cordial's own Wayland surface commits (`android/wayland.rs`, three sites) can
+  Cordial's own Wayland surface commits (`android/wayland/`, three sites) can
   trip the same protocol error is **not known**; it is a tester item on an
   NVIDIA 555+ system under KWin, checked by watching for a compositor
   disconnect, not by `WAYLAND_DEBUG`.
@@ -361,7 +361,7 @@ Each with its label. Where a fact is DOC the source is NVIDIA's or Khronos's own
    `__NV_PRIME_RENDER_OFFLOAD` and `__VK_LAYER_NV_optimus` through its update
    harness.
 
-The first two are recorded in [TASKS.md](../../TASKS.md) T2 and below.
+The first two are recorded in [TASKS.md](mocktail-backlog.md) T2 and below.
 
 ## Applied
 
@@ -372,8 +372,9 @@ host and say so.
 | Change | Where | Gate | Evidence | Label |
 |---|---|---|---|---|
 | Identity line for the device the engine builds its logical device on, printed for every vendor: name, vendor, device id, and for NVIDIA the decoded driver version and the kernel module's | `vulkan.rs` `announce_physical_device` | none (all vendors) | needed by every report; the crash page reads it | observation |
-| Advisory for driver series 535 and 550 | `nvidia::driver_advisory`, printed with `[android] vulkan: NVIDIA advisory:` | vendor NVIDIA and driver major in {535, 550} | cause 1, maintainer-confirmed | `INFERRED` that it applies to Cordial |
+| Advisory for driver series 535 and 550 | `nvidia::driver_advisory`, printed with `NVIDIA advisory:` | vendor NVIDIA and driver major in {535, 550} | cause 1, maintainer-confirmed | `INFERRED` that it applies to Cordial |
 | Retry of the present-modes query on `VK_ERROR_UNKNOWN`, `INITIALIZATION_FAILED`, `SURFACE_LOST` | `vulkan.rs` `vk_get_physical_device_surface_present_modes_khr`, `nvidia::retry` | vendor NVIDIA of the queried physical device | cause 2, four independent workaround reports | `INFERRED` that it helps |
+| Shaders passed on without `RelaxedPrecision` | `vulkan.rs` `without_relaxed_precision`, `nvidia::strip_relaxed_precision` | vendor NVIDIA and driver major 32 | [#485](https://github.com/luohoa97/cordial/issues/485), reproduced in NVIDIA's compiler under qemu ([ADR-046](../adr/ADR-046-nvidia-is-gated-on-the-vendor-id.md)) | compiler crash measured, a Switch playing `INFERRED` |
 | `Graphics` row in `cordial --diagnostics` | `diagnostics.rs`, `nvidia::graphics_line` | reads the kernel module, not Vulkan | cause 3 | observation |
 | Flatpak GL-extension mismatch sentence on the crash page | `crash.rs`, `nvidia::flatpak_gl_here().advice()` | Flatpak and an NVIDIA module and no matching extension | cause 3, documented Flatpak behaviour | mount layout `INFERRED` |
 | Crash-page hint for the advisory, the present-modes give-up and `RBXCRASH: OutOfMemory` | `nvidia::crash_hint` | the client's own identity line says the device was NVIDIA's | causes 1, 2, 4 | wording says "may" |
@@ -418,7 +419,7 @@ schedule, not timed), which is the worst case the retry can cost.
 
 ## Not applied, and why
 
-- **The ShaderMT deny pattern (TASKS.md T2).** The only evidence is mocktail
+- **The ShaderMT deny pattern (docs/analysis/mocktail-backlog.md T2).** The only evidence is mocktail
   shipping it, and mocktail's own reason is its libc bridge's non-atomic
   `fseek`/`fread`, which has nothing to do with NVIDIA. No Sober issue mentions
   it (`ShaderMT` occurs nowhere in the corpus), no NVIDIA report is a
@@ -558,7 +559,7 @@ nvidia-smi --query-gpu=timestamp,memory.used,memory.total --format=csv -l 10 > v
 Report the peak, whether `RBXCRASH: OutOfMemory` appears, and the crash-page hint
 if it does. Repeat with the texture flags from `docs/nvidia.md`.
 
-**10. Shader threading (TASKS.md T2).** Read the current value of
+**10. Shader threading (docs/analysis/mocktail-backlog.md T2).** Read the current value of
 `FStringGraphicsVulkanShaderMTDenyPattern` from the client's own settings log
 first. Then set it in `flags.json` to that value with `|4318:.*` appended, and
 compare shader compile time and a hitch count on a first join against the same

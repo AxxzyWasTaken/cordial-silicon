@@ -28,7 +28,7 @@ Every claim below is tagged:
 
 - **[verified: log]** — read directly out of `docs/traces/waydroid-roblox-startup.log.gz`,
   the capture of this exact APK running on real Android. This is the strongest
-  evidence available in this project, per `docs/NEXT.md`'s standing rule.
+  evidence available in this project, per `docs/analysis/working-notes.md`'s standing rule.
 - **[verified: dex]** — read directly out of the shipping APK's own dex
   declarations (class names, method names, signatures) using
   `dexsig.py`/`dexsig_cls.py`, or out of `libroblox.so`'s exported symbol table
@@ -169,7 +169,7 @@ nativeIsLuaLoginEnabled() → boolean
 These are natives **the engine implements and Java calls** — the same
 direction as the `nativeSetFilesDirectory`/`nativeSetDeviceInfo` family
 Cordial already drives from `native/init_params.cpp` and
-`crates/cordial-runtime/src/bin/load.rs`. Nothing here is currently called by
+`crates/cordial-runtime/src/bin/cordial-run/`. Nothing here is currently called by
 Cordial; grep confirms zero references to any of these five names anywhere in
 `native/` or `crates/` before this document.
 
@@ -414,6 +414,12 @@ URI format and whether tickets are genuinely single-use and session-scoped")
 — this investigation corroborates that it's worth answering, without
 answering it.
 
+**Since then:** the website's Play sends a `roblox-player:` link, and redeeming its
+ticket returns a `.ROBLOSECURITY`, which Cordial has used to learn whose the link is
+([ADR-035](../adr/ADR-035-browser-account-routing.md)). Cordial can now keep it as a
+profile's sign-in ([ADR-089](../adr/ADR-089-sign-in-with-your-browser.md)). Whether
+that session is durable is still not measured.
+
 ### 4.4 Verdict on §4
 
 No path was found that is both (a) confirmed to work and (b) avoids either a
@@ -437,7 +443,7 @@ propose building any login UI.
 
 ### 5.1 The existing call order, and where the new calls slot in
 
-**[verified: cordial]** `crates/cordial-runtime/src/bin/load.rs` already
+**[verified: cordial]** `crates/cordial-runtime/src/bin/cordial-run/` already
 drives this exact sequence (line numbers as of this session):
 
 ```
@@ -623,8 +629,8 @@ reads could not be settled by inspection. It had to be settled by running it.
 **Instrumentation added** (uncommitted, in this worktree only): a new
 zero-argument `boolean`-returning JNI call helper —
 `cordial_call_static_bare_bool` in `native/init_params.cpp`, wired through
-`crates/cordial-linker-sys/src/lib.rs` as `call_static_bare_bool`, invoked
-once in `crates/cordial-runtime/src/bin/load.rs` right after flags and
+`crates/cordial-native/src/game_activity/natives.rs` as `call_static_bare_bool`, invoked
+once in `crates/cordial-runtime/src/bin/cordial-run/` right after flags and
 client settings have both been delivered to the engine. It calls
 `NativeSettingsInterface.nativeIsLuaLoginEnabled()` directly and prints the
 result — `[sign-in probe] nativeIsLuaLoginEnabled() -> <bool>` — nothing
@@ -859,7 +865,7 @@ works, and was never the missing piece.
 `nativeAppBridgeSetInitParams`. `CORDIAL_COOKIE_PROBE=1` sets a marker cookie
 and reads it straight back at four points in the startup sequence:
 
-| Point in `load.rs` | marker read back |
+| Point in `bin/cordial-run/` | marker read back |
 |---|---|
 | before `nativeAppBridgeSetInitParams` (§5.2's position) | **0 bytes** |
 | after `nativeAppBridgeSetInitParams` | **0 bytes** |
@@ -911,18 +917,13 @@ the engine's jar back afterwards. With `CORDIAL_SKIP_COOKIES=1` — same binary,
 same profile — nothing is restored, nothing is saved, and the store is byte-for-byte
 untouched.
 
-**INFERRED, and deliberately not depended on:** the `JNICookieProtocol`
-`OnSetCookieHandler` callback (§2.2, §5.2 step 2). It is registered, and
-`--dump-classes` shows the nested class and `onSetCookie` present where before
-this change no cookie class appeared at all. But it has **never been observed
-firing under Cordial**: over every run here the sink was called zero times,
-while the engine's own log showed it reaching the network and collecting the
-401s §1.3 documents. The capture's cookie traffic comes from requests Roblox's
-*Java* code issues, and Cordial runs no dex. The dump reports `onSetCookie`
-under two descriptors, so it does not settle which one the engine would resolve
-either. The session is therefore saved by reading the jar back on a thirty-second
-timer and at teardown, which needs no callback; if the callback does fire it
-only makes those saves prompt.
+**Not depended on:** the `JNICookieProtocol` `OnSetCookieHandler` callback
+(§2.2, §5.2 step 2). This paragraph used to say it had never been seen to fire
+under Cordial. It does: on 2026-12-25, build 2.749.0.1427, three new signed-out
+profiles each registered their device on the first launch, and the callback had
+the three device cookies saved about half a second after the restore step. It
+has not been watched during a sign-in, so the jar is still read back on a
+thirty-second timer and at teardown as well.
 
 **Out of scope when §8 was written, and done in §9:** §5.2 steps 3 and 4
 (`StartAppParams` and `NativeUserJavaInterface`). This paragraph used to say
@@ -984,7 +985,7 @@ received it, printed it in full, and dropped it. **Printing it in full was also
 a privacy defect** — a real person's username and user id went to stderr on
 every sign-in — and that line now reports the payload's size and nothing else.
 
-`DID_LOG_OUT` and `LUA_UNAUTHORIZED_LOG_OUT` clear the stored identity.
+`DID_LOG_OUT` and `LUA_UNAUTHORIZED_LOG_OUT` clear the stored identity and cookies.
 `DID_SIGN_UP` and `DID_SWITCH_ACCOUNT` are routed through the same parse.
 **Those four are INFERRED**: they are strings in `libroblox.so` next to
 `DID_LOG_IN`, `POST_PURCHASE` and `UNREAD_COUNT`, and none has been observed
@@ -1141,7 +1142,7 @@ the user — which is precisely what `0600` permits.
 
 `org.freedesktop.secrets` is the interface; `gnome-keyring-daemon` implements it
 on GNOME, KWallet and KeePassXC elsewhere, and libsecret is one client for it.
-`crates/cordial-shell/src/secrets.rs` and its submodules speak the interface over
+`crates/cordial-host-core/src/secrets.rs` and its submodules speak the interface over
 `zbus`. The runtime reexports this shared backend through its existing `secrets`
 module, so account routing and the running client use the same storage format.
 
@@ -1155,7 +1156,7 @@ The hard constraint is the owner's, and it governs the whole module: **a stored
 session is a convenience and never a prerequisite** — a locked keyring must not
 prevent a launch. So the collection's `Locked` property
 is read and `Unlock` is **never** called; every call is bounded by a timeout on
-a thread of its own, because `zbus`'s blocking API has none and a save runs on
+a thread of its own, because the D-Bus call has none and a save runs on
 the looper thread. A missing or locked service selects announced file fallback
 in `auto` mode, or no saved session in explicit `keyring` mode. An unreadable
 stored session leaves the client on the landing page rather than failing launch.
@@ -1182,3 +1183,36 @@ absent one. Both collections on the machine this was written on are unlocked,
 and locking one to find out would have locked the owner's real keyring. What is
 measured is that the `Locked` read returns without a prompt, and that every
 downstream consequence of it saying "locked" degrades rather than fails.
+
+---
+
+## 11. Implemented: device integrity is answered "unsupported"
+
+The app's Lua can ask its host, over the message bus, whether device integrity
+is available and for an integrity token. Cordial has no Play Integrity and says
+so at once (`crates/cordial-runtime/src/device_integrity.rs`): support `false`,
+and an empty token with the result `TOKEN_PROVIDER_UNINITIALIZED`. No token is
+made up and support is never claimed. Answering these requests this way is
+[Nightcap](https://github.com/CoderDayton/nightcap)'s idea (Apache-2.0), taken
+without its code.
+
+**[verified: cordial, live run]** Build 2.749.0.1427's `JNIAccountProtocol`
+getters give protocol `Account`, methods `deviceIntegrityAvailable` and
+`getIntegrityToken`, and keys `support`, `token` and `result`. Cordial reads all
+six at every launch; if one is missing it binds nothing and logs a warning. The
+result name is the one that is not a getter's answer: it is a string in the
+APK's dex.
+
+**[verified: cordial, temporary probe]** A request sent with
+`MessageBus.makeRequestRaw` from inside the client got each answer, and got no
+reply at all with the two handlers left unbound.
+
+**Not observed:** the app itself asking. Signed out, nothing arrived at Landing
+or on opening Sign In.
+
+**[inferred]** That the app's own requests reach these handlers as the probe's
+did, and that unanswered, a sign-in challenge waits out
+`FIntDeviceIntegrityNativeTimeoutMilliseconds` and loops. The second is
+Nightcap's report and has not been seen on Cordial, since it takes an account.
+This is also a different thing from the press-and-hold check, which is a web
+page.

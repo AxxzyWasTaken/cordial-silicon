@@ -1,65 +1,71 @@
-//! The log archive a bug report attaches, and the redaction it rests on.
+//! The log archive a bug report attaches ([`export`]: terminal output, the
+//! engine's log, core-dump information and health lines, zipped from Report a
+//! Problem), and the redaction it rests on.
 //!
-//! Issue threads here keep asking for the same four things by hand -- terminal
-//! output, the engine's own log, whether it dumped core, a few health lines --
-//! and each ask is a round trip with someone who may not have a terminal. This
-//! gathers them into one `.zip` ([`export`]) from the Report a Problem screen.
+//! These files can carry user ids, `[identity]` and `[cookies]` narration, a
+//! deep link's live auth ticket and typed chat, so everything is scrubbed on
+//! the way out: [`Redactor::learn`] over every source, then
+//! [`Redactor::redact`], so one user id becomes the same `<user-id-1>`
+//! everywhere.
 //!
-//! ## Redaction is the requirement, and it is done at export
+//! Removed, in this order per line: saved-session lines and chat channel text
+//! (`[FLog::...Chat...]`, and the same under `DFLog` and `SFLog`) and share links
+//! (`ShareLink`), replaced by a marker, as is what a profile's VPN check printed;
+//! ids and names already learned, ids in a `/users/` path, the home directory (`~`), `/home/<name>`
+//! and profile names under `instances/`, often the account's; the
+//! value after any key naming a secret, a user id, a username or typed text
+//! (`text=`); every URL's query, fragment and `user:pass@`, since an
+//! authentication URL is identified by its query; and any `_|WARNING:` value,
+//! how Roblox starts a session cookie.
 //!
-//! These files are not safe to attach as they stand. The engine's log carries
-//! user ids on its join line, the client echoes `[identity]` and `[cookies]`
-//! narration, a deep link carries a live auth ticket, and a chat box is a text
-//! box like any other. The crash page already withholds the first two at
-//! capture (`launch::redact`); an archive is read by strangers on a public
-//! issue tracker, so everything here is scrubbed again, on the way out, over
-//! all of its sources together.
-//!
-//! **Together matters.** A user id seen on the engine's join line is replaced
-//! by the same `<user-id-1>` wherever else it appears in the archive, because
-//! "the same account did both things" is often the diagnosis. That takes two
-//! passes: [`Redactor::learn`] over every source, then [`Redactor::redact`].
-//!
-//! What is removed, and by what rule, in the order applied to each line:
-//!
-//! - lines about the saved session (`[cookies]`, `[identity]`) and the text of
-//!   chat channels (`[FLog::...Chat...]`) are replaced by a marker;
-//! - ids and names already learned, wherever they appear; the home directory
-//!   as `~`; `/home/<name>` as `/home/<user>`; profile names under
-//!   `instances/`, which are routinely the account's name;
-//! - the value after any key that names a secret (`.ROBLOSECURITY`, `cookie`,
-//!   `ticket`, `token`, `password`, `authorization`, `gameinfo`, ...), a user
-//!   id, a username or display name, or typed text (`text=`);
-//! - every URL's query string, fragment and `user:pass@`, because an
-//!   authentication URL is identified by its query;
-//! - any `_|WARNING:` value, which is how Roblox starts a session cookie.
-//!
-//! This is **pattern matching over text and it will miss a secret nobody has
-//! thought of**; the archive's README says so, and the screen tells the user
-//! it is redacted rather than that it is safe. The rules are deliberately
-//! over-eager -- a harmless `token:` value is lost to keep a real one out.
-//!
-//! No core file is ever included: a core dump of the client contains its
-//! memory, session and all.
+//! It is pattern matching and will miss a secret nobody thought of, so the user
+//! is told it is redacted, not safe, and the rules are over-eager on purpose.
+//! No core file is ever included: it holds the client's memory, session and
+//! all.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::profile::Build;
 
-/// The most of one engine log kept, from its end. A log from a long game can
-/// run to tens of megabytes and the interesting part is the tail.
-const ENGINE_LOG_BYTES: u64 = 2 * 1024 * 1024;
+/// The most of one log kept, from its end. A log from a long game can run to
+/// tens of megabytes and the interesting part is the tail.
+const LOG_BYTES: u64 = 2 * 1024 * 1024;
+/// How much of the beginning of a session file is kept as well. It names the
+/// versions, the graphics card and the settings of the run.
+pub(crate) const START_BYTES: u64 = 256 * 1024;
 /// How many engine logs per build.
 const ENGINE_LOGS: usize = 2;
+/// How many launcher session files: this one and the one before, because a
+/// crash is often reported from the session after it.
+const SESSION_LOGS: usize = 2;
 
 const SESSION_MARKER: &str = "    (a line about the saved session was left out)";
 
+/// Whether a line is about the saved session, and so never shown or kept. By
+/// target, so that a new line in those modules is covered; the bracketed
+/// markers are for lines without one (the arm64 guest path, logs older than
+/// ADR-075).
+pub fn is_session_line(line: &str) -> bool {
+    if line.contains("[cookies]") || line.contains("[identity]") {
+        return true;
+    }
+    let mut words = line.split_whitespace().peekable();
+    words.next_if(|w| crate::session_log::already_stamped(w));
+    if words.next_if_eq(&"[game").is_some() {
+        words.next();
+    }
+    if !words.next().is_some_and(|level| ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"].contains(&level)) {
+        return false;
+    }
+    let target = words.next().and_then(|w| w.strip_suffix(':')).unwrap_or("");
+    matches!(target.split("::").next(), Some("cookies" | "identity"))
+}
+
 /// Names that are words rather than accounts. A user called `user` would be
 /// replaced everywhere the word occurs, and these would mangle ordinary lines.
-const NOT_A_NAME: &[&str] = &[
-    "roblox", "default", "guest", "user", "player", "true", "false", "null", "none", "unknown", "nil", "cordial",
-];
+const NOT_A_NAME: &[&str] =
+    &["roblox", "default", "guest", "user", "player", "true", "false", "null", "none", "unknown", "nil", "cordial"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -139,6 +145,11 @@ fn keyed_hits(line: &str) -> Vec<Hit> {
             i += 1;
         }
         let ident = &line[s..i];
+        // `input::text: ` is a log target (ADR-075), not a key: read as one, it
+        // cost every text-entry line its first word.
+        if line[..i].ends_with("input::text") && line[i..].starts_with(": ") {
+            continue;
+        }
         let Some(kind) = classify(ident) else { continue };
         let lower = ident.to_ascii_lowercase();
 
@@ -259,9 +270,7 @@ fn strip_warning_tokens(line: &str) -> String {
         out.push_str(&rest[..p]);
         out.push_str("<redacted>");
         let tail = &rest[p..];
-        let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | ','))
-            .unwrap_or(tail.len());
+        let end = tail.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | ',')).unwrap_or(tail.len());
         rest = &tail[end..];
     }
     out.push_str(rest);
@@ -356,7 +365,7 @@ impl Redactor {
     /// source before redacting any of them.
     pub fn learn(&mut self, text: &str) {
         for line in text.lines() {
-            if line.contains("[cookies]") || line.contains("[identity]") {
+            if is_session_line(line) {
                 continue;
             }
             for hit in keyed_hits(line) {
@@ -414,16 +423,23 @@ impl Redactor {
 
     /// Redact one line.
     pub fn redact_line(&self, line: &str) -> String {
-        if line.contains("[cookies]") || line.contains("[identity]") {
+        if is_session_line(line) {
             return SESSION_MARKER.to_string();
         }
-        if let Some(prefix) = chat_prefix(line) {
+        if let Some(prefix) = withheld_prefix(line) {
             return format!("{prefix} (message withheld)");
+        }
+        if let Some((before, _)) = line.split_once(cordial_host_core::network::CHECK_OUTPUT) {
+            return format!("{before}(what the VPN check printed was left out)");
         }
 
         let mut s = line.to_string();
         for (n, id) in self.ids.iter().enumerate() {
             s = replace_bounded(&s, id, &format!("<user-id-{}>", n + 1), is_digit);
+        }
+        // The session file is redacted as it is written, with nothing learnt.
+        for id in path_ids(&s) {
+            s = replace_bounded(&s, &id, "<user-id>", is_digit);
         }
         for (n, name) in self.names.iter().enumerate() {
             s = replace_bounded(&s, name, &format!("<username-{}>", n + 1), is_word);
@@ -431,14 +447,14 @@ impl Redactor {
         if let Some(home) = &self.identity.home {
             s = s.replace(home.as_str(), "~");
         }
-        if let Some(user) = &self.identity.os_user {
-            if user.len() >= 3 && user != "root" {
-                s = replace_bounded(&s, user, "<os-user>", is_word);
-            }
+        if let Some(user) = &self.identity.os_user
+            && user.len() >= 3
+            && user != "root"
+        {
+            s = replace_bounded(&s, user, "<os-user>", is_word);
         }
         s = replace_after(&s, "/home/", "<user>");
         s = replace_after(&s, "instances/", "<profile>");
-        s = replace_after(&s, "profiles/", "<profile>");
         for profile in &self.identity.profiles {
             if profile.len() >= 4 && profile != "default" {
                 s = replace_bounded(&s, profile, "<profile>", is_word);
@@ -484,17 +500,22 @@ fn replace_after(text: &str, marker: &str, with: &str) -> String {
     out
 }
 
-/// `[FLog::...]` for a channel that carries what people said, or `None`.
-fn chat_prefix(line: &str) -> Option<&str> {
-    let p = line.find("[FLog::")?;
-    let close = p + line[p..].find(']')?;
-    let channel = line[p + 7..close].to_ascii_lowercase();
-    channel.contains("chat").then(|| &line[..=close])
+/// The line up to and including its channel, if that channel carries what
+/// people said or a share link, or `None`. Dynamic and synced channels print as `DFLog` and
+/// `SFLog`. The earliest match wins, so a tag typed into a message is not kept.
+fn withheld_prefix(line: &str) -> Option<&str> {
+    line.match_indices('[').find_map(|(p, _)| {
+        let tag = ["[FLog::", "[DFLog::", "[SFLog::"].into_iter().find(|t| line[p..].starts_with(t))?;
+        let close = p + line[p..].find(']')?;
+        let channel = line[p + tag.len()..close].to_ascii_lowercase();
+        // What a share link stands for can be the way into a private server.
+        (channel.contains("chat") || channel.contains("sharelink")).then(|| &line[..=close])
+    })
 }
 
-/// An engine log chosen for the archive.
+/// A log file chosen for the archive.
 #[derive(Debug, Clone)]
-pub struct EngineLog {
+pub struct LogFile {
     pub label: &'static str,
     pub name: String,
     pub text: String,
@@ -521,25 +542,87 @@ pub fn newest_engine_logs(dir: &Path) -> Vec<PathBuf> {
     if any_last {
         all.retain(|(_, _, last)| *last);
     }
-    all.sort_by_key(|e| std::cmp::Reverse(e.0));
+    all.sort_by_key(|l| std::cmp::Reverse(l.0));
     all.into_iter().take(ENGINE_LOGS).map(|(_, p, _)| p).collect()
 }
 
-/// The last [`ENGINE_LOG_BYTES`] of a file, from a line boundary.
-fn read_tail(path: &Path) -> std::io::Result<(String, bool)> {
+/// The macOS client's logs, from `Library/Logs/Roblox` in the profile's
+/// Rosemary prefix. A file that resolves outside its own place (a symlink on
+/// the way) is left out, so the archive cannot be made to carry another file.
+fn mac_logs(profile_dir: &Path) -> Vec<PathBuf> {
+    let prefix = crate::rosemary_login::prefix_for(profile_dir);
+    let (Ok(real), Some(home)) = (prefix.canonicalize(), crate::rosemary_login::prefix_home(&prefix)) else {
+        return Vec::new();
+    };
+    newest_engine_logs(&home.join("Library/Logs/Roblox"))
+        .into_iter()
+        .filter(|p| {
+            p.is_file()
+                && p.strip_prefix(&prefix).is_ok_and(|rest| p.canonicalize().is_ok_and(|c| c == real.join(rest)))
+        })
+        .collect()
+}
+
+/// The newest engine logs a profile has, from every runtime it has been played in.
+fn engine_logs(profile_dir: &Path) -> Vec<LogFile> {
+    let found = [
+        ("phone", newest_engine_logs(&crate::freeze_recovery::logs_dir(profile_dir, Build::Phone))),
+        ("quest", newest_engine_logs(&crate::freeze_recovery::logs_dir(profile_dir, Build::Quest))),
+        ("mac", mac_logs(profile_dir)),
+    ];
+    let mut engine = Vec::new();
+    for (label, paths) in found {
+        for path in paths {
+            let Ok((text, cut)) = read_tail(&path, LOG_BYTES) else { continue };
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("engine.log").to_string();
+            engine.push(LogFile { label, name, text, cut });
+        }
+    }
+    engine
+}
+
+/// A session file's beginning and its last [`LOG_BYTES`], reaching into the
+/// rolled files `session_log` leaves beside a long one.
+pub(crate) fn read_session(path: &Path) -> std::io::Result<String> {
+    let (mut tail, mut cut) = read_tail(path, LOG_BYTES)?;
+    let room = LOG_BYTES.saturating_sub(tail.len() as u64);
+    if !cut
+        && room > 0
+        && let Ok((older, older_cut)) = read_tail(&path.with_extension("log.1"), room)
+    {
+        tail.insert_str(0, &older);
+        cut = older_cut;
+    }
+    if !cut {
+        return Ok(tail);
+    }
+    let kept = path.with_extension("log.start");
+    let (from, most) = if kept.exists() {
+        (kept.as_path(), START_BYTES)
+    } else {
+        // Not rolled yet: stop where the tail begins.
+        (path, START_BYTES.min(std::fs::metadata(path)?.len().saturating_sub(LOG_BYTES)))
+    };
+    let mut start = Vec::new();
+    std::fs::File::open(from)?.take(most).read_to_end(&mut start)?;
+    let start = String::from_utf8_lossy(&start);
+    let start = &start[..start.rfind('\n').map_or(0, |nl| nl + 1)];
+    Ok(format!("{start}(the middle of this log was left out)\n{tail}"))
+}
+
+/// The last `most` bytes of a file, from a line boundary.
+fn read_tail(path: &Path, most: u64) -> std::io::Result<(String, bool)> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
-    let cut = len > ENGINE_LOG_BYTES;
+    let cut = len > most;
     if cut {
-        file.seek(SeekFrom::Start(len - ENGINE_LOG_BYTES))?;
+        file.seek(SeekFrom::Start(len - most))?;
     }
     let mut bytes = Vec::new();
-    file.take(ENGINE_LOG_BYTES).read_to_end(&mut bytes)?;
+    file.take(most).read_to_end(&mut bytes)?;
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    if cut {
-        if let Some(nl) = text.find('\n') {
-            text.drain(..=nl);
-        }
+    if cut && let Some(nl) = text.find('\n') {
+        text.drain(..=nl);
     }
     Ok((text, cut))
 }
@@ -548,10 +631,11 @@ fn read_tail(path: &Path) -> std::io::Result<(String, bool)> {
 #[derive(Default)]
 pub struct Inputs {
     pub diagnostics: String,
-    pub launcher: Vec<String>,
+    /// Launcher session files, newest first.
+    pub launcher: Vec<LogFile>,
     pub client: Option<(Vec<String>, String)>,
     pub health: Vec<String>,
-    pub engine: Vec<EngineLog>,
+    pub engine: Vec<LogFile>,
     pub coredump: String,
     pub identity: Identity,
 }
@@ -570,7 +654,9 @@ fn safe_name(name: &str) -> String {
 pub fn entries(inputs: &Inputs) -> Vec<Entry> {
     let mut redactor = Redactor::new(inputs.identity.clone());
     redactor.learn(&inputs.diagnostics);
-    redactor.learn(&inputs.launcher.join("\n"));
+    for log in &inputs.launcher {
+        redactor.learn(&log.text);
+    }
     if let Some((lines, command)) = &inputs.client {
         redactor.learn(&lines.join("\n"));
         redactor.learn(command);
@@ -586,12 +672,12 @@ pub fn entries(inputs: &Inputs) -> Vec<Entry> {
     let mut listed = vec![("diagnostics.txt", "the Report a Problem block, with the machine checks")];
     add("diagnostics.txt", redactor.redact(&inputs.diagnostics));
 
-    if inputs.launcher.is_empty() {
-        add("launcher.log", "The launcher printed nothing this session, or log capture was switched off.\n".into());
-    } else {
-        add("launcher.log", redactor.redact(&inputs.launcher.join("\n")));
+    let mut launcher_listed = Vec::new();
+    for log in &inputs.launcher {
+        let name = format!("launcher/{}", safe_name(&log.name));
+        add(&name, redactor.redact(&log.text));
+        launcher_listed.push(name);
     }
-    listed.push(("launcher.log", "everything the launcher printed this session, which includes the client's output"));
 
     match &inputs.client {
         Some((lines, command)) => {
@@ -624,12 +710,17 @@ pub fn entries(inputs: &Inputs) -> Vec<Entry> {
     add("coredump.txt", redactor.redact(&inputs.coredump));
     listed.push(("coredump.txt", "whether a core dump exists, and the command to read it; no core file is included"));
 
-    let mut readme = format!(
-        "Cordial log archive, made by {}.\n\nFiles:\n",
-        crate::version::full()
-    );
+    let mut readme = format!("Cordial log archive, made by {}.\n\nFiles:\n", crate::version::full());
     for (name, what) in &listed {
         readme.push_str(&format!("  {name}  {what}\n"));
+    }
+    if launcher_listed.is_empty() {
+        readme.push_str("  launcher/  no launcher log was found on disk, or log capture was switched off\n");
+    }
+    for name in &launcher_listed {
+        readme.push_str(&format!(
+            "  {name}  everything the launcher printed in one session, every client run included\n"
+        ));
     }
     if engine_listed.is_empty() {
         readme.push_str("  engine/  no Roblox engine log was found for this profile\n");
@@ -650,12 +741,80 @@ pub fn entries(inputs: &Inputs) -> Vec<Entry> {
     out
 }
 
-/// The archive as `.zip` bytes.
+/// The archive's tamper check: one tag per entry, then one over those lines.
+const MANIFEST: &str = "manifest.txt";
+/// Public, like the rest of the source, so this catches a hand edit and not
+/// somebody who reads this line and recomputes the tags.
+const MANIFEST_KEY: &[u8] = b"cordial log archive manifest v1";
+/// The most of one entry [`verify`] reads, since the archive is somebody else's.
+const VERIFY_BYTES: u64 = 16 * 1024 * 1024;
+
+fn tag(parts: &[&[u8]]) -> String {
+    let mut ctx = ring::hmac::Context::with_key(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, MANIFEST_KEY));
+    for part in parts {
+        ctx.update(part);
+    }
+    ctx.sign().as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn manifest(entries: &[Entry]) -> String {
+    let mut out: String =
+        entries.iter().map(|e| format!("{}  {}\n", tag(&[e.name.as_bytes(), b"\0", &e.data]), e.name)).collect();
+    let total = tag(&[out.as_bytes()]);
+    out.push_str(&total);
+    out.push('\n');
+    out
+}
+
+/// Each file of a saved archive against its manifest, as (name, `OK`, `changed`,
+/// `added` or `missing`). `None` when there is no manifest.
+pub fn verify(zip: &[u8]) -> Result<Option<Vec<(String, &'static str)>>, String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).map_err(|e| e.to_string())?;
+    let mut found = Vec::new();
+    let mut listing = None;
+    for i in 0..archive.len() {
+        let file = archive.by_index(i).map_err(|e| e.to_string())?;
+        if file.is_dir() {
+            continue;
+        }
+        let name = file.name().map_err(|e| e.to_string())?.into_owned();
+        let mut data = Vec::new();
+        file.take(VERIFY_BYTES).read_to_end(&mut data).map_err(|e| format!("{name}: {e}"))?;
+        if name == MANIFEST {
+            listing = Some(String::from_utf8_lossy(&data).into_owned());
+        } else {
+            found.push((name, data));
+        }
+    }
+    let Some(listing) = listing else { return Ok(None) };
+
+    let body = listing.trim_end_matches('\n');
+    let (lines, total) = body.rsplit_once('\n').map_or(("", body), |(l, t)| (l, t));
+    let mut expected: Vec<(&str, &str)> =
+        lines.lines().filter_map(|l| l.split_once("  ")).map(|(t, n)| (n, t)).collect();
+
+    let mut out = Vec::new();
+    if tag(&[lines.as_bytes(), b"\n"]) != total {
+        out.push((MANIFEST.to_string(), "changed"));
+    }
+    for (name, data) in found {
+        let state = match expected.iter().position(|(n, _)| *n == name) {
+            Some(at) if expected.remove(at).1 == tag(&[name.as_bytes(), b"\0", &data]) => "OK",
+            Some(_) => "changed",
+            None => "added",
+        };
+        out.push((name, state));
+    }
+    out.extend(expected.iter().map(|(n, _)| (n.to_string(), "missing")));
+    Ok(Some(out))
+}
+
+/// The archive as `.zip` bytes, with its manifest last.
 pub fn zip_bytes(entries: &[Entry]) -> Result<Vec<u8>, String> {
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let options =
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    for entry in entries {
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let manifest = Entry { name: MANIFEST.into(), data: manifest(entries).into_bytes() };
+    for entry in entries.iter().chain([&manifest]) {
         writer.start_file(entry.name.as_str(), options).map_err(|e| e.to_string())?;
         writer.write_all(&entry.data).map_err(|e| e.to_string())?;
     }
@@ -670,7 +829,9 @@ pub fn coredump_text(listing: Result<String, String>) -> String {
                        A core file holds the client's memory, session included, so this archive never \
                        carries one. Keep it, and say so in the issue; a maintainer will say how to share it.\n";
     match listing {
-        Err(why) => format!("Cordial could not check for a core dump: {why}.\nIf the client crashed, run this on the host:\n{HOW}"),
+        Err(why) => format!(
+            "Cordial could not check for a core dump: {why}.\nIf the client crashed, run this on the host:\n{HOW}"
+        ),
         Ok(text) => {
             let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
             match lines.last() {
@@ -697,22 +858,29 @@ fn coredump_listing() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Which session files to send: the one this launcher writes, then the newest.
+/// Starting Cordial while it is open writes a file of two lines and hands over to
+/// the open one, and two of those pushed the session with the games out.
+fn chosen_sessions(current: Option<PathBuf>, newest_first: Vec<PathBuf>) -> Vec<PathBuf> {
+    let others = newest_first.into_iter().filter(|path| Some(path) != current.as_ref());
+    current.iter().cloned().chain(others).take(SESSION_LOGS).collect()
+}
+
 /// Read everything the archive holds from this session and the profile.
 pub fn gather(profile: &str, diagnostics: String) -> Inputs {
-    let mut engine = Vec::new();
-    if let Ok(dir) = crate::profile::dir(profile) {
-        for (label, build) in [("phone", Build::Phone), ("quest", Build::Quest)] {
-            let logs = crate::freeze_recovery::logs_dir(&dir, build);
-            for path in newest_engine_logs(&logs) {
-                let Ok((text, cut)) = read_tail(&path) else { continue };
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("engine.log").to_string();
-                engine.push(EngineLog { label, name, text, cut });
-            }
+    let engine = crate::profile::dir(profile).map(|d| engine_logs(&d)).unwrap_or_default();
+    let mut launcher = Vec::new();
+    if let Some(dir) = crate::session_log::logs_dir() {
+        let files = crate::session_log::session_files(&dir);
+        for path in chosen_sessions(crate::session_log::current_file(), files) {
+            let Ok(text) = read_session(&path) else { continue };
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("cordial.log").to_string();
+            launcher.push(LogFile { label: "launcher", name, text, cut: false });
         }
     }
     Inputs {
         diagnostics,
-        launcher: crate::session_log::launcher_lines(),
+        launcher,
         client: crate::session_log::last_client(),
         health: crate::session_log::health_lines(),
         engine,

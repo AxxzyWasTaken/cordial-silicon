@@ -1,6 +1,6 @@
 # ADR-044: Settings that can change reach a running game
 
-**Status:** accepted; the transport in decisions 2, 3 and 5 is superseded by [ADR-055](ADR-055-the-launcher-and-the-runtime-are-two-programs.md) (2026-10-08). The classification below, the reasons in it, and everything after it stand.
+**Status:** accepted; the transport in decisions 2, 3 and 5 is superseded by [ADR-055](ADR-055-the-launcher-and-the-runtime-are-two-programs.md) (2026-10-08). The classification below, the reasons in it, and everything after it stand, except `audio_output` and `audio_input`, which [ADR-072](ADR-072-no-audio-picker-and-no-recorder.md) removed (2026-12-19).
 **Date:** 2026-09-30
 **Related:** [ADR-055](ADR-055-the-launcher-and-the-runtime-are-two-programs.md), [ADR-003](ADR-003-plugin-isolation.md), [ADR-007](ADR-007-host-resources-are-brokered.md), [ADR-012](ADR-012-profiles-and-instances.md), [ADR-019](ADR-019-development-control-surface.md), [ADR-038](ADR-038-plugin-hot-swap.md)
 
@@ -9,7 +9,7 @@
 1. **Each setting is either live or next-launch, and the row says which.** Live
    settings are sent to every client the shell started, as soon as `shell.json`
    changes. Next-launch rows carry "Applies at next launch". The classification
-   is `live::CLASSIFICATION`, a table with a reason per key; a test fails if
+   is `settings_table::SETTINGS`, a table with a reason per key; a test fails if
    `ShellConfig` gains a key that is not in it.
 2. **A new socket, not devctl.** The client listens on
    `<profile>/live/settings.sock`, in a `0700` directory, always on. devctl
@@ -43,7 +43,7 @@ Decision 2's socket, `<profile>/live/settings.sock` with its connect-per-request
 serves at `<profile>/runtime/<session>/ctl.sock`, in a `0700` directory the
 launcher makes (ADR-055, `docs/runtime-spec.md`). What did not change:
 
-- **The closed key set** is `cordial_protocol::settings::KEYS`, eleven keys, and
+- **The closed key set** is `cordial_protocol::settings::KEYS`, six keys, and
   nothing runs, reads a file, or reaches the engine. An unknown key is named in
   the reply's `ignored` and the rest apply; a known key with a bad value refuses
   the whole message. The code that applies a key is `live_settings::apply`,
@@ -58,11 +58,11 @@ What changed: the launcher **asks first**. On connecting it reads `settings.get`
 and diffs against what the client says it is running, not against what the
 launch environment was assumed to have given it. And the client **declares** how
 each key reaches it. The table below is now that declaration for the built-in
-runtime, `cordial_runtime::control::declared_settings`: the ten wire keys `live`,
+runtime, `cordial_runtime::control::declared_settings`: the six wire keys `live`,
 and `graphics`, `graphics_optimization_mode`, `present_mode`, `mangohud`,
-`vkbasalt` and `unpacked_plugins` `next-launch`. The launcher reports a changed
+`vkbasalt`, `unpacked_plugins`, `touchscreen`, `sound_delay`, `render_scale` and `frame_spacing` `next-launch`. The launcher reports a changed
 next-launch key as applying at the next launch and does not send it; the
-launcher's own copy, `live::CLASSIFICATION`, is the fallback for a runtime that
+launcher's own copy, `settings_table::SETTINGS`, is the fallback for a runtime that
 did not answer and the check that no `shell.json` key was left undecided.
 
 ## Classification
@@ -72,18 +72,20 @@ did not answer and the check that no `shell.json` key was left undecided.
 | `pointer_acceleration` | live | read on every locked-pointer motion event |
 | `throttle` | live | the pump reads it each tick (it used to be read once) |
 | `close_on_leave` | live | consulted when the log reports leaving a game |
-| `carry_launch_ticket` | live | consulted each time a link is translated |
 | `gamepad` | live | the pump polls it each tick; switching off sends a disconnect for every announced pad |
 | `gamemode` | live | registration with gamemoded is per pid; the client registers or withdraws on the spot |
 | `graphics`, `graphics_optimization_mode` | next launch | settled before engine initialisation |
 | `present_mode` | next launch | a swapchain field; only the engine rebuilds swapchains, see below |
+| `render_scale` | next launch | the engine reads its density once, and the canvas and the density have to move together |
+| `sound_delay` | next launch | Roblox sizes its own sound buffer from the block it is given when it opens its stream |
+| `frame_spacing` | next launch | the client reads it at its first present |
 | `mangohud`, `vkbasalt` | next launch | Vulkan layers load at instance creation |
 | `audio_output` | live | the playing streams are re-linked to the new sink in place; see below |
 | `audio_input` | live | an open capture stream is re-linked to the new source in place; with none open nothing is opened and the choice is used the next time Roblox records; see below |
 | `title_bar` | live | revealed, hidden or restyled on the game window in place |
-| `roblox`, `profile`, `fullscreen_accel` | next launch | built or chosen at launch |
+| `roblox`, `profile`, `fullscreen_accel`, `game_runtime`, `rosemary_build`, `vr_openxr_runtime` | next launch | built or chosen at launch |
 | `unpacked_plugins` | next launch | the reconciler never sees unpacked plugins, by design (ADR-038) |
-| `appearance`, `automatic_updates`, `download_on`, `marketplace_*`, `multi_instance_warning_seen` | shell | read by the shell itself |
+| `appearance`, `launcher_layout`, `logo_3d`, `automatic_updates`, `download_on`, `server`, `marketplace_*`, `multi_instance_warning_seen`, `usage_count` | shell | read by the shell itself |
 
 ## Audio output
 
@@ -162,8 +164,7 @@ reachable from this row.
 Four places open the microphone (`AudioRecord` and `WebRtcAudioRecord` in
 `audio_classes.cpp`, the OpenSL ES recorder, the AAudio input stream) and all
 four read the one choice, through `configured_input_device` and
-`resolve_input_target`. The comment at the top of `audio_classes.cpp` still
-says three; the AAudio input path arrived after it was written.
+`resolve_input_target`.
 
 Roblox's own in-game device list is still empty of anything useful: it is
 FMOD's, it shows one "Android audio output" driver, and filling it would mean
@@ -172,7 +173,7 @@ routing and the only microphone choice there is.
 
 ## GameMode
 
-`cordial_runtime::gamemode` (moved out of `load.rs` so the socket can reach it)
+`cordial_runtime::gamemode` (moved out of `bin/cordial-run/` so the socket can reach it)
 keeps a wish and a fact: whether the setting is on, and whether gamemoded has
 said yes to `RegisterGame`. A live change stores the wish and, once startup
 registration has run, asks the daemon for whatever differs. A change that arrives
@@ -182,6 +183,10 @@ environment. The call runs on its own thread and is waited for 1.5 s, because
 peer at a time; a slow daemon gets a note saying the request is still in flight.
 A daemon that declines, or is not there (the ordinary case), leaves the client
 unregistered and the reply says why.
+
+In a Flatpak the calls go to `org.freedesktop.portal.GameMode` instead, because
+the pid is the sandbox's and gamemoded would read it as a host pid. There is no
+fallback to the direct call. **INFERRED:** not run in a Flatpak.
 
 Checked against the session's real `gamemoded`, asking it `QueryStatus` for the
 test process afterwards: 0 before, 2 (registered) after a live enable, 0 after a
@@ -225,8 +230,9 @@ was not run for this change (INFERRED). The X11 backend has no Cordial header ba
 so the setting did nothing there at launch and does nothing there now.
 
 Verified against real GTK in a nested headless sway on its own display
-(`crates/cordial-shell/tests/title_bar_window.rs`, run with `--ignored`): started
-on the default bar at 46 px, Hidden gave 0 and no reveal, Compact 40, and
+(`crates/cordial-window/tests/title_bar_window.rs`, run with `--ignored`): started
+on the default bar at 46 px, Hidden gave 0 and no reveal, Compact 40 (30
+since ADR-074's amendment), and
 Default again 46, so the compact sheet was removed and not just outvoted. The
 existing Hidden-at-launch fixture still passes.
 
@@ -272,9 +278,6 @@ ADR-038, not a setting.
 
 ## Consequences
 
-`carry_launch_ticket` is live and moves a credential, so flipping it applies to
-the next link the running client translates. That is what the row says.
-
 The Settings window does not refresh its rows when another process edits
 `shell.json`, and its next save writes its own stale copy back. That predates
 this decision and is not fixed by it.
@@ -296,4 +299,41 @@ What would settle it, and neither costs much: take the same input-driven count u
 
 ## Display refresh follows a fast display (2026-10-15)
 
-The 2026-10-03 measurement above is the reason Display refresh no longer means "set nothing". A 120 Hz user (issue 103) selected Display refresh, had `nativePassCurrentDisplayRefreshRate 120` in the log, and got 60, exactly as the 240 Hz run predicts: the engine takes the rate as information and paces itself on its scheduler target. When the announced rate rounds to more than 60, the frame-rate layer now holds `DFIntTaskSchedulerTargetFps` at it (`flags::frame_rate_limit_flags_for`), and `load.rs` requests a re-apply when the rate is first announced, because the launch-time document is built before any monitor is known. At 60 Hz or below, or before a rate is known, Display still sets nothing. A number chosen by hand, or in `flags.json`, still wins. **UNVERIFIED on a fast monitor**: the unit tests cover the decision, and nobody here has run the client on a display above 60 Hz since the change.
+The 2026-10-03 measurement above is the reason Display refresh no longer means "set nothing". A 120 Hz user (issue 103) selected Display refresh, had `nativePassCurrentDisplayRefreshRate 120` in the log, and got 60, exactly as the 240 Hz run predicts: the engine takes the rate as information and paces itself on its scheduler target. When the announced rate rounds to more than 60, the frame-rate layer now holds `DFIntTaskSchedulerTargetFps` at it (`flags::display_refresh_flags`), and `bin/cordial-run/` requests a re-apply when the rate is first announced, because the launch-time document is built before any monitor is known. At 60 Hz or below, or before a rate is known, Display still sets nothing (changed by the update below). A number chosen by hand, or in `flags.json`, still wins. **UNVERIFIED on a fast monitor**: the unit tests cover the decision, and nobody here has run the client on a display above 60 Hz since the change.
+
+## Update, 2026-12-29: the rate follows the window
+
+The rate was announced at startup and when the monitor list changed, so a window
+moved from a 60 Hz monitor to a 144 Hz one, or a monitor whose mode was changed,
+kept the old target. The engine's canvas now listens for `wl_surface.enter` and
+`leave` (`android/wayland/outputs.rs`), each monitor for `notify::refresh-rate`
+(`cordial_window::refresh_watch`), and a change is announced once it has held for
+half a second.
+
+- **The canvas is asked, not GTK's toplevel.** The canvas covers the toplevel,
+  and sway then stops sending the toplevel these events: a first version that
+  watched GTK's surface followed one move and missed the way back.
+- **On two outputs the faster rate is sent.** A target too low stutters on the
+  faster monitor, and one too high only draws frames the slower one drops. It
+  also does not depend on the order the window crossed in.
+- **Until the canvas has had an `enter`**, the monitor is GTK's answer for the
+  toplevel, as before.
+- **Back at 60 Hz or below, 60 is sent** if a faster rate was announced earlier in
+  the run, because the engine keeps a target it is no longer sent until its own
+  next refresh. A rate saved by Roblox's own setting still gets 0.
+- **On no monitor, the last rate stands.** A hidden window is not a move.
+- **On X11 there is no canvas.** A mode change or hotplug of the first listed
+  monitor is followed; a move between monitors is not.
+
+Seen on a headless sway with outputs at 60 and 144 Hz, signed out: moves both
+ways, a mode change, ten quick moves (at most one announcement), a window on both
+outputs and a hidden one, each with the expected target, twice. The build without
+the change announced 60 at startup and nothing after. **Not tried** on KWin,
+Mutter or real monitors. wlroots does not count an output holding only a sliver
+of the window (`INFERRED`: 9% of it raised nothing, 26% did).
+
+## Why MAILBOX is the default present mode
+
+FIFO shipped briefly as the default, to save power. The mouse was reported as floaty in Roblox, and switching back to MAILBOX fixed it. FIFO's latency was felt within minutes; MAILBOX's power cost has not been measured.
+
+The engine's own choice is not a constant. It asked for FIFO when the present-mode override was written (August 2026). On 2.738.0.1397, fresh profile, default settings, nested sway on an Intel iGPU, 2026-10-08, `CORDIAL_PRESENT_MODE=off` printed `swapchain present mode IMMEDIATE (the engine's own choice)` on all three swapchains, and a user's log on 2.739 read `IMMEDIATE -> FIFO`. So on those builds `off` is IMMEDIATE and is not a FIFO control.

@@ -71,7 +71,7 @@ temporary adjustment.
 refresh or requires Cordial to re-present the settings document. That is an
 implementation question and it has not been established by experiment yet.
 Whoever builds it should determine it by running something, not by reading the
-binary — see [`docs/NEXT.md`](../NEXT.md) for why that rule exists here.
+binary — see [`docs/analysis/working-notes.md`](../analysis/working-notes.md) for why that rule exists here.
 
 ## What would change this
 
@@ -105,18 +105,33 @@ an interface that has no such control. Measurements behind the caps (nothing abo
 [ADR-051](ADR-051-overrides-are-reapplied-after-the-engines-refresh.md).
 
 **Roblox's graphics-quality FastFlags** (`DebugFRMQualityLevelOverride` and the MSAA
-overrides) were tested and change nothing here, because they govern 3D scene
-rendering and the signed-out landing page is a 2D interface. Render resolution and
+overrides) change nothing on the signed-out landing page, which is a 2D interface.
+That was the only place they had been tried when this was written, and it is not
+true of a game: see the 2026-12-24 note in
+[log-platform.md](../analysis/log-platform.md). Render resolution and
 density (`CORDIAL_RESOLUTION`, `CORDIAL_DPI_SCALE`) are the levers that apply to it.
 
-**`CordialDeviceProfile` in `flags.json` is INFERRED to have no effect.**
-`flags::device_profile()` reads the environment first, then the flag layers, but
-nothing outside `flags.rs` calls it; `native/init_params.cpp` reads
-`CORDIAL_DEVICE_PROFILE` directly, which the shell sets from the Graphics
-optimisation row. Established by reading callers, not by running a client.
+**`CordialDeviceProfile` in `flags.json` reaches the engine through the
+environment.** `native/init_params.cpp` reads only `CORDIAL_DEVICE_PROFILE`, so
+`cordial-run` sets it from the flag layers when it is unset, after taking the
+profile's lock and before it starts a thread. A variable already set wins: the
+Reported device row's, and the `meta-quest` of `--guest-arm64`. Until
+this was wired, a flag layer's entry did nothing.
 
 **Flag-family timing.** `FFlag`/`FInt`/`FString` are read once at startup; only the
 `DF` family is re-read while the client runs. That matters to anything that changes
 flags dynamically: a plugin loaded part-way through a session cannot change a
 startup flag, whatever it writes. Overrides are merged into the settings document
 the engine is given at startup, and the launch log reports how many were applied.
+
+## The Renderer flag is inert (2026-08-03)
+
+On 2.730.0.790, one launch each, reading the engine's
+`Loaded N shaders from pack <name>` line: no `FStringDebugGraphicsPreferredBackend`, `"Vulkan"`,
+`"OpenGL"`, `"GLES"`, `"GLES3"`, `"OpenGLES"`, `"glsles3"` and a deliberate
+nonsense value all loaded `vulkan_mobile`, and the nonsense was accepted in
+silence. What does select the backend is withholding the virtual `libvulkan.so`:
+`CORDIAL_GRAPHICS=gles`, or `CordialGraphicsBackend=gles` in a flag layer with no
+environment variable, loaded `glsles3`; `vulkan` and unset loaded
+`vulkan_mobile`. The APK ships exactly those two shader packs, so the log line
+names the backend.

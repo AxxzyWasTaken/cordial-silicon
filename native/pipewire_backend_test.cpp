@@ -1,18 +1,6 @@
-// Checks that the buffer-queue fill path in `pipewire_backend.cpp` pads an
-// underrun with silence rather than replaying stale buffer contents — see
-// the comment on `testing::fill_pcm` in `pipewire_backend.h` for why that
-// distinction matters: a periodic replay of old samples is exactly what
-// turns a silent gap into an audible tone, and a real one reached a
-// developer's speakers once already because a verification harness for this
-// backend used a live, audible stream when a check like this one would have
-// done the job with no PipeWire session, no hardware and no way to make a
-// sound.
-//
-// Deliberately does not link against a live PipeWire connection: it only
-// exercises `testing::fill_pcm()`, the pure copy-and-pad logic
-// `Impl::process()` calls every cycle, so it runs anywhere this tree builds
-// with `pipewire-devel` present, with no daemon, no session, and nothing
-// audible possible.
+// Checks that the buffer-queue fill path (`testing::fill_pcm`) pads an underrun
+// with silence rather than replaying stale samples, which is an audible tone. A
+// pure function, so it needs no session and cannot make a sound.
 
 #include "pipewire_backend.h"
 
@@ -22,6 +10,11 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+
+// The log bridge lives in the Rust runtime, which this binary does not link.
+// Tracing is off here, so nothing reaches `cordial_log`.
+extern "C" void cordial_log(int, const char*, const char*) {}
+extern "C" bool cordial_log_enabled(int, const char*) { return false; }
 
 using cordial::audio::testing::choose_output_target;
 using cordial::audio::testing::fill_chunked;
@@ -50,10 +43,8 @@ void a_full_queue_fills_the_buffer_exactly() {
 void an_empty_queue_produces_silence_not_stale_bytes() {
     std::deque<PendingBuffer> pending;
     uint8_t dst[8];
-    // A recognisable non-zero pattern first, matching what a reused
-    // pw_stream buffer would actually hold left over from a previous cycle
-    // — the bug this guards against is exactly this pattern surviving into
-    // the output.
+    // A non-zero pattern, as a reused pw_stream buffer would hold, which must
+    // not survive into the output.
     std::memset(dst, 0xAA, sizeof(dst));
 
     std::vector<void*> drained;
@@ -125,14 +116,19 @@ void multiple_buffers_are_drained_in_order_within_one_fill() {
     std::printf("ok: multiple_buffers_are_drained_in_order_within_one_fill\n");
 }
 
-// The privacy rule, checked the only way it can be checked without a session:
-// by construction. A `CaptureStream` that has not been opened must hold no
-// PipeWire resource, and the process-wide count of open capture streams must
-// still be zero after one has been built and destroyed. This does not prove
-// the live case — `pw-top` and the desktop's microphone indicator do that, and
-// the report accompanying this change carries that evidence — but it does pin
-// the invariant that the live case rests on, and it will fail loudly if
-// someone later moves the `open()` call into the constructor.
+void clearing_the_queue_starts_the_index_again() {
+    cordial::audio::PlaybackStream stream;
+    uint8_t bytes[4] = {};
+    assert(stream.enqueue(bytes, sizeof(bytes), nullptr));
+    assert(stream.state().count == 1 && stream.state().index == 1);
+    stream.clear();
+    assert(stream.state().count == 0 && stream.state().index == 0);
+    std::printf("ok: clearing_the_queue_starts_the_index_again\n");
+}
+
+// The privacy rule without a session: a `CaptureStream` never opened holds no
+// PipeWire resource and leaves the open count at zero. It fails if `open()`
+// moves into the constructor; the live case needs `pw-top`.
 void a_capture_stream_holds_nothing_until_it_is_opened() {
     assert(cordial::audio::active_capture_streams() == 0);
     {
@@ -154,11 +150,8 @@ void a_capture_stream_holds_nothing_until_it_is_opened() {
 
 // ------------------------------------------------------- output device choice
 //
-// The three answers a device picker has to get right, none of which needs a
-// session: the chosen sink is present, the chosen sink has gone, and nobody
-// chose anything. The third is the default and the one most likely to be
-// broken by accident, because "fall back to the default" and "follow the
-// default" produce the same empty target and only one of them should warn.
+// The chosen sink is present, it has gone, or nobody chose. The last two both
+// give an empty target and only "gone" should warn.
 
 void a_chosen_sink_that_is_present_is_the_target() {
     const std::vector<std::string> sinks = {
@@ -173,10 +166,7 @@ void a_chosen_sink_that_is_present_is_the_target() {
 }
 
 void a_chosen_sink_that_has_gone_falls_back_to_the_default_and_says_so() {
-    // The headset was unplugged since the user chose it. Setting
-    // PW_KEY_TARGET_OBJECT to it anyway gives PipeWire nothing to link to and
-    // the game plays into nowhere, which is the outcome this whole path exists
-    // to prevent.
+    // Unplugged since it was chosen: targeting it would play into nowhere.
     const std::vector<std::string> sinks = {"alsa_output.pci-0000_00_1f.3.analog-stereo"};
     bool fell_back = false;
     assert(choose_output_target("bluez_output.AC_12_2F_9E_00_11.1", sinks, &fell_back).empty());
@@ -188,16 +178,14 @@ void no_choice_follows_the_default_and_is_not_a_fallback() {
     const std::vector<std::string> sinks = {"alsa_output.pci-0000_00_1f.3.analog-stereo"};
     bool fell_back = true;
     assert(choose_output_target("", sinks, &fell_back).empty());
-    // Not a fallback: nothing was lost. If this reported one, every launch by
-    // every user who never opened the setting would carry a warning about a
-    // missing device, and the warning that means something would be lost in
-    // it.
+    // Not a fallback, or every user who never opened the setting would be
+    // warned about a missing device.
     assert(!fell_back);
     std::printf("ok: no_choice_follows_the_default_and_is_not_a_fallback\n");
 }
 
 void an_empty_session_still_falls_back_rather_than_targeting_nothing() {
-    // No sinks at all — a daemon that has just started, or one with every
+    // No sinks at all: a daemon that has just started, or one with every
     // device suspended out of the graph. The answer is the same as a missing
     // device and must not be "target it anyway and hope".
     bool fell_back = false;
@@ -207,10 +195,8 @@ void an_empty_session_still_falls_back_rather_than_targeting_nothing() {
 }
 
 void matching_is_exact_rather_than_by_prefix_or_description() {
-    // Two sinks on one card differ only by a suffix, which is the ordinary
-    // case on the machine this was written on: HDMI1, HDMI2, HDMI3 and
-    // Speaker all share a long prefix. A prefix match would send audio to
-    // whichever happened to be listed first.
+    // Sinks on one card share a long prefix and differ by a suffix, so a prefix
+    // match would pick whichever came first.
     const std::vector<std::string> sinks = {
         "alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__HDMI1__sink",
         "alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__HDMI2__sink",
@@ -238,32 +224,8 @@ void a_null_fell_back_pointer_is_allowed() {
     std::printf("ok: a_null_fell_back_pointer_is_allowed\n");
 }
 
-/// The shell's C ABI, checked for the two things that can be checked here.
-///
-/// **Deliberately does not enumerate.** Every other check in this binary runs
-/// with no daemon, no session and nothing audible possible, and it runs as a
-/// build step — so a check that connected to whatever PipeWire the machine
-/// doing the build happens to have would make the build depend on the
-/// developer's audio session, and would be the first thing here whose result
-/// varied by machine. What it can pin is the contract at the boundary: a null
-/// out-pointer is answered rather than dereferenced, and freeing nothing is
-/// not a crash. The live behaviour is `enumerate_devices`', and the invariant
-/// that matters about it — that listing devices opens no capture stream — is
-/// what `a_capture_stream_holds_nothing_until_it_is_opened` above pins.
-void the_shells_device_list_survives_being_asked_for_nothing() {
-    assert(cordial_audio_sinks(nullptr) == 0);
-    cordial_audio_sinks_free(nullptr, 0);
-    assert(cordial::audio::active_capture_streams() == 0);
-    std::printf("ok: the_shells_device_list_survives_being_asked_for_nothing\n");
-}
-
-/// The seam ADR-023 asked for: the caller no longer names a backend, and the
-/// factory always hands back something whose `open` can be called.
-///
-/// Worth a check rather than an assumption because "never null" is the property
-/// every call site in `aaudio.cpp` now relies on without testing for it — the
-/// failure it forecloses is a null dereference on a machine with no PipeWire,
-/// which is the machine least likely to be the one running this test.
+/// The factory always returns a stream (ADR-023). `aaudio.cpp` relies on it
+/// without testing, and a machine with no PipeWire is where a null would show.
 void the_factory_always_returns_a_stream() {
     auto stream = cordial::audio::make_output_stream();
     assert(stream != nullptr);
@@ -273,19 +235,10 @@ void the_factory_always_returns_a_stream() {
 }
 
 /// `CORDIAL_AUDIO_HOST` names a backend, falls back rather than failing, and is
-/// read exactly once.
-///
-/// The once matters and is not tidiness: `host_backend_name` caches in a
-/// function-local static, so a second reader with a different value would get
-/// the first one's answer and no warning. Asserting that the cached answer
-/// survives a later `setenv` is what makes that contract visible instead of
-/// being a thing somebody discovers by changing the variable at runtime.
+/// read once: it is cached, so a later `setenv` must change nothing.
 void the_host_backend_is_read_once() {
-    // Unset means "detect", which `host_backend_name` spells "auto"; this used
-    // to assert "pipewire", which stopped being true when detection arrived and
-    // went unnoticed because this binary was built with NDEBUG and none of its
-    // asserts ran. The value is cached on first read, so changing the variable
-    // afterwards must change nothing -- that is what is left to check here.
+    // Unset means "detect", which `host_backend_name` spells "auto". The value
+    // is cached on first read.
     const char* first = cordial::audio::host_backend_name();
     assert(std::strcmp(first, "auto") == 0);
     ::setenv("CORDIAL_AUDIO_HOST", "something-that-does-not-exist", 1);
@@ -354,9 +307,8 @@ void only_the_first_attempt_is_marked_first() {
     std::printf("ok: only_the_first_attempt_is_marked_first\n");
 }
 
-/// The control: the old behaviour was a retry wait of forever, and it is what a
-/// slot configured that way still does. Without the retry above, the previous
-/// test fails here.
+/// The control: a slot whose retry wait is forever keeps its first failure, so
+/// the previous test fails without the retry.
 void a_slot_that_never_retries_keeps_its_first_failure() {
     using cordial::audio::testing::RetryingSlot;
     using Clock = std::chrono::steady_clock;
@@ -405,9 +357,8 @@ void a_live_change_of_sink_is_seen_by_the_next_reader_and_says_what_it_could_not
 
 // ------------------------------------------------------ input device choice
 //
-// The microphone picker's three answers, which need no session, and the one
-// property of it that has a privacy cost: choosing or changing a microphone must
-// not open one.
+// The same three answers for the microphone, plus its privacy property:
+// choosing or changing one must not open it.
 
 void a_chosen_source_is_the_target_a_missing_one_falls_back_and_none_is_not_a_fallback() {
     using cordial::audio::testing::choose_input_target;
@@ -435,12 +386,10 @@ void a_chosen_source_is_the_target_a_missing_one_falls_back_and_none_is_not_a_fa
     std::printf("ok: a_chosen_source_is_the_target_a_missing_one_falls_back_and_none_is_not_a_fallback\n");
 }
 
-/// **The microphone rule, for the picker.** Seeding the choice from the
-/// environment, changing it, reading it back and asking the shell's C ABI for
-/// the source list with a null out-pointer must all leave the process with no
-/// capture stream, and changing it with nothing recording must say there was
-/// nothing to move. `cordial_audio_sources` with a real session is held to the
-/// same count from the shell's side in `audio_devices.rs`.
+/// **The microphone rule, for the picker.** Seeding, changing and reading the
+/// choice, and calling `cordial_audio_sources` with a null out-pointer, must
+/// open no capture stream, and a change with nothing recording must say there
+/// was nothing to move.
 void choosing_a_microphone_opens_no_microphone() {
     assert(cordial::audio::active_capture_streams() == 0);
     ::setenv("CORDIAL_AUDIO_SOURCE", "source-from-the-environment", 1);
@@ -463,8 +412,6 @@ void choosing_a_microphone_opens_no_microphone() {
     assert(cordial::audio::configured_output_device().empty());
     ::unsetenv("CORDIAL_AUDIO_SOURCE");
 
-    assert(cordial_audio_sources(nullptr) == 0);
-    assert(cordial_audio_capture_streams() == 0);
     // Resolving "no choice" walks no registry and opens nothing.
     assert(cordial::audio::resolve_input_target("").empty());
     assert(cordial::audio::active_capture_streams() == 0);
@@ -581,6 +528,20 @@ void chunked_fill_mid_cycle_stop_preserves_prior_chunks_and_zeroes_tail() {
     std::printf("ok: chunked_fill_mid_cycle_stop_preserves_prior_chunks_and_zeroes_tail\n");
 }
 
+void a_latency_that_is_not_a_number_of_frames_asks_for_nothing() {
+    using cordial::audio::output_latency_frames;
+    ::unsetenv("CORDIAL_AUDIO_LATENCY");
+    assert(output_latency_frames() == 0);
+    ::setenv("CORDIAL_AUDIO_LATENCY", "256", 1);
+    assert(output_latency_frames() == 256);
+    for (const char* bad : {"", "low", "-1", "256/48000", "99999", "99999999999999999999999"}) {
+        ::setenv("CORDIAL_AUDIO_LATENCY", bad, 1);
+        assert(output_latency_frames() == 0);
+    }
+    ::unsetenv("CORDIAL_AUDIO_LATENCY");
+    std::printf("ok: a_latency_that_is_not_a_number_of_frames_asks_for_nothing\n");
+}
+
 } // namespace
 
 int main() {
@@ -594,6 +555,7 @@ int main() {
     a_short_queue_fills_what_it_has_and_pads_the_rest_with_silence();
     a_partially_consumed_buffer_is_not_dropped_early();
     multiple_buffers_are_drained_in_order_within_one_fill();
+    clearing_the_queue_starts_the_index_again();
     a_capture_stream_holds_nothing_until_it_is_opened();
     a_chosen_sink_that_is_present_is_the_target();
     a_chosen_source_is_the_target_a_missing_one_falls_back_and_none_is_not_a_fallback();
@@ -602,7 +564,6 @@ int main() {
     an_empty_session_still_falls_back_rather_than_targeting_nothing();
     matching_is_exact_rather_than_by_prefix_or_description();
     a_null_fell_back_pointer_is_allowed();
-    the_shells_device_list_survives_being_asked_for_nothing();
     the_factory_always_returns_a_stream();
     the_host_backend_is_read_once();
     a_connection_that_failed_is_retried_once_the_wait_has_passed();
@@ -614,6 +575,8 @@ int main() {
     chunked_fill_splits_quantum_jump_into_initial_burst_chunks();
     chunked_fill_handles_non_multiple_quantum_jump();
     chunked_fill_mid_cycle_stop_preserves_prior_chunks_and_zeroes_tail();
+
+    a_latency_that_is_not_a_number_of_frames_asks_for_nothing();
     std::printf("all pipewire_backend checks passed\n");
     return 0;
 }

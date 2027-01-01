@@ -1,89 +1,26 @@
-// Bridging Roblox's Android accessibility surface to a Rust-side mirror that
-// `crates/cordial-runtime/src/android/accessibility.rs` turns into AT-SPI —
-// Linux's screen-reader protocol, the OS-level equivalent of TalkBack.
+// Roblox's Android accessibility surface, mirrored to Rust
+// (`crates/cordial-runtime/src/android/accessibility.rs`), which turns it into
+// AT-SPI.
 //
-// Same shape as every other class in this directory: Roblox's native engine
-// calls out to Java for a platform service, libjnivm hands it a stub by
-// default, and this file answers instead of leaving the call unresolved.
-// What is different here is *why* the surface exists in the first place —
-// nothing upstream of this file asked Cordial to build it; it exists because
-// `docs/analysis/framework-classes.txt` shows the shipping dex references
-// `android/view/accessibility/AccessibilityManager`,
-// `AccessibilityNodeInfo` (and its `AccessibilityAction`/`CollectionInfo`/
-// `CollectionItemInfo` nested classes), `AccessibilityEvent` and
-// `AccessibilityNodeProvider` — so the engine was built with TalkBack support
-// compiled in. Whether it actually *reaches* for any of this once
-// `AccessibilityManager.isEnabled()` says yes has not been observed in this
-// change: no Roblox APK was available in the environment this was written in
-// (see the accompanying report / docs/NEXT.md). Every class below is a
-// faithful implementation of the *public, AOSP-documented* contract for its
-// class — verified against `/usr/include/at-spi-2.0/atspi/atspi-constants.h`
-// and a live AT-SPI bus on the AT-SPI side (see accessibility.rs), and
-// against this project's own established descriptor-matching lessons on the
-// JNI side — but whether Roblox's engine calls any of it beyond the
-// `isEnabled` gate is INFERRED, not observed, and is exactly what
-// `--dump-classes` / `CORDIAL_JNI_TRACE=1` against a real run would settle.
+// **Nothing here is ever reached: Roblox exposes no accessibility tree on
+// Android.** The dex references `AccessibilityManager`, which is not using it.
+// Measured four ways: `libroblox.so` exports no accessibility `Java_*` native;
+// no `com/roblox/` class is an accessibility provider; there is no
+// `com/roblox/**` `View` or `Surface` subclass for virtual nodes; and a run with
+// `CORDIAL_ACCESSIBILITY=1` and the bridge attached made no calls into this
+// file.
 //
-// One structural finding worth recording here rather than only in NEXT.md:
-// real Android's accessibility tree is *pull*, not *push* — TalkBack asks an
-// app's `AccessibilityNodeProvider` for nodes on demand; the platform never
-// receives a pre-built tree. A provider is Java/Kotlin code the *app*
-// subclasses, and per this project's own established finding on
-// `MainGameActivity.bootstrapTheApp()`, Java/Kotlin application logic cannot
-// execute under Cordial at all — there is no JVM. If Roblox's Android build
-// implements its accessibility bridge that way (plausible: it is the
-// documented, idiomatic mechanism for a single-View/SurfaceView app), no
-// amount of hooking `AccessibilityNodeInfo` here reaches it, for the same
-// reason hooking getters alone never reached FastFlags bootstrap. What *is*
-// plausible, and is what this file is written to catch, is Roblox's engine
-// building nodes directly over JNI the way it does everything else in
-// `android_classes.cpp` — a native-to-Java push, no app-side subclass
-// involved. Only a live run distinguishes the two; this file assumes the
-// second and is honest scaffolding either way.
+// Android's tree is also *pull*: TalkBack asks an app's
+// `AccessibilityNodeProvider`, Java code with no JVM here to run it.
 //
-// ---------------------------------------------------------------------------
-// MEASURED 2026-08-21, and the answer is neither: Roblox exposes no
-// accessibility tree on Android at all, so nothing below is ever reached.
-//
-// The premise above -- "the engine was built with TalkBack support compiled
-// in", inferred from the dex referencing these classes -- does not hold. A
-// referenced class is not a used class, which is the same error this project
-// made reading `framework-classes.txt` as a request log. Four independent
-// checks against the shipping APK and a live run, all negative:
-//
-//   - `readelf --dyn-syms libroblox.so` has 517 `Java_*` exports across 20
-//     engine interfaces (flags, GL, input, settings, video, audio, storage,
-//     purchase, reporting). **None mention accessibility.** There is no native
-//     entry point for a provider shim to call, so the pull model has nothing
-//     to pull even if a JVM existed.
-//   - No class anywhere in `classes{,2,3}.dex` is named `*Accessib*` under
-//     `com/roblox/`, and none implements a provider. The only hits are one
-//     `Landroid/view/accessibility/AccessibilityNodeProvider;` type reference
-//     and the method name `getAccessibilityNodeProvider` -- AndroidX
-//     boilerplate, not an implementation.
-//   - The dex contains no `com/roblox/**` `View` or `Surface` subclass, which
-//     is what a virtual-descendant provider would have to hang off.
-//   - A 40 s run with `CORDIAL_ACCESSIBILITY=1`, reaching the Home screen,
-//     with the AT-SPI bridge genuinely attached (`connected to the AT-SPI bus
-//     as :1.2069`, so the `isEnabled` gate below answered true honestly) made
-//     **zero** calls into this file: no `obtain`, no `setBoundsInScreen`, no
-//     `setContentDescription`, no `sendAccessibilityEvent`.
-//
-// So this file is not blocked on the JVM, and it is not blocked on the gate.
-// It is unreachable because the producer does not exist. It is kept rather
-// than deleted for two reasons: it is a faithful implementation of the public
-// AOSP contract, so it costs nothing and answers correctly if a future Roblox
-// build ever does populate a tree; and the AT-SPI half in `accessibility.rs`
-// is independently useful for exposing *Cordial's own* interface, which is
-// GTK and already has a real accessibility tree.
-//
-// What this closes: a semantic UI-element route for any test harness or
-// automation. There is no tree to read, so element-level access would require
-// engine introspection, which ADR-001 and ADR-003 put permanently out of
-// scope. A development control surface has to work in coordinates and pixels.
-// ---------------------------------------------------------------------------
+// Kept because it implements the public AOSP contract, in case a future build
+// fills a tree. So there is no element tree for automation, since engine
+// introspection is ruled out (ADR-001, ADR-003); a control surface works in
+// pixels.
 
 #include <jnivm.h>
+
+#include "to_jni.h"
 
 #include <algorithm>
 #include <atomic>
@@ -103,35 +40,12 @@ using jnivm::ENV;
 using jnivm::Object;
 using String = jnivm::String;
 
-template <class T>
-static auto to_jni(jnivm::ENV* env, const std::shared_ptr<T>& p) {
-    return jnivm::JNITypes<std::shared_ptr<T>>::ToJNIType(env, p);
-}
-
-namespace {
-std::shared_ptr<String> S(const char* v) {
-    return std::make_shared<String>(std::string(v ? v : ""));
-}
-} // namespace
-
 // ------------------------------------------------------------- the gate
 //
-// `AccessibilityManager.isEnabled()` is the single most load-bearing call in
-// this file: real Android apps skip building an accessibility tree entirely
-// when it answers false, on the (correct) assumption that nobody is listening
-// and the work would be wasted. Cordial has no system AccessibilityManagerService
-// to poll for "is a real service running" — the nearest honest equivalent on
-// Linux is "did Cordial's own AT-SPI bridge manage to attach to the
-// accessibility bus", which `accessibility.rs` decides once, early, off the
-// engine's hot path, and reports here through a plain atomic rather than
-// blocking a JNI call on a D-Bus round-trip.
-//
-// `CORDIAL_ACCESSIBILITY=0`/`=1` forces the answer either way, the same
-// override-by-environment-variable idiom `CORDIAL_DPI_SCALE` and
-// `CORDIAL_INPUT_TOUCH` already use elsewhere in this tree — useful for
-// exercising the engine's accessible path without an AT-SPI client attached,
-// or for ruling the whole feature out as a variable while debugging something
-// unrelated.
+// Apps build no tree when `AccessibilityManager.isEnabled()` is false. The
+// answer is whether the AT-SPI bridge attached, which `accessibility.rs` stores
+// in an atomic so no JNI call blocks on D-Bus. `CORDIAL_ACCESSIBILITY=0`/`=1`
+// forces it.
 std::atomic<int> g_a11y_bridge_connected{0};
 } // namespace cordial
 
@@ -153,32 +67,17 @@ bool accessibility_enabled() {
 
 // ------------------------------------------------------- the node mirror
 //
-// Real `AccessibilityNodeInfo` has no object-graph child API — `addChild`
-// takes a `View`/virtual-descendant-id pair, not another `AccessibilityNodeInfo`,
-// because the platform is meant to *pull* children through a provider rather
-// than have the app hand over a finished tree (see the file comment above).
-// So this mirror does not attempt to reconstruct a hierarchy: it is a flat
-// registry of whatever nodes get built and populated, each independently
-// addressable. `accessibility.rs` exposes them as flat children of one
-// "Cordial" application object. That is a real limitation, not a placeholder
-// — recovering the actual parent/child structure needs to know how Roblox's
-// engine actually calls this surface, which is exactly the unresolved
-// question the file comment above describes.
-//
-// Keyed by an id assigned at `obtain()` time rather than by pointer, so a
-// node's identity on the Rust side survives being passed back and forth
-// across the JNI boundary as a `shared_ptr` (whose address is not stable) and
-// stays a plain, `Copy`-friendly `u32` for the FFI surface below.
+// `AccessibilityNodeInfo` has no child API, so this is a flat registry, shown as
+// flat children of one "Cordial" application. Keyed by an id assigned at
+// `obtain()`, so identity survives the JNI round trip and fits the FFI's `u32`.
 struct NodeState {
     unsigned id = 0;
     std::string class_name;
     std::string text;
     std::string content_description;
     int left = 0, top = 0, right = 0, bottom = 0;
-    // Bit layout is this file's own, not Android's or AT-SPI's — translated
-    // into AT-SPI `StateType` bits on the Rust side, where the real ordinals
-    // (verified against a live AT-SPI provider; see accessibility.rs's own
-    // comment) live.
+    // This file's own bit layout, translated to AT-SPI `StateType` bits in
+    // accessibility.rs.
     unsigned state = 0;
     // `AccessibilityAction` ids `addAction` recorded, the legacy
     // `AccessibilityNodeInfo.ACTION_*` integers (see `AccessibilityAction`,
@@ -204,10 +103,8 @@ namespace {
 std::mutex g_registry_mutex;
 std::unordered_map<unsigned, NodeState> g_registry;
 std::atomic<unsigned> g_next_id{1};
-/// Bumped whenever any node is added, changed or recycled, so
-/// `accessibility.rs` can poll-and-diff cheaply instead of copying the whole
-/// registry every tick — the same pattern `g_textbox_generation` and
-/// `g_ime_state_generation` already use for the same reason.
+/// Bumped on any node change, so `accessibility.rs` can poll cheaply instead of
+/// copying the registry each tick.
 std::atomic<unsigned> g_registry_generation{0};
 
 NodeState& locked_node(unsigned id) {
@@ -217,10 +114,8 @@ NodeState& locked_node(unsigned id) {
     return g_registry[id];
 }
 
-/// A pending event for `AccessibilityManager.sendAccessibilityEvent`, kept
-/// separate from the node registry: an event is a point-in-time announcement
-/// (Android's `TYPE_*` constants; see `AccessibilityEvent` below), not
-/// standing state, so it is drained once rather than diffed.
+/// A pending `sendAccessibilityEvent`, kept apart from the registry: an event is
+/// drained once, not diffed.
 struct PendingEvent {
     int event_type = 0;
     std::string class_name;
@@ -233,14 +128,9 @@ constexpr size_t kMaxQueuedEvents = 256; // bounded: a stuck consumer must not l
 
 // ---------------------------------------------------------------- Rect
 //
-// `android.graphics.Rect`: four public fields, no behaviour Cordial needs.
-// Both directions of `AccessibilityNodeInfo.{set,get}BoundsInScreen` have the
-// *caller* (Roblox's native code) construct the `Rect` via JNI, so the
-// constructor has to resolve, not just field access — see
-// `NativeFlagsInitResult`'s doc comment in `init_params.cpp` for why an
-// instance `<init>` needs the static-factory idiom under libjnivm, confirmed
-// there against a live run, applied the same way here on inference from that
-// same finding rather than a fresh observation.
+// `android.graphics.Rect`. The *caller* constructs it over JNI, so `<init>` has
+// to resolve, with the static-factory idiom of `NativeFlagsInitResult` in
+// `init_params.cpp` (INFERRED to be needed here).
 class Rect : public Object {
 public:
     jint left = 0, top = 0, right = 0, bottom = 0;
@@ -274,22 +164,9 @@ public:
 
 // --------------------------------------------------------- CharSequence
 //
-// Every text-bearing setter on `AccessibilityNodeInfo`
-// (`setText`/`setContentDescription`, and plausibly `setClassName`/
-// `setPackageName` — the AOSP declaration for those two is less certain
-// without the shipping dex to check against, see the file comment) takes
-// `CharSequence`, not `String`, in the public SDK. libjnivm matches a hook by
-// the descriptor derived from its C++ parameter type, so a hook typed
-// `shared_ptr<String>` would derive `Ljava/lang/String;` and never match a
-// call compiled against the `CharSequence`-typed overload — silently, the
-// same failure shape `showKeyboard`'s `Array<jbyte>` needed originally. This
-// class exists only to give those setters a parameter type that derives the
-// right descriptor; the object actually handed across the JNI boundary at
-// runtime is still a real `jnivm::String`, recovered inside each setter with
-// `dynamic_pointer_cast` — valid because both derive from the same
-// polymorphic `Object` root, even though neither derives from the other in
-// this file's C++ hierarchy the way `String` genuinely implements
-// `CharSequence` in Java's.
+// The text setters take `CharSequence`, so a `shared_ptr<String>` hook would
+// silently never match. This class only supplies the descriptor; the object at
+// run time is a `jnivm::String`, recovered with `dynamic_pointer_cast`.
 class CharSequence : public Object {
 public:
     static void Register(ENV* env) { env->GetClass<CharSequence>("java/lang/CharSequence"); }
@@ -304,14 +181,8 @@ static std::string char_sequence_to_std_string(const std::shared_ptr<CharSequenc
 
 // ----------------------------------------------- AccessibilityAction
 //
-// `AccessibilityNodeInfo.AccessibilityAction`. The modern (API 21+) object
-// form wraps an id and a label; the ids for the *standard* actions are the
-// same bitmask integers the legacy `AccessibilityNodeInfo.ACTION_*` int
-// constants have always used, kept for backward compatibility — this is a
-// well-known, long-stable part of the public platform API, not read from
-// this build's dex (no dex was available; see the file comment), so it is
-// asserted here as public-API knowledge rather than as something observed
-// from Roblox specifically.
+// The API 21+ object form. Standard action ids are the legacy `ACTION_*`
+// bitmask integers, taken from the public API and not observed from Roblox.
 class AccessibilityAction : public Object {
 public:
     jint id = 0;
@@ -345,11 +216,8 @@ public:
         c->HookInstanceFunction(env, "getId", &AccessibilityAction::getId);
         c->HookInstanceFunction(env, "getLabel", &AccessibilityAction::getLabel);
 
-        // The standard actions Roblox's UI is most likely to need for a
-        // pointer/keyboard-navigable menu system: activate, focus, select and
-        // the two scroll directions. Not exhaustive — extend as a live run
-        // shows others resolving unresolved, per this file's own working
-        // method (see android_classes.cpp's header comment).
+        // Activate, focus, select and the two scrolls. Extend as a run shows
+        // others unresolved.
 #define STD_ACTION(field, value)                                                                 \
     c->HookGetterFunction(env, field, [](ENV* e, Class*) {                                       \
         static std::shared_ptr<AccessibilityAction> a = AccessibilityAction::standard(e, value);  \
@@ -422,7 +290,7 @@ public:
         locked_node(node_id).content_description = char_sequence_to_std_string(v);
         g_registry_generation.fetch_add(1, std::memory_order_acq_rel);
     }
-    // Both overloads registered — see the file comment on `CharSequence` for
+    // Both overloads registered: see the file comment on `CharSequence` for
     // why the declared descriptor for `className`/`packageName` is uncertain
     // without the shipping dex to check.
     void setClassNameCs(ENV*, std::shared_ptr<CharSequence> v) {
@@ -435,10 +303,7 @@ public:
         locked_node(node_id).class_name = v ? std::string(*v) : std::string();
         g_registry_generation.fetch_add(1, std::memory_order_acq_rel);
     }
-    // `packageName` is accepted and dropped: nothing on the AT-SPI side reads
-    // it (there is no equivalent concept once the node is flattened into
-    // Cordial's own application), but the call still has to resolve rather
-    // than land on an unresolved-symbol stub.
+    // Accepted and dropped: AT-SPI has no equivalent, but the call must resolve.
     void setPackageNameCs(ENV*, std::shared_ptr<CharSequence>) {}
     void setPackageNameStr(ENV*, std::shared_ptr<String>) {}
     void setViewIdResourceName(ENV*, std::shared_ptr<String>) {}
@@ -483,12 +348,8 @@ public:
     BOOL_STATE_SETTER(setVisibleToUser, kVisibleToUser)
 #undef BOOL_STATE_SETTER
 
-    // The legacy integer form. Kept alongside the `AccessibilityAction`
-    // object form below because a compile-time constant like
-    // `AccessibilityNodeInfo.ACTION_CLICK` is inlined by javac into the
-    // caller — there is no field lookup for this file to intercept even in
-    // principle, so the *only* way to observe which standard actions a node
-    // carries is to accept the plain int here.
+    // The legacy integer form. javac inlines `ACTION_CLICK` and the like, so
+    // there is no field lookup to intercept and this is the only way to see them.
     void addActionInt(ENV*, jint action) {
         std::lock_guard<std::mutex> lock(g_registry_mutex);
         locked_node(node_id).actions.push_back(action);
@@ -540,14 +401,8 @@ public:
 
 // -------------------------------------------------------- AccessibilityEvent
 //
-// Real `AccessibilityEvent` carries its source via `setSource(View, int)` —
-// another View-shaped call this runtime cannot answer meaningfully (see the
-// file comment). What is implemented is the part that does not need a View:
-// the event's own type and text, which a caller can set directly on the
-// event object before handing it to
-// `AccessibilityManager.sendAccessibilityEvent`. That is enough to carry a
-// live announcement (focus moved, a live region changed) even though it
-// cannot carry a full node reference.
+// `setSource(View, int)` is not answerable here, so only the event's type and
+// text are carried: enough for a live announcement, not a node reference.
 class AccessibilityEvent : public Object {
 public:
     jint event_type = 0;
@@ -600,11 +455,8 @@ class AccessibilityManager : public Object {
 public:
     static std::shared_ptr<AccessibilityManager> getInstance(ENV* env, Class*,
                                                               std::shared_ptr<Object>) {
-        // One instance for the process, matching every other platform
-        // singleton in this tree (`shared_activity`, `shared_input_connection`
-        // in game_activity.cpp) — real `AccessibilityManager.getInstance`
-        // returns the same object for a given `Context` too, and an engine
-        // that compares identity across calls should see that here as well.
+        // One instance, as `getInstance` returns, in case the engine compares
+        // identity.
         static std::shared_ptr<AccessibilityManager> instance;
         if (!instance) {
             instance = std::make_shared<AccessibilityManager>();
@@ -615,17 +467,11 @@ public:
 
     jboolean isEnabled(ENV*) { return accessibility_enabled(); }
 
-    // Desktop mouse-and-keyboard input is not a touchscreen, so there is
-    // nothing here for "explore by touch" to mean — see the task brief's own
-    // note that this needed deciding explicitly, not left to default to
-    // whatever `isEnabled()` returns.
+    // Mouse and keyboard are not a touchscreen, so no explore-by-touch.
     jboolean isTouchExplorationEnabled(ENV*) { return false; }
 
-    // Accepted and stored nowhere: Cordial's own answer to both of these
-    // never changes mid-session (the AT-SPI bridge either connected at
-    // startup or it did not), so there is nothing to notify a listener about
-    // later. Resolving the call is the point — see the same reasoning on
-    // `onLuaTextBoxChangedCallback` in `android_classes.cpp`.
+    // Accepted and not stored: the answer never changes mid-session, so there is
+    // nothing to notify, but the call must resolve.
     void addTouchExplorationStateChangeListener(
         ENV*, std::shared_ptr<AccessibilityManagerListener>) {}
     void removeTouchExplorationStateChangeListener(
@@ -636,7 +482,7 @@ public:
         std::lock_guard<std::mutex> lock(g_event_mutex);
         if (g_event_queue.size() >= kMaxQueuedEvents) {
             // A consumer that stopped draining is a bug worth being loud
-            // about once, not a slow leak — drop the oldest rather than grow
+            // about once, not a slow leak: drop the oldest rather than grow
             // without bound.
             g_event_queue.erase(g_event_queue.begin());
         }
@@ -673,10 +519,8 @@ void register_accessibility_classes(ENV* env) {
 
 // -------------------------------------------------------------- Rust FFI
 //
-// Bounded, buffer-copy style throughout, matching `cordial_textbox_text`'s
-// convention elsewhere in this directory: fixed-size C structs and
-// length-prefixed string copies rather than anything that hands ownership of
-// a C++ container across the boundary.
+// Fixed-size C structs and length-bounded string copies; no ownership crosses
+// the boundary.
 
 extern "C" {
 
@@ -687,12 +531,8 @@ struct CordialA11yNode {
     char content_description[256];
     int left, top, right, bottom;
     unsigned state;
-    // Fixed-size rather than a second indirection: 16 standard actions is
-    // generous for anything a menu/button/list-item node would carry, and a
-    // fixed array keeps this struct's layout `#[repr(C)]`-simple on the Rust
-    // side. Overflow is silently truncated, not an error — losing a rarely
-    // used action off a node is a far smaller problem than a partially
-    // written struct.
+    // Fixed-size to stay `#[repr(C)]`-simple in Rust; overflow is silently
+    // truncated.
     int actions[16];
     unsigned action_count;
 };
@@ -715,7 +555,7 @@ static void fill_node(const cordial::NodeState& n, CordialA11yNode* out) {
     out->action_count = static_cast<unsigned>(k);
 }
 
-/// Copy up to `max` live nodes into `out`. Returns the number written — not
+/// Copy up to `max` live nodes into `out`. Returns the number written, not
 /// the total live count, which callers get from
 /// `cordial_accessibility_node_count` if they need to size the buffer first.
 size_t cordial_accessibility_snapshot(CordialA11yNode* out, size_t max) {
@@ -739,21 +579,9 @@ unsigned cordial_accessibility_generation() {
     return cordial::g_registry_generation.load(std::memory_order_acquire);
 }
 
-/// Dequeue one pending `sendAccessibilityEvent` call. Returns 1 with
-/// `*event_type` set and the buffers filled if one was pending, 0 if the
-/// queue was empty — callers should drain in a loop until this returns 0
-/// rather than assume one call means one event, since the engine can call
-/// `sendAccessibilityEvent` faster than a poll loop drains it.
-/// Inject one node directly into the registry, bypassing JNI entirely.
-///
-/// Test-only plumbing, not a second way for Roblox to reach this file: the
-/// AT-SPI bridge on the Rust side has no way to tell a node populated this
-/// way from one a live engine populated through
-/// `AccessibilityNodeInfo`'s real hooks above, so this exists purely so the
-/// bridge itself — the AT-SPI-facing half — can be exercised and observed
-/// with `busctl`/`accerciser` without a Roblox APK, which this change was
-/// written without access to (see the file's header comment and the
-/// accompanying report). Returns the assigned node id.
+/// Inject one node into the registry, bypassing JNI. Test-only: it lets the AT-SPI
+/// half be exercised with `busctl` or `accerciser` without an engine. Returns the
+/// node id.
 unsigned cordial_accessibility_test_seed_node(const char* class_name, const char* text,
                                               const char* content_description, int left, int top,
                                               int right, int bottom, unsigned state) {
@@ -783,6 +611,9 @@ void cordial_accessibility_test_clear() {
     cordial::g_registry_generation.fetch_add(1, std::memory_order_acq_rel);
 }
 
+/// Dequeue one pending `sendAccessibilityEvent`. Returns 1 with `*event_type` and
+/// the buffers filled, 0 if the queue was empty. Drain in a loop: the engine can
+/// send faster than a poll loop reads.
 int cordial_accessibility_next_event(int* event_type, char* class_name_buf, int cn_len,
                                      char* text_buf, int text_len) {
     std::lock_guard<std::mutex> lock(cordial::g_event_mutex);

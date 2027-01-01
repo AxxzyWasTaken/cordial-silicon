@@ -131,7 +131,7 @@ addresses. There is no name in the hot path to look up.
 
 The entry points the technique names are Cordial's own Rust functions.
 `ANativeWindow_*` and the backend's EGL overrides are registered by
-`wayland::overrides()` or `window::overrides()` at `android/mod.rs:374`, so
+`wayland::overrides()` or `x11::overrides()` at `android/mod.rs:374`, so
 nothing resolves them at all — they are the answer, not a forwarding stub in
 front of one.
 
@@ -165,7 +165,7 @@ diagnostics. The comment that lies costs more than no comment.
 
 The same lookup-per-call pattern appears in the cold-path EGL forwarders —
 `wayland.rs:4758`, `wayland.rs:4803`, `wayland.rs:4861`, and their X11
-counterparts at `window.rs:1393` and `window.rs:1452`. Those run once per surface,
+counterparts at `x11.rs:1393` and `x11.rs:1452`. Those run once per surface,
 once per display, and once per interval change. The cost there is unmeasurable
 and they are not worth touching for their own sake.
 
@@ -206,7 +206,7 @@ unmoved.
 Two constraints on that measurement, both learned here already. Drive input for
 the whole run: an idle client presents at exactly 1.0 a second and its p99 sits
 near 1000 ms, and every startup-freeze survey that recorded such a tail was
-recording the idle throttle rather than a stall (`docs/NEXT.md`, "Frame pacing,
+recording the idle throttle rather than a stall (`docs/analysis/log-window-graphics.md`, "Frame pacing,
 measured properly"). And take it on the GLES backend: the Vulkan path presents
 through Cordial's own `vkQueuePresentKHR` (`android/vulkan.rs:533`) rather than a
 counting forwarder, so a Vulkan session cannot show the effect at all and a null
@@ -528,7 +528,7 @@ The order matters, because the first step usually ends it.
 First, inventory. Run a real session and read the thread names — either from
 `/proc/<pid>/task/*/comm` directly, or from `CORDIAL_INSTR=1`, whose poll census
 already prints each polling thread's name beside its tid, or from
-`CORDIAL_TRACE_THREADS=1` for creation. **If no thread is named anything the table
+`CORDIAL_LOG=linker::threads=trace` for creation. **If no thread is named anything the table
 would match, stop.**
 
 Second, establish that the bad pairing actually happens. Sample which CPU each

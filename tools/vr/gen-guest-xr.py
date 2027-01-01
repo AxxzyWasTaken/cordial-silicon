@@ -9,6 +9,7 @@ the host's own loader, which needs every command's C signature -- the same
 shape as gen-guest-vk.py, and generated the same way:
 
 * every command's argument and return types;
+* the name of every XrResult the headers declare, for the log;
 * every struct member that holds a function pointer the host would call
   (a PFN_ member): the debug-utils callback, and XR_KHR_vulkan_enable2's
   pfnGetInstanceProcAddr, which is a guest stub the runtime must never be
@@ -16,16 +17,16 @@ shape as gen-guest-vk.py, and generated the same way:
 * every struct member that points at a Vulkan struct, since a
   VkInstanceCreateInfo or VkDeviceCreateInfo reached through OpenXR has to be
   translated exactly as one reached through Vulkan;
-* `crates/cordial-runtime/src/guest_xr_probe.c`: sizeof, alignof, the type
+* `crates/cordial-runtime/src/guest/xr/probe.c`: sizeof, alignof, the type
   value and every member's offsetof for every struct openxr.h and
   openxr_platform.h declare with XR_USE_PLATFORM_ANDROID and
   XR_USE_GRAPHICS_API_VULKAN -- the two platform parts the Quest build uses
   -- compiled for aarch64-linux-android and x86_64-linux-gnu by the unit test
-  `guest_xr::tests::layout_gate`, and here, which refuses to write the table
+  `guest::xr::tests::layout_gate`, and here, which refuses to write the table
   if the two differ anywhere.
 
     tools/vr/gen-guest-xr.py xr.xml third_party/openxr/include /usr/include \\
-        crates/cordial-runtime/src/guest_xr_table.rs crates/cordial-runtime/src/guest_xr_probe.c
+        crates/cordial-runtime/src/guest/xr/table.rs crates/cordial-runtime/src/guest/xr/probe.c
 
 xr.xml is Khronos's (OpenXR-SDK-Source, specification/registry/xr.xml,
 Apache-2.0), at the tag matching the host's loader; pass the tag and commit
@@ -271,12 +272,18 @@ def main():
     major, minor, patch = (int(x) for x in mv.groups())
     api_version = (major << 48) | (minor << 32) | patch
 
-    declared = set(re.findall(r"typedef\s+(?:struct|union)\s+(\w+)\s*\{", pre))
+    # XR_MAY_ALIAS puts an attribute before some of the names.
+    declared = set(re.findall(r"typedef\s+(?:struct|union)\s+(?:__attribute__\s*\(\(\w+\)\)\s*)?(\w+)\s*\{", pre))
     pfns = set(re.findall(r"\(\s*\*\s*PFN_(xr\w+)\)", pre))
     names = sorted(n for n in reg.structs if n in declared)
     missing = sorted(n for n in declared if n.startswith("Xr") and n not in reg.structs)
     if missing:
         sys.exit(f"gen-guest-xr: the headers declare structs xr.xml does not: {missing[:10]}")
+
+    # Read from the headers, where the extensions' values are already worked out.
+    # An alias is written as another name, not a number, so it is left out.
+    body = re.search(r"typedef enum XrResult \{(.*?)\} XrResult;", pre, re.S).group(1)
+    results = sorted((int(v), n) for n, v in re.findall(r"(XR_\w+)\s*=\s*(-?\d+)\s*,", body))
 
     rows, refused = [], []
     for name in sorted(reg.commands):
@@ -382,6 +389,13 @@ def main():
         o.append(f'    ("{n}", "{why}"),')
     o.append("];")
     o.append("")
+    o.append("/// Every XrResult, by value.")
+    o.append("#[rustfmt::skip]")
+    o.append(f"pub(crate) static RESULTS: [(i32, &str); {len(results)}] = [")
+    for v, n in results:
+        o.append(f'    ({v}, "{n}"),')
+    o.append("];")
+    o.append("")
     o.append("/// Callback types the host may call, as it will call them.")
     o.append("#[rustfmt::skip]")
     o.append(f"pub(crate) static CALLBACKS: [(&str, &[cordial_guest::Ty], Ret); {len(callbacks)}] = [")
@@ -424,13 +438,15 @@ def main():
               "XrLoaderInitInfoAndroidKHR", "XrInstanceCreateInfoAndroidKHR", "XrSwapchainImageVulkanKHR",
               "XrEventDataBaseHeader", "XrSystemProperties", "XrSystemGraphicsProperties",
               "XrEventDataInstanceLossPending", "XrDebugUtilsMessengerCreateInfoEXT",
-              # The input log (guest_xr_input.rs).
+              # The input log (guest/xr/input.rs).
               "XrActionSetCreateInfo", "XrActionCreateInfo", "XrActionSpaceCreateInfo",
               "XrReferenceSpaceCreateInfo", "XrInteractionProfileSuggestedBinding", "XrActionSuggestedBinding",
               "XrActionStateGetInfo", "XrActionStateBoolean", "XrActionStateFloat", "XrActionStateVector2f",
               "XrActionStatePose", "XrSpaceLocation", "XrViewState", "XrInteractionProfileState",
               "XrEventDataInteractionProfileChanged", "XrActionsSyncInfo", "XrActiveActionSet",
-              "XrHapticActionInfo", "XrHapticVibration"]
+              "XrHapticActionInfo", "XrHapticVibration",
+              # The on-screen keyboard (guest/xr/keyboard.rs).
+              "XrSessionActionSetsAttachInfo", "XrCompositionLayerQuad"]
     orows = [(s, mm, v) for (s, mm), v in sorted(offs.items()) if s in wanted]
     o.append(f"pub(crate) static OFFSETS: [(&str, &str, usize); {len(orows)}] = [")
     for s, mm, v in orows:

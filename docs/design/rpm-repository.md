@@ -21,8 +21,7 @@ the outcome of.
 
 **Published and signed.** On 2026-09-30 `rpm/44/x86_64/repodata/repomd.xml.asc`
 verified as a good signature against `rpm/RPM-GPG-KEY-cordial`, and
-`rpm/44/aarch64/` exists too. `dnf install` was not run. Only `rpm/44/` exists,
-for the reason under "Why $releasever" below. The paragraphs further down that
+`rpm/44/aarch64/` exists too. `dnf install` was not run. The paragraphs further down that
 speak of a missing secret or of 404s on `/rpm/` describe the state before the
 key was added.
 
@@ -34,9 +33,9 @@ key was added.
 `packaging/rpm/cordial.spec` requires `%global toolchain clang` and Fedora
 44's `gtk4` (4.22) and `libadwaita` (1.9) -- Fedora 43 ships older versions of
 both and fails to build against, which is why `release.yml`'s `rpm` job runs
-inside `registry.fedoraproject.org/fedora:44` specifically (see
-`packaging/rpm/build-rpm.sh`'s own header). A `.rpm` built against Fedora 44's
-libraries is not guaranteed installable on Fedora 43 or 45, so serving one
+inside `registry.fedoraproject.org/fedora:44` and `:45` containers (see
+`packaging/rpm/build-rpm.sh`'s own header). A `.rpm` built against one release's
+libraries is not guaranteed installable on another, so serving one
 binary from one flat directory to every release's dnf would either silently
 work by luck or silently fail by an unrelated missing symbol -- neither of
 which points a user at the actual cause.
@@ -48,17 +47,18 @@ number out of the filename's own `.fcNN.` tag (`make-srpm.sh`'s
 `%dist` -- e.g. `cordial-0.12.1-1.fc44.x86_64.rpm`, the actual filename on
 the v0.12.1 release page) rather than guessing it.
 
-**As of this writing, that means exactly one directory exists: `rpm/44/`.**
-`release.yml` builds only Fedora 44 today, so a user running Fedora 43, 45,
-or a Fedora-derivative reporting a different `$releasever` gets a plain 404
+**`release.yml` builds Fedora 44 and 45**, the two releases Fedora supports, so
+`rpm/44/` and `rpm/45/` exist (45 from the first release after 0.36.2; until
+then Fedora 45 users got the 404 below for seven weeks). A user running any other
+Fedora, or a derivative reporting a different `$releasever`, gets a plain 404
 from `dnf install`, not a wrong package silently installed and not a
 confusing dependency error three layers down. **This is the correct failure
 and it is not a gap to paper over with a "latest" symlink or a merged
 directory** -- a 404 tells a user precisely what happened (nothing is built
 for their release yet) where a wrong-release `.rpm` would tell them nothing
-until it broke. Widening past Fedora 44 is a `release.yml` matrix change,
-not a change to this document's design, and the day it happens this
-paragraph should say so rather than continuing to describe one release.
+until it broke. Adding a release is one entry in the `rpm` job's matrix
+and a new `expected_count`; do it when Fedora ships one, and drop the release
+that reaches end of life.
 
 ### What is signed, and what that does and does not cover
 
@@ -166,7 +166,7 @@ gpg --armor --export             "$FPR" > cordial-rpm-signing-key.public.asc
 gh secret set RPM_GPG_PRIVATE_KEY -R luohoa97/cordial < cordial-rpm-signing-key.private.asc
 gh secret set RPM_GPG_KEY_ID      -R luohoa97/cordial --body "$FPR"
 
-# 6. Rebuild the repository now, rather than waiting for the next push --
+# 6. Build the repository now, rather than waiting for the next release tag --
 #    .github/workflows/yum.yml's own workflow_dispatch trigger exists for
 #    exactly this moment.
 gh workflow run yum.yml -R luohoa97/cordial
@@ -185,20 +185,18 @@ the rotation case below.
 Three files, three jobs, in order, the same shape
 [`apt-repository.md`](apt-repository.md) describes for apt:
 
-1. **`release.yml`**'s existing `rpm` job builds
-   `cordial-<version>-<release>.fc44.x86_64.rpm` inside
-   `registry.fedoraproject.org/fedora:44` and uploads it as the `cordial-rpm`
-   artifact, exactly as it did before this change.
-2. **`.github/workflows/yum.yml`**, new, triggers when that job's workflow
-   finishes, downloads `cordial-rpm` from that specific run, and runs
-   `build-repo.sh` against it -- but only when `RPM_GPG_PRIVATE_KEY` is set;
-   otherwise it stops after saying so, and produces no artifact at all
-   rather than an unsigned one (see "Why this repository refuses to ever
-   publish unsigned" above -- this is the one place this design diverges
-   from a softer "publish it anyway, unsigned" reading, and it diverges on
-   purpose).
+1. **`release.yml`**'s `rpm` job builds `cordial-<version>-<release>.fc<N>.<arch>.rpm`
+   for Fedora 44 and 45 on `x86_64` and `aarch64`, and uploads one artifact per
+   leg, `cordial-rpm-fc<N>-<arch>`.
+2. **`.github/workflows/yum.yml`** triggers when that workflow finishes for a
+   `v*` tag, downloads those artifacts from that run, and runs `build-repo.sh`
+   against them -- but only when `RPM_GPG_PRIVATE_KEY` is set; otherwise it
+   stops after saying so, and produces no artifact at all rather than an
+   unsigned one (see "Why this repository refuses to ever publish unsigned"
+   above -- this is the one place this design diverges from a softer "publish
+   it anyway, unsigned" reading, and it diverges on purpose).
 3. **`flatpak.yml`** is the one workflow that deploys to GitHub Pages, for
-   the reason its own long header gives and `apt-repository.md` repeats:
+   the reason ADR-104 gives and `apt-repository.md` repeats:
    Pages has no per-path incremental publish, so a second workflow deploying
    independently would replace the site rather than add to it.
    `flatpak.yml`'s "Assemble the Pages tree" step looks up `yum.yml`'s latest
@@ -208,13 +206,9 @@ Three files, three jobs, in order, the same shape
    -- that step says so and publishes without `/rpm/`, the graceful
    degradation `pages/apt/` already uses.
 
-**The same one-push lag applies here that `apt-repository.md` names for
-`/apt/`:** because the assembly step reads `yum.yml`'s *latest* run rather
-than one from the same commit, the dnf tree in a given Pages deploy can lag
-the flatpak repo beside it by up to one push. Fixing it means merging the
-publishing workflows into one run, which has not been attempted for the same
-reason `apt-repository.md` gives: it is a much larger change to a file that
-has already cost real debugging time to get right.
+**The lag `apt-repository.md` describes for `/apt/` applies here too:** a
+release's `.rpm` files reach `/rpm/` with the next `flatpak.yml` deployment from
+`main` after `yum.yml` has finished.
 
 ### Installing it, and verifying the key
 
@@ -324,4 +318,4 @@ actually ship this week.
 
 ## Notes moved from docs/install.md (2026-10-02)
 
-Only one Fedora release is built at a time (Fedora 44 as of 2026-10-02), for the reasons in `packaging/rpm/build-rpm.sh`'s header. The repository is split by `$releasever` because a `.rpm` built against Fedora 44's `gtk4` and `libadwaita` is not guaranteed to install on a different release (see "Why `$releasever`, and what that honestly costs" above). A `dnf` reporting a release other than 44 therefore gets a 404 from the repository URL rather than a build meant for a different release, until `release.yml` builds a second one. On 2026-09-30 `rpm/44/x86_64/repodata/repomd.xml.asc` verified as a good signature against the published key; `dnf install` was not run.
+The repository is split by `$releasever` because a `.rpm` built against Fedora 44's `gtk4` and `libadwaita` is not guaranteed to install on a different release (see "Why `$releasever`, and what that honestly costs" above). A `dnf` reporting a release `release.yml` does not build for therefore gets a 404 from the repository URL. On 2026-09-30 `rpm/44/x86_64/repodata/repomd.xml.asc` verified as a good signature against the published key; `dnf install` was not run.

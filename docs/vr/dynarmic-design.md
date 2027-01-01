@@ -290,7 +290,7 @@ Trampolines come from signatures we already know:
   guest. This is the NativeBridge `getTrampoline(handle, name, shorty, len)` shape,
   and Berberis generates the same from `jni/api.json` (`gen_jni_trampolines.py`).
 - **Rust call sites** that call engine natives directly (80 `Java_` references in
-  `load.rs`) go through a `guest_call!(ptr, sig, args)`.
+  `bin/cordial-run/`) go through a `guest_call!(ptr, sig, args)`.
 - **Everything else** gets fixed C signatures.
 
 Calls return through a stub `svc #RET` placed in LR, whose handler halts the Jit.
@@ -495,7 +495,7 @@ AAPCS64 and memory in SysV. `va_list` is 32 bytes against 24.
 
 ## 9.1 Measured at M2
 
-`cordial-run --guest-arm64` (`patches/0006`, `crates/cordial-runtime/src/guest_link.rs`),
+`cordial-run --guest-arm64` (`patches/0006`, `crates/cordial-runtime/src/guest/link.rs`),
 Quest build 2.740.927, which is not the build §2 and §3 were measured on:
 
 | | 2.739.687 (§2, §3) | 2.740.927 |
@@ -516,7 +516,10 @@ the host's, through the generic call builder; 8 are thunks (printf family,
 `qsort`, `pthread_create`); 40 are the virtual OpenXR loader's honest failures;
 266 stop the guest with a fault naming the function when called; 23 are data;
 2 are weak and null. The stops are the M3 backlog, and each carries its
-reason.
+reason. A weak import is never one of them: with nothing to answer it, it is
+left null, because the engine tests its address. Stubbing the bounds of an
+absent section (`__start_ls_rbx_dyninit1`, build 2.747) made `JNI_OnLoad`
+call into the stub page (#154).
 
 *Corrected at M2*: "the stub dispatches to Cordial's implementation" is not
 true of every function Cordial implements. Several of those implementations
@@ -529,10 +532,10 @@ whose arguments mean the same on both sides dispatch; the rest stop.
 `cordial-run --guest-arm64 --host-libc --jni-onload`, Quest build 2.740.927,
 i9-13900KS. The constructors run in linker order on the main thread's Jit,
 with TLS slot 5 equal to `__stack_chk_guard`, then `JNI_OnLoad` with a guest
-`JavaVM` (`crates/cordial-runtime/src/guest_jni.rs`).
+`JavaVM` (`crates/cordial-runtime/src/guest/jni.rs`).
 
 **Stops met, in order**, each answered by a thunk in
-`crates/cordial-runtime/src/guest_libc.rs` unless named otherwise:
+`crates/cordial-runtime/src/guest/libc.rs` unless named otherwise:
 
 | # | Where | Stop | Answer |
 |---|---|---|---|
@@ -584,7 +587,7 @@ Jit stops on either, and none stopped.
 `bti c; adrp x16; ldrb w16, [x16, #0x968]; cbz w16; casalb; ret`. This was
 measured through an environment variable that has since been removed, because
 advertising a capability the translator lacks is a stub that lies; the control
-is now `guest_libc`'s `advertising_atomics_stops_the_guest_at_the_lse_instruction`,
+is now `guest::libc`'s `advertising_atomics_stops_the_guest_at_the_lse_instruction`,
 on a helper of the same shape, which only a test can switch.
 
 **Timing**, wall clock from the first constructor to `JNI_OnLoad` returning,
@@ -632,12 +635,17 @@ checked under gdb, `sigaction(SIGSEGV)` names
 `std::sys::pal::unix::stack_overflow::imp::signal_handler` at the first
 `cg_jit_new` and `Dynarmic::Backend::(anonymous namespace)::SigHandler::SigAction`
 at exit. Nothing else is needed while the guest's own `sigaction` stays virtual
-(§4). `crates/cordial-guest/tests/m3.rs` checks the three outcomes in child
+(§4). `crates/cordial-guest/tests/m3.rs` checks four outcomes in child
 processes after a Jit exists: a host null dereference and a guest wild pointer
 (faulting in translated code) both end in SIGSEGV as before, dynarmic adding an
 `Unhandled SIGSEGV at rip` line; a stack overflow on the thread whose alternate
 signal stack dynarmic replaced is still named by Rust ("has overflowed its
-stack") and aborts.
+stack") and aborts; and a guest branch to an unmapped address is a
+`NoExecuteFault` naming the guest PC, LR and last stub calls, because
+`MemoryReadCode` checks the address against `/proc/self/maps` first. Before
+that check it was the same bare `Unhandled SIGSEGV at rip`, with the host rip
+inside `MemoryReadCode`, which is all the Quest JNI_OnLoad crash in #154
+printed.
 
 **Not done, and known:**
 
@@ -657,19 +665,19 @@ stack") and aborts.
 ## 9.3 Measured at M4
 
 `cordial-run --guest-arm64 --host-libc --app-bridge`, Quest build 2.740.927,
-the same bring-up `load.rs` drives the native and qemu builds through
+the same bring-up `bin/cordial-run/` drives the native and qemu builds through
 (`tools/vr/run-quest-dynarmic.sh`). The engine's `Java_*` exports reach the
 guest through host entries built from the `native` prototypes the APK's dex
-declares (`crates/cordial-runtime/src/guest_dex.rs`; 1,400 names), installed
+declares (`crates/cordial-runtime/src/guest/dex.rs`; 1,400 names), installed
 as `linker::set_symbol_filter`, so no bring-up call site changed.
 `JNI_OnLoad` goes through the same filter with the guest `JavaVM` swapped in.
 
-**Stops met, in order** (`guest_sys.rs` unless named):
+**Stops met, in order** (`guest/sys.rs` unless named):
 
 | # | Where | Stop | Answer |
 |---|---|---|---|
 | 1 | `JNI_OnLoad`, once `pthread_create` succeeded (the M3 path too) | dynarmic `code is too big` from inside translated code, or, as often, a SIGSEGV | not the code cache (256 MiB changed nothing): the main thread's 8 MiB guest stack had run out and was writing below it. Made visible with a 64 KiB guard page under every guest stack and a check in the SVC path that names the last 64 stub calls when SP nears the guard; the cause is 2 |
-| 2 | the same | one engine function calling itself about 4,000 deep | **one `JNIEnv` was shared by every thread.** The engine interposes on the env it is given (keeps `env->functions`, installs its own table), so the second thread's interposition kept the first one's table as "the original". Now each thread has its own env and its own copy of the table (`guest_jni.rs`). Found by calling the two thread-local getters the loop used, on the faulted thread: one held a `JNIEnv*` (INFERRED to be the guest's, from its address), the other a copy of a `JNINativeInterface` whose `FindClass` slot was the looping function. Checked: without guest threads (`CORDIAL_GUEST_THREADS=0`, EAGAIN) it did not happen |
+| 2 | the same | one engine function calling itself about 4,000 deep | **one `JNIEnv` was shared by every thread.** The engine interposes on the env it is given (keeps `env->functions`, installs its own table), so the second thread's interposition kept the first one's table as "the original". Now each thread has its own env and its own copy of the table (`guest/jni.rs`). Found by calling the two thread-local getters the loop used, on the faulted thread: one held a `JNIEnv*` (INFERRED to be the guest's, from its address), the other a copy of a `JNINativeInterface` whose `FindClass` slot was the looping function. Checked: without guest threads (`CORDIAL_GUEST_THREADS=0`, EAGAIN) it did not happen |
 | 3 | — | `pthread_create` wrote the handle after the thread started | glibc now writes it through the guest's pointer, before the thread runs, as bionic does. A real race; not the cause of 2, which it was first taken for |
 | 4 | worker thread | `ioctl` | the host's for `FIO*`, `TIOCGWINSZ` and `SIOCGIF*` (same numbers and layouts on both); anything else stops by number |
 | 5 | worker thread | `getnameinfo` | the host's with bionic's `NI_*` renumbered and glibc's negative `EAI_*` mapped to bionic's |
@@ -773,15 +781,15 @@ restores the exact monitor.
   `glBufferStorage`...). The NVIDIA host has them; Android's GLES would not.
 - Each re-entry depth on a thread has its own Jit and its own copy of any
   code it runs: 62 Jits for 40 threads, about 4.6 MiB of code each.
-- `getnameinfo` with bionic's flags is right on the guest path; the native
-  x86-64 path still passes bionic's `NI_*` to glibc unchanged.
+- `getnameinfo` with bionic's flags is right on the guest path, and since
+  2026-12-25 on the native x86-64 path too (`native/netdb_compat.cpp`).
 
 ## 9.4 Measured at M5
 
 `cordial-run --guest-arm64 --host-libc --app-bridge`, Quest build 2.740.927,
 host Vulkan headers and loader 1.4.341, NVIDIA 595.91.07.
 
-**The guest's `libvulkan.so`** (`crates/cordial-runtime/src/guest_vk.rs`)
+**The guest's `libvulkan.so`** (`crates/cordial-runtime/src/guest/vk.rs`)
 exports what the native virtual library does, `vkGetInstanceProcAddr` alone,
 registered as `libvulkan.so` and `libvulkan.so.1`. It calls Cordial's native
 `vkGetInstanceProcAddr` and hands back a stub per (command, host function),
@@ -804,8 +812,8 @@ x86-64 and records every sType-bearing struct's size (1,070); the unit test
 checks those against the headers, and that every such struct has `sType` at 0
 and `pNext` at 8.
 
-**The layout-diff gate** (`guest_vk::tests::layout_gate`, over the generated
-`guest_vk_probe.c`): every struct and union `vulkan_core.h`,
+**The layout-diff gate** (`guest::vk::tests::layout_gate`, over the generated
+`guest/vk/probe.c`): every struct and union `vulkan_core.h`,
 `vulkan_android.h` and `vulkan_wayland.h` declare -- 1,259 types, 10,257
 sizes, alignments, sType values and member offsets, and the 27 bitfield
 members as byte images -- compiled with clang for `aarch64-linux-android26`
@@ -814,7 +822,7 @@ and `x86_64-linux-gnu`: **0 differences**. The control, the same probe for
 are not probed.
 
 **On the GPU**, through the stubs and not the engine
-(`guest_vk::tests::guest_vulkan_reaches_the_host_gpu`, ignored by default as
+(`guest::vk::tests::guest_vulkan_reaches_the_host_gpu`, ignored by default as
 it needs a driver): `vkCreateInstance` with an arm64 debug-utils callback in
 its chain returned 0 and the loader's messages reached the guest callback 138
 times; `vkEnumeratePhysicalDevices` listed `NVIDIA GeForce RTX 4070 Ti`
@@ -881,7 +889,7 @@ Name=Monado: Simulated HMD VendorId=42`, the compositor on the RTX 4070 Ti,
 session states `IDLE` → `READY` → `SYNCHRONIZED` → `VISIBLE` → `FOCUSED`,
 568 `xrEndFrame`s at 60.00 Hz over 9.43 s.
 
-**The bridge** (`crates/cordial-runtime/src/guest_xr.rs`) replaces M2's 40
+**The bridge** (`crates/cordial-runtime/src/guest/xr.rs`) replaces M2's 40
 honest failures. Every command's signature is generated from `xr.xml`
 (`tools/vr/gen-guest-xr.py`: 336 commands, 2 left out for by-value structs,
 `xrSetInputDeviceLocationEXT` and `xrSetInputDeviceStateVector2fEXT`). The
@@ -893,13 +901,13 @@ Hand-written:
 |---|---|
 | `xrInitializeLoaderKHR` | answered here, `XR_SUCCESS`: the desktop loader needs no initialisation; the Android struct (`applicationVM`, `applicationContext`) is logged and never passed on |
 | `xrCreateInstance` | a host copy of the create info and its whole `next` chain, without `XR_KHR_android_create_instance` in the list or `XrInstanceCreateInfoAndroidKHR` in the chain; a debug-utils callback behind a host-to-guest entry |
-| `xrCreateVulkanInstanceKHR`, `xrCreateVulkanDeviceKHR` | `pfnGetInstanceProcAddr`, the guest's `vkGetInstanceProcAddr` stub, becomes Cordial's native one; anything else is refused by name. The nested Vulkan create info and allocator go through `guest_vk`'s chain translation |
+| `xrCreateVulkanInstanceKHR`, `xrCreateVulkanDeviceKHR` | `pfnGetInstanceProcAddr`, the guest's `vkGetInstanceProcAddr` stub, becomes Cordial's native one; anything else is refused by name. The nested Vulkan create info and allocator go through `guest::vk`'s chain translation |
 | `xrCreateSession`, `xrCreateSwapchain`, `xrEnumerateSwapchainImages`, `xrAcquire`/`ReleaseSwapchainImage`, `xrWaitFrame`, `xrEndFrame`, `xrPollEvent` | passed through unchanged; read to record the Vulkan binding, the images, `predictedDisplayPeriod`, frame times and session state |
 
-**The OpenXR layout gate** (`guest_xr::tests::layout_gate`, over the
-generated `guest_xr_probe.c` and the vendored `third_party/openxr/include`
+**The OpenXR layout gate** (`guest::xr::tests::layout_gate`, over the
+generated `guest/xr/probe.c` and the vendored `third_party/openxr/include`
 1.1.47 headers): every struct `openxr.h` and `openxr_platform.h` declare with
-`XR_USE_PLATFORM_ANDROID` and `XR_USE_GRAPHICS_API_VULKAN` -- 499 types, 3,575
+`XR_USE_PLATFORM_ANDROID` and `XR_USE_GRAPHICS_API_VULKAN` -- 514 types, 3,653
 sizes, alignments, type values and offsets -- **0 differences** between
 `aarch64-linux-android26` and `x86_64-linux-gnu`. The control, i686, gives
 2,389. `jobject` is declared as `void*` for the probe, since the headers
@@ -959,7 +967,7 @@ PNG the engine loads through `AAssetManager` beside the ETC1 files. Decoding
 the ETC1 files to RGBA8 at the asset layer changed nothing; the white void
 was `Mobile.rbxl` as authored, and `isVrDevice` (below) is what loads the
 Quest's own `Maquettes.rbxl`. That asset-layer decoder was removed again once
-upstream's Vulkan ETC2/EAC emulation (`android/vulkan_etc.rs`) arrived: under
+upstream's Vulkan ETC2/EAC emulation (`android/etc_emulation.rs`) arrived: under
 it the guest engine reports `ETC1 1 ETC2 1` on an RTX 4070 Ti whose driver
 says `textureCompressionETC2 = false`, and a run without the decoder showed
 the Maquettes night sky, ridge and floor as before. Whether every ETC texture
@@ -1026,7 +1034,7 @@ add to them.
 - ~~Meta platform (`ovr_*`) stubs still stop when called; nothing called them.~~
   Nothing called them because nothing called `initMaquettesSDK`, which the
   Quest app runs on its own executor right after `StartAppWithParams`.
-  `--app-bridge` now does, and `guest_ovr` answers all 24 names as a host
+  `--app-bridge` now does, and `guest::ovr` answers all 24 names as a host
   with no Meta platform: every request fails through the message queue.
   The engine logs `Quest Platform SDK initialization failed: Meta platform
   services are not available on this host (Cordial)` and the entitlement and
@@ -1044,7 +1052,7 @@ tried, one engine thread executes `svc #0` itself rather than calling the
 `exit=134`), at 67 s on Monado and at 193 s in a user's WiVRn run, 62 s after
 that run's join.
 
-`Runtime::set_syscall_handler` now answers `svc #0`, and `guest_sys.rs` has
+`Runtime::set_syscall_handler` now answers `svc #0`, and `guest/sys.rs` has
 one translator both routes share (`arm64_syscall`): arch-neutral numbers
 renumbered to x86-64 and made with the `syscall` instruction, so errno is
 untouched as it is by a real raw call; `openat` through the same path layer
@@ -1115,7 +1123,7 @@ shows correct colour, while Monado's composited preview of the same frames
 looked washed out -- lifted blacks, lower contrast and saturation, which is
 what encoding twice does.
 
-`guest_xr::create_swapchain` now asks the runtime for the sRGB twin (43, which
+`guest::xr::create_swapchain` now asks the runtime for the sRGB twin (43, which
 Monado lists third of 13) with `XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT`, so the
 engine's UNORM views stay valid and write the same bytes, and the runtime now
 decodes them as what they are. `CORDIAL_XR_SWAPCHAIN_AS_ASKED=1` is the
@@ -1428,7 +1436,7 @@ phone build. The guest's linker only knows guest libraries (§2), and the
 x86-64 `libaaudio.so` the phone build uses is a host one, so the guest never
 saw it.
 
-**What is built** (`crates/cordial-runtime/src/guest_audio.rs`). A guest
+**What is built** (`crates/cordial-runtime/src/guest/audio.rs`). A guest
 `libaaudio.so` whose names are whatever `aaudio.cpp` exports, each a stub
 into that same implementation through the generic call builder; the
 signatures are scalars, handles and out-pointers. The two callback setters
@@ -1467,10 +1475,135 @@ a playback stream, ran 560 callbacks in 3 s through the guest's stubs and
 counted 97,024 of 97,024 frames non-silent at -120 dBFS on the backend's own
 meter. Hearing a game in VR is still to be checked signed in.
 
-Not built, and not reached: `AAudioStream_waitForStateChange`; FMOD's
+`AAudioStream_waitForStateChange` was not built for these runs; `aaudio.cpp`
+has it since. Not built, and not reached: FMOD's
 `dlsym(libandroid.so, AAsset_read)` for its asset file system, which is null
 on the phone build too; the microphone, whose input stream FMOD only opened
 and closed.
+
+## 9.12 Haptic repeats
+
+Through WiVRn a UI hover tick buzzed constantly, changed about once a second and
+went on for about two seconds after the hover ended. WiVRn turns every
+`xrApplyHapticFeedback` into a packet to the headset and a restart of the
+vibration, so an engine re-applying one vibration every frame reads as a backlog:
+that cause is `INFERRED`, and the calls are logged (`CORDIAL_XR_INPUT_LOG=1`) so a
+headset run can confirm or refute it. Identical repeats within half the duration
+are answered by the bridge (`guest/xr.rs`, `apply_haptic`). The engine's UI tick
+is 1000 ns long, so that rule never fires on it;
+`CORDIAL_XR_HAPTIC_HOLD_MS=<n>` is the diagnostic for that.
+
+## 9.13 `strlen`, and what one crossing costs
+
+For issue 499 (90 frames/s in VR falling to 50--70). Its log at about 60 frames/s
+has 1.1--1.4 M stub calls a second, among them `strlen` 116--153 k/s,
+`strncmp` about 80 k/s and `atan2f` 40--260 k/s. **No headset or Quest build
+was available, so the frame rate in game was not measured**, and nothing here
+is large enough to account for that drop.
+
+Measured on a Ryzen 5 7600 with a release build for generic x86-64: a guest
+loop under dynarmic calling one function 10 M times, ns per turn, median of 5
+interleaved runs on a shared machine. The loop calling an empty guest
+function costs 3.0 ns.
+
+| String length | 0 | 4 | 12 | 24 | 64 | 200 |
+|---|---|---|---|---|---|---|
+| `strlen`, stub | 29.5 | 28.6 | 29.2 | 29.2 | 29.5 | 30.5 |
+| `strlen`, guest code | 8.7 | 8.5 | 8.6 | 8.9 | 11.6 | 17.4 |
+| `strncmp` of equal strings, stub | 31.9 | 31.9 | 32.3 | 33.1 | 33.7 | 35.3 |
+| `strncmp` of equal strings, guest code | 11.0 | 11.1 | 14.3 | 21.8 | 40.6 | 105.3 |
+
+In user-mode cycles per turn at length 12: `strlen` 182 through the stub and
+73 as guest code, `strncmp` 199 and 103, the empty loop 42.
+
+- **`strlen` is now guest code** (`string.rs`), at every length. About 20 ns
+  saved at about 127 k/s is 0.26 % of one core. `tests/m7.rs` checks every
+  length 0--160 at every alignment against glibc, strings ending against an
+  inaccessible page, and that no SVC is taken. Control
+  `CORDIAL_GUEST_STRING=host`.
+- **`strncmp` stays on the host.** About 21 ns at 80 k/s is 0.17 %, it loses
+  above about 40 bytes, and the lengths the engine passes are not known.
+- **`atan2f` stays on the host**, so that its results stay bit for bit what
+  the engine gets now. It takes 44.5 ns a turn through the stub and 7.4 ns
+  called natively: roughly five sixths of the cost is the crossing, 0.4 % of a
+  core at 115 k/s (`INFERRED` split: the native call is not under the
+  translator).
+- **The crossing zeroed 512 bytes it did not need to** (`abi.rs`: the stack
+  argument and exception message buffers). Without that, `strlen` through the
+  stub went from 31.8 to 27.9 ns, `strncmp` from 35.2 to 31.6 and `atan2f`
+  from 46.1 to 44.9, 31 host instructions fewer per call, the same in a
+  second set of 7 runs. Over about a million calls a second that is some
+  0.4 % of a core (`INFERRED`: the Vulkan calls were not timed).
+
+The rest of the crossing is `invoke` and `call_host` building the SysV image
+from a type list on every call. Removing that means a thunk per signature,
+which was not tried.
+
+**What was looked at beside it**, with the arm64 *phone* build 2.750.2046,
+signed out, on its landing page in a hidden window: a light, vsync-capped load,
+and neither VR nor a game.
+
+- **The profile is translated code.** User-cycle samples of one 20 s run on a
+  busy machine: 97.2 % of the busiest worker's and 82.8 % of `Main`'s, with the
+  stub boundary at 1.5 % and 5.4 %. So calls out of the translator are not
+  where the missing frames are; the code it emits is the next place to look, as
+  §9.9 found.
+- **Huge pages for the code caches bought nothing.** The engine turns them off
+  for the whole process (`prctl(PR_SET_THP_DISABLE)`), so an `madvise` alone
+  has no effect. With that overridden and the caches aligned, the worker's page
+  walks fell from 0.114 to 0.003 per 1,000 instructions, and it still ran 2.40
+  instructions a cycle and 3.65 against 3.77 ms of CPU a frame (one pair on a
+  quiet machine; two busier pairs did not separate either). It also cost about
+  50 MiB at 40 Jits. A VR game has some 130 Jits and was not measured.
+
+## 9.14 Where a frame's time goes
+
+For issue 499. CPU use alone does not explain the drop. In game, from the
+reporter's two logs (Steam Frame at 90 Hz, Ryzen 5 7600), averaged over 3 and 4
+minutes:
+
+| Frames/s | Frame | `Main` runs | Busiest worker runs | `Main` not running |
+|---|---|---|---|---|
+| 72.8 | 13.7 ms | 8.0 ms | 9.3 ms | 5.7 ms |
+| 59.2 | 16.9 ms | 9.7 ms | 12.6 ms | 7.2 ms |
+
+`Main` alone fits in the 11.1 ms a frame has. What it waits for in the other 6 to
+7 ms was not in the log: the headset's runtime, the graphics card, or a worker.
+So "the translated threads are too slow" is still `INFERRED`, and only the third
+of those would confirm it.
+
+The log now says, every ten seconds (`guest/frame_time.rs`):
+
+    [guest] frames: 270 in 3.1s, each 11.6 ms on thread 215: 3.3 running, blocked 3.8 in xrWaitFrame, 0.0 in other OpenXR calls, 0.0 on graphics, 4.4 on other threads or a processor; ...
+
+Each call that can block is timed on the wall clock and on the thread's own CPU
+clock, and the difference is what it blocked for. The last part is what no timed
+call explains. The `cpu over` line also gives each thread's time queued for a
+processor (`queued`), which separates the two halves of that part.
+
+**Checked against Monado's simulated headset** at 90 Hz, with a stand-in for the
+game that works for a known time, 270 frames a row. *Other* is work on a second
+thread that the first waits for.
+
+| Own work | Other | Frame | Running | In `xrWaitFrame` | Other threads |
+|---|---|---|---|---|---|
+| 0 ms | 0 ms | 11.4 ms | 0.4 | 9.5 | 1.3 |
+| 3 ms | 0 ms | 11.1 ms | 3.3 | 7.7 | 0.2 |
+| 3 ms | 4 ms | 11.6 ms | 3.3 | 3.8 | 4.4 |
+| 9 ms | 5 ms | 33.1 ms | 7.7 | 17.1 | 8.2 |
+| 3 ms | 12 ms | 32.9 ms | 3.0 | 16.3 | 13.6 |
+
+The last two rows matter for reading a real log: 14 to 15 ms of work would fit in
+two refreshes, 22.2 ms, but Monado's pacing made it three. Frames can be lost in
+the runtime's wait after a small overrun, so a large `xrWaitFrame` share in a slow
+game points at pacing and not at the translator. Whether SteamVR does the same
+is not known. The reporter's frame times are not multiples of 11.1 ms, which
+suggests it does not (`INFERRED`), but in the slower run both logged in-game
+samples of the runtime's display period were 22.2 ms, two refreshes. So the line
+also gives the average display period; that was added after this check and has only
+its unit test.
+
+Not run: the Quest build, a game, or a headset.
 
 ## Top risks
 

@@ -5,7 +5,7 @@
 
 Cordial can turn on [MangoHud](https://github.com/flightlessmango/MangoHud), an open-source Vulkan layer, to draw a frame rate, a frame-time graph and CPU and GPU load over the client. It is off by default because it draws over the game.
 
-Turn it on at **Settings → General → Performance → MangoHUD overlay**. It applies at the next launch.
+Turn it on at **Settings → Graphics → MangoHUD overlay**. It applies at the next launch.
 
 The switch is only offered once MangoHud's Vulkan layer is installed. Without the layer the row is greyed out and its subtitle says what to install. (`MANGOHUD=1` with no layer is not an error, so the client would start and nothing would appear, which looks like a broken setting.)
 
@@ -41,28 +41,29 @@ Settings checks for the layer each time it opens, so a host package is picked up
 
 ## What it shows
 
-Cordial sets three variables on the client:
+Unless you [change it](#change-what-it-shows), Cordial sets two variables on the client and nothing else:
 
 ```text
 MANGOHUD=1
 MANGOHUD_CONFIG=fps,frametime,frame_timing=1,cpu_stats,gpu_stats
-GDK_DISABLE=vulkan
 ```
-
-`GDK_DISABLE=vulkan` keeps the client's GTK window off Vulkan, so GTK draws it with OpenGL; Roblox itself still renders with Vulkan. Without it, GTK creates its Vulkan instance first, MangoHud treats the whole process as a GTK app and disables itself, and no overlay appears. If you already export `GDK_DISABLE`, Cordial adds `vulkan` to it.
 
 That is the frame rate, the frame-time graph, and CPU and GPU load. Cordial sets the value itself so the switch turns on a known overlay and not whatever config file is lying around. At launch the shell prints `shell: MangoHUD on, via <layer path>`, or says the layer is missing if the switch is on and MangoHud has since been removed.
 
+On Cordial (android) Cordial also draws its own title bar and web windows in software while MangoHud is on (`GSK_RENDERER=cairo`), because MangoHud draws nothing in a program where GTK uses Vulkan. If you set `GSK_RENDERER` yourself, Cordial keeps your value, and with `vulkan` the overlay stays hidden.
+
 ## Change what it shows
 
-Cordial has no setting for it. The `MANGOHUD_CONFIG` string is fixed in `crates/cordial-shell/src/launch.rs`, and because Cordial sets it unconditionally, a `MANGOHUD_CONFIG` exported in your own environment is replaced, not merged. Changing the overlay means changing `launch.rs` and rebuilding.
+Put your own `MANGOHUD_CONFIG` in **Settings → General → Advanced → Environment variables**, for example `MANGOHUD_CONFIG=gpu_temp,cpu_stats=0`, and leave the MangoHud switch on. It replaces Cordial's string ([Launch wrapper and environment variables](launch-wrapper.md)). A `MANGOHUD_CONFIG` exported in your shell does not work: Cordial replaces it with its own.
+
+**INFERRED** from MangoHud's source, not run: the frame rate, the frame-time graph and CPU and GPU load stay on even if your string does not name them. Turn one off with `=0`, as `cpu_stats=0` does above.
 
 > [!NOTE]
 > **INFERRED, not run here:** MangoHud's documentation says a config file (`MangoHud.conf`) is ignored whenever `MANGOHUD_CONFIG` is set, unless `read_cfg` is one of the options. Cordial's string does not include `read_cfg`, so expect a `MangoHud.conf` to have no effect. The installed 0.8.4 library contains the `read_cfg` and `MANGOHUD_CONFIGFILE` strings, but nobody has launched a client with a config file to see which wins.
 
 ## What is not checked
 
-The overlay was not screenshotted for this page and its frame cost was not measured. `cordial_screenshot` reads the frame from Cordial's own swapchain, before any layer runs, so it cannot show the overlay; a `grim` capture in a nested compositor can.
+The overlay was seen on Cordial (android)'s sign-in page with MangoHud 0.8.4 on an AMD card, not in a game, and its frame cost was not measured. `cordial_screenshot` reads the frame from Cordial's own swapchain, before any layer runs, so it cannot show the overlay; a `grim` capture in a nested compositor can.
 
 > [!WARNING]
 > MangoHud is a third-party library loaded into the client's process by the Vulkan loader. Sober disabled and later restored it over anti-cheat concerns ([sober#868](https://github.com/vinegarhq/sober/issues/868)). Cordial ships neither it nor [vkBasalt](shaders.md).

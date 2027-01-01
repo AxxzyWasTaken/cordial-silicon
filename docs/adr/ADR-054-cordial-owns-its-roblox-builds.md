@@ -43,7 +43,7 @@ install has never been in the store at all. (The cause is INFERRED from the
 code; the empty store is observed.)
 
 **What the store cannot yet do is run two versions at once.** The engine
-directory differs per entry, but assets do not: `load.rs::assets_root()` is
+directory differs per entry, but assets do not: `bin/cordial-run/host.rs::assets_root()` is
 `$XDG_CACHE_HOME/cordial/assets`, one tree per build flavour, stamped with the
 APK's path, size and mtime (`cache::stamp_for`). A second profile on another
 version re-extracts over the first one's tree while it is running, which is
@@ -84,6 +84,10 @@ signature" is met as follows, not by renaming:
   byte-different engines claiming one version is the one thing this store must
   not paper over. A build whose hash matches an existing entry under another
   label is linked, not duplicated (ADR-037's left-open `find_by_content_hash`).
+  The hash says which build an entry is, not that its files are still good.
+  Download Roblox reads a kept build through before it answers "already kept",
+  and filing the same build again replaces an engine that no longer matches its
+  own record and archives nothing vouches for.
 - **Provenance is `.source`**: `mirror`, `sober`, `file` or `legacy`. The UI
   quotes it, so "imported from Sober" is a fact on disk and not a guess.
 
@@ -123,13 +127,17 @@ is skipped by `list_in`, and stays out of this entirely.
 **Garbage collection removes builds nothing uses, and says so.** Pure function
 `gc_plan(entries, pins, in_use, spare)` returns the versions to delete:
 everything that is not the newest, not pinned by any profile, not in use, and
-beyond the `spare` newest of the rest. It replaces `prune_in`'s count bound
+beyond the `spare` newest of the rest. The collection after a filing also keeps
+the build just filed, so an import older than the others can still be pinned; a
+later one may remove it. It replaces `prune_in`'s count bound
 `KEEP = 3` (which counted pinned builds against the bound and kept two
 unreferenced old builds). It runs after a filing and from the store view, never
 at launch with a window open. **Default `spare = 1`**: the build before the
 newest stays, because the reason the store exists (ADR-033) is that an
 update regresses and the user wants yesterday's build in two clicks; spare 0 is
 the literal "keep the newest only" and is an open question below.
+The newest launchable build is never collected either, so newer entries that
+cannot launch do not cost the one Latest runs.
 
 **Migration, first launch after the upgrade, once and by construction.** For
 the legacy state found on disk:
@@ -149,8 +157,10 @@ moved or written to, in any path.** The `roblox.apk` Settings field is cleared
 after its import and the release note says so.
 
 **Offline.** Launching never touches the network. Latest and pins resolve from
-disk. The Updates page and the Version page's list are the only network
-callers, as today. A pin whose entry is missing is refused with the existing
+disk. The update checks and the Version page's list are the only network
+callers, as today, with the daily usage count since
+[ADR-100](ADR-100-a-daily-usage-count.md) and the list of builds that do not work, which the
+check gets, since [ADR-106](ADR-106-a-list-of-builds-known-not-to-work.md). A pin whose entry is missing is refused with the existing
 message, and the Version page offers its download.
 
 **A pin Roblox no longer accepts.** Roblox enforces a minimum client
@@ -189,7 +199,8 @@ Play's route.
 
 **A Sober user's updates change hands.** They used to move when Sober's app
 updated. They now move when Cordial's Updates run, which under ADR-015 does not
-download unasked on a metered connection (the default for most desktops).
+download unasked on a metered connection (which was most desktops until
+2026-12-28, when NetworkManager's guess-no stopped counting as metered, ADR-015).
 Roblox refusing the old build then looks, to them, like Cordial breaking. The
 release notes must say this under "what will still bite", and the first launch
 after upgrade should offer Update once.
@@ -322,3 +333,19 @@ fetches it fresh. `CORDIAL_APK_DIR`, which was undocumented, is no longer read.
   APK's other half cannot be seen when imported that way.
 - Only the migration and first-run paths were run in the Flatpak (2026-10-05);
   the rest of the checks above used a host build.
+
+## The runtime maps an entry's archive (2026-12-29)
+
+`cordial-run` serves the stored (uncompressed) assets of an entry's `base.apk`
+out of a private mapping of the file instead of heap copies. So **an archive in
+an entry is replaced by rename, never rewritten**: a file cut short under a
+mapping kills the client with `SIGBUS`. It maps only a `base.apk` its `.signer`
+record still describes. `CORDIAL_APK`, `--apk` on a file outside an entry and
+anything unrecorded are copied as before.
+
+In a game, four runs each way, private memory (resident plus swapped) fell by a
+median 52.5 MiB. Measured on the experiment build, with a read-only mapping.
+
+What is still exposed: somebody overwriting an entry's archive by hand, a disk
+read error, and an entry that an older Cordial hard linked to Sober's file, if
+Sober rewrites that file in place (not known whether it ever does).

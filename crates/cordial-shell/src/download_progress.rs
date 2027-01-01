@@ -1,44 +1,18 @@
-//! The bar and the line of status shown while Cordial fetches the Roblox build.
+//! The bar and status line shown while Cordial fetches the Roblox build. A
+//! widget rather than a window: it replaces the button that was pressed.
 //!
-//! Same primitives as `window::starting_dialog` -- a bar and a line under it --
-//! because they are the same kind of moment and two different-looking "please
-//! wait" treatments in one program is one too many.
-//!
-//! **It is a widget and not a window.** It began as a second modal dialog, and
-//! that was one window too many in both places it appeared: the first-run
-//! screen already has a button somebody just pressed and a line under it, and
-//! the changelog window already has a status line above its button. Opening a
-//! separate box in front of either says nothing the space already there could
-//! not, and leaves the user with two windows to dismiss for one action. So the
-//! button is replaced in place by the bar, and the screen the download was
-//! started from is the screen that reports it.
-//!
-//! **The bar is determinate, and that is the difference that matters.** The
-//! starting dialog pulses, and its comment is emphatic about why: the shell
-//! holds a pid and not a progress channel, so a bar that filled at a made-up
-//! rate would be inventing a measurement. Here the number is real. The provider
-//! reports bytes as they arrive and the server's `Content-Length` when it gave
-//! one, so this fills against something measured and says so in units somebody
-//! can check against their own network.
-//!
-//! When the server did not declare a length the bar goes back to pulsing rather
-//! than guessing a denominator. That case is rare on this path and it is the
-//! same rule from the other side: show what is known, never a plausible number
-//! that is not.
-//!
-//! The estimate is deliberately crude -- bytes so far over seconds so far, which
-//! is an average and not a forecast. It is honest about being one by only
-//! appearing once there is enough of a sample to be worth anything, and by
-//! rounding to whole minutes past sixty seconds. A countdown that ticks
-//! backwards precisely is a promise; this is an indication.
+//! The bar is determinate against the server's `Content-Length` and pulses
+//! without one rather than guess a denominator.
 
 use libadwaita::gtk;
 use libadwaita::gtk::glib;
 use libadwaita::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
+use cordial_update::provider;
 use cordial_update::provider::Progress as Step;
 
 const MIB: f64 = 1_048_576.0;
@@ -47,11 +21,9 @@ pub struct Meter {
     root: gtk::Box,
     bar: gtk::ProgressBar,
     status: gtk::Label,
-    started: Instant,
-    /// When the first byte arrived, so a slow provider lookup beforehand does
-    /// not drag the average down and produce an estimate that is wrong in the
-    /// pessimistic direction for the whole transfer.
-    transfer_began: RefCell<Option<Instant>>,
+    /// The file arriving and when its first byte did. Timed per file, so a slow provider
+    /// lookup or the file before it does not drag the estimate down.
+    transfer: RefCell<Option<(String, Instant)>>,
     pulse: RefCell<Option<glib::SourceId>>,
 }
 
@@ -97,29 +69,20 @@ impl Meter {
         status.set_justify(gtk::Justification::Center);
         root.append(&status);
 
-        Rc::new(Meter {
-            root,
-            bar,
-            status,
-            started: Instant::now(),
-            transfer_began: RefCell::new(None),
-            pulse: RefCell::new(None),
-        })
+        Rc::new(Meter { root, bar, status, transfer: RefCell::new(None), pulse: RefCell::new(None) })
     }
 
     pub fn widget(&self) -> &gtk::Box {
         &self.root
     }
 
-    /// Show it, and start pulsing.
-    ///
-    /// Pulsing until the first byte arrives, because looking for a build and
-    /// opening a connection take a moment, and a bar frozen at zero during it
+    /// Show it, pulsing until the first byte arrives: a bar frozen at zero
     /// reads as a download that failed to start.
     pub fn start(&self) {
         self.root.set_visible(true);
         self.status.set_label("Starting…");
         self.status.remove_css_class("error");
+        self.transfer.take();
         if self.pulse.borrow().is_none() {
             let id = glib::timeout_add_local(std::time::Duration::from_millis(80), {
                 let bar = self.bar.clone();
@@ -146,15 +109,13 @@ impl Meter {
                 // somebody who wants their game.
                 self.status.set_label("Looking for the latest build…");
             }
-            Step::Fetching { done, total, .. } => {
-                if self.transfer_began.borrow().is_none() {
-                    *self.transfer_began.borrow_mut() = Some(Instant::now());
+            Step::Fetching { file, done, total } => {
+                // `done` counts one file, and one job can fetch several.
+                let mut transfer = self.transfer.borrow_mut();
+                if transfer.as_ref().is_none_or(|(name, _)| name != file) {
+                    *transfer = Some((file.clone(), Instant::now()));
                 }
-                let elapsed = self
-                    .transfer_began
-                    .borrow()
-                    .map(|t| t.elapsed().as_secs_f64())
-                    .unwrap_or_default();
+                let elapsed = transfer.as_ref().map(|(_, began)| began.elapsed().as_secs_f64()).unwrap_or_default();
 
                 match total {
                     Some(total) if *total > 0 => {
@@ -170,10 +131,9 @@ impl Meter {
                             bytes(*total),
                             bytes(left)
                         );
-                        // Only once there is a sample worth dividing by. Three
-                        // seconds of a transfer that has not reached its steady
-                        // rate produces an estimate off by an order of
-                        // magnitude, and a wrong number here is worse than none.
+                        // Only with a few seconds of sample: an early estimate
+                        // can be off by an order of magnitude, which is worse
+                        // than none.
                         if elapsed > 3.0 && *done > 0 {
                             let rate = *done as f64 / elapsed;
                             if rate > 1024.0 {
@@ -194,26 +154,28 @@ impl Meter {
             Step::Verifying { .. } => {
                 self.stop_pulsing();
                 self.bar.set_fraction(1.0);
-                // The file name is not shown. "Checking split_config.x86_64.apk
-                // is signed by Roblox" was on screen for one measured run, and
-                // it is Cordial's vocabulary rather than anybody else's.
+                // The file name is not shown: `split_config.x86_64.apk` is Cordial's vocabulary
+                // rather than anybody else's.
                 self.status.set_label("Checking it was signed by Roblox…");
             }
         }
     }
 
     pub fn finish(&self, version: &str) {
-        self.stop_pulsing();
-        self.bar.set_fraction(1.0);
-        self.status.set_label(&format!("Installed Roblox {version}"));
+        self.finish_with(&format!("Installed Roblox {version}"));
     }
 
-    /// Stopped by the user. Not a failure, and deliberately not styled as one.
-    ///
-    /// The bar goes back to empty rather than staying where it got to, because
-    /// a part-full bar next to an idle button reads as a download still in
-    /// progress -- and nothing was kept: a cancelled fetch removes what it
-    /// wrote, exactly as a failed one does.
+    /// Done, with a line of the caller's own, for a job that is not a Roblox
+    /// build such as a runtime update.
+    pub fn finish_with(&self, text: &str) {
+        self.stop_pulsing();
+        self.bar.set_fraction(1.0);
+        self.status.set_label(text);
+    }
+
+    /// Stopped by the user, so not styled as a failure. The bar is emptied,
+    /// since a part-full one reads as still downloading, and a cancelled fetch
+    /// removes what it wrote.
     pub fn stopped(&self) {
         self.stop_pulsing();
         self.bar.set_fraction(0.0);
@@ -221,17 +183,22 @@ impl Meter {
         self.status.set_label("Download stopped.");
     }
 
-    /// A failure, said in full and left on screen.
+    /// A failure, said in full and left on screen. Logged here, not by each
+    /// caller: most of them did not, and the reason was gone with the window.
     pub fn failed(&self, why: &str) {
+        tracing::warn!(target: "update", "install failed: {}", loggable(why));
         self.stop_pulsing();
         self.bar.set_fraction(0.0);
         self.status.set_label(why);
         self.status.add_css_class("error");
     }
+}
 
-    pub fn elapsed_secs(&self) -> u64 {
-        self.started.elapsed().as_secs()
-    }
+/// An on-screen error as one log line: its first paragraph, since what follows a
+/// blank line is advice. All of that paragraph, because "no source had a Roblox
+/// build." puts each source's reason on a line of its own.
+pub fn loggable(text: &str) -> String {
+    text.split("\n\n").next().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Marks a header-button bar that has no denominator yet, so its tick callback
@@ -239,19 +206,11 @@ impl Meter {
 /// there is: it lives as the button's child and goes when the icon comes back.
 const PULSING: &str = "cordial-pulsing";
 
-/// The header bar's update button, while a download runs.
+/// The header bar's update button becomes the bar while a download runs,
+/// because the meter's window may be closed or never opened.
 ///
-/// **The button becomes the bar.** The meter above only exists inside the
-/// Roblox Build window, and that window can be closed part-way through a 229 MB
-/// fetch -- or never opened at all, when automatic updates download in the
-/// background -- which left nothing on screen saying a download was happening.
-/// The button is the one control that is always there and already means "the
-/// Roblox build".
-///
-/// Stateless on purpose: the bar is the button's child, so whoever finishes the
-/// download puts the icon back with `set_icon_name`, GTK replaces the child, and
-/// the pulse callback goes with the widget it was attached to. There is no
-/// second piece of state to forget to clear.
+/// Stateless on purpose: the bar is the button's child, so `set_icon_name`
+/// restores the icon, drops the child and ends its pulse callback.
 pub fn show_on_button(button: &gtk::Button, step: Option<&Step>) {
     let bar = match button.child().and_downcast::<gtk::ProgressBar>() {
         Some(bar) => bar,
@@ -313,15 +272,94 @@ fn button_tooltip(done: u64, total: Option<u64>) -> String {
     }
 }
 
+/// The meter in a row of its own, hidden until a download starts. The
+/// `ListBoxRow` is hidden with the box, or an empty sliver row reads as a
+/// double separator.
+pub struct MeterRow {
+    pub meter: Rc<Meter>,
+    pub row: gtk::ListBoxRow,
+}
+
+impl MeterRow {
+    pub fn new() -> Self {
+        let meter = Meter::new();
+        meter.widget().set_margin_top(12);
+        meter.widget().set_margin_bottom(12);
+        let row = gtk::ListBoxRow::builder().activatable(false).selectable(false).child(meter.widget()).build();
+        row.set_visible(false);
+        MeterRow { meter, row }
+    }
+}
+
+/// The button on a download row: the download arrow, or Stop while this row's
+/// download runs. `others_busy` greys it out, because downloads share the
+/// store's staging directory and a second is refused by its lock anyway.
+pub fn download_button(tooltip: &str, running: Option<Arc<provider::Cancel>>, others_busy: bool) -> gtk::Button {
+    let (icon, tip) = match running {
+        Some(_) => ("process-stop-symbolic", "Stop the download"),
+        None => ("folder-download-symbolic", tooltip),
+    };
+    let button = gtk::Button::from_icon_name(icon);
+    button.set_valign(gtk::Align::Center);
+    button.add_css_class("flat");
+    button.set_tooltip_text(Some(tip));
+    match running {
+        Some(cancel) => {
+            button.connect_clicked(move |b| {
+                cancel.stop();
+                b.set_sensitive(false);
+            });
+        }
+        None => button.set_sensitive(!others_busy),
+    }
+    button
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The speed is this transfer's own: neither an earlier download in the same
+    /// meter nor an earlier file of the same job counts towards it.
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn each_transfer_is_timed_from_its_own_first_byte() {
+        gtk::init().unwrap();
+        let meter = Meter::new();
+        let fetch = |file: &str| {
+            meter.step(&Step::Fetching { file: file.into(), done: 50_000_000, total: Some(100_000_000) });
+            meter.status.label().contains("MB/s")
+        };
+        let a_minute_passes = || {
+            let mut transfer = meter.transfer.borrow_mut();
+            let (_, began) = transfer.as_mut().unwrap();
+            *began -= std::time::Duration::from_secs(60);
+        };
+
+        meter.start();
+        assert!(!fetch("a.apk"), "no estimate from the first moment");
+        a_minute_passes();
+        assert!(fetch("a.apk"));
+        assert!(!fetch("b.apk"), "the next file of the same job");
+        a_minute_passes();
+        meter.finish("1");
+        meter.start();
+        assert!(!fetch("b.apk"), "the same file downloaded again");
+        meter.stop_pulsing();
+    }
 
     #[test]
     fn the_button_gives_a_percentage_only_against_a_declared_length() {
         assert_eq!(button_tooltip(114_500_000, Some(229_000_000)), "Downloading Roblox: 50% of 229 MB");
         assert_eq!(button_tooltip(12_000_000, None), "Downloading Roblox: 12 MB so far");
         assert_eq!(button_tooltip(12_000_000, Some(0)), "Downloading Roblox: 12 MB so far");
+    }
+
+    #[test]
+    fn a_failure_is_logged_on_one_line_with_its_reasons_and_without_the_advice() {
+        let shown = "no source had a Roblox build.\n  mirror: HTTP 503\n  sober: not installed\n\nTry again later.";
+        assert_eq!(loggable(shown), "no source had a Roblox build. mirror: HTTP 503 sober: not installed");
+        assert_eq!(loggable(""), "");
     }
 
     #[test]

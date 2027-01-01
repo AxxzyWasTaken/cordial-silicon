@@ -1,43 +1,30 @@
-//! The window's picture while the engine renders to OpenXR: the left eye,
-//! copied into the engine's own window swapchain and presented.
+//! The window's picture while the engine renders to OpenXR: the left eye, copied
+//! into the engine's own window swapchain and presented. An XR engine never
+//! calls `vkQueuePresentKHR`, so without this the window looks frozen.
 //!
-//! An XR engine never calls `vkQueuePresentKHR`. The Quest build creates a
-//! swapchain on the window surface (1280x721 in every run so far) and then
-//! draws only into the runtime's images, so the Wayland subsurface kept
-//! whatever it last showed and the window read as frozen. Nothing was wrong
-//! with the engine; nobody was presenting.
+//! It runs at `xrReleaseSwapchainImage` of the left-eye swapchain, on the
+//! releasing thread, before the call is forwarded. The image is complete there,
+//! still the engine's and in `COLOR_ATTACHMENT_OPTIMAL`, and the session queue
+//! is safe to submit on: OpenXR makes the application synchronise that queue
+//! across this call (OpenXR 1.1 §12.25.3). A second thread or queue would need a
+//! lock the engine does not know to take.
 //!
-//! **Where it runs, and why there.** At `xrReleaseSwapchainImage` of the
-//! left-eye swapchain, on the thread releasing it, before the call is
-//! forwarded -- the same point `cordial_screenshot` reads the eye at
-//! (`guest_xr::release`). The image is complete there and still the engine's,
-//! in `COLOR_ATTACHMENT_OPTIMAL`. It is also the one moment the session's
-//! queue is free to use without a lock: OpenXR makes the *application*
-//! externally synchronise that queue across `xrBeginFrame`, `xrEndFrame`,
-//! `xrAcquireSwapchainImage` and `xrReleaseSwapchainImage`, because the
-//! runtime may submit on it inside them (OpenXR 1.1 §12.25.3). So while this
-//! thread is inside the release, no other engine thread may be touching the
-//! queue, and a submit here is serialised with the engine's by the engine's own
-//! contract. A second thread or a second queue would need a lock the engine
-//! does not know to take.
+//! **It must never slow the XR loop, so it never waits on the GPU.** Waiting on
+//! an acquire semaphore would put the presentation engine's wait on the XR queue
+//! and a slow compositor would stall the headset. Instead the next window image
+//! is acquired a frame ahead with a fence, and a frame is skipped unless that
+//! fence has signalled and the image's last blit is done. The one wait is in
+//! [`forget_swapchain`], before a swapchain is destroyed.
 //!
-//! **It must never slow the XR loop, so it never waits on the GPU.** The
-//! obvious shape -- acquire with a semaphore, submit waiting on it -- would put
-//! a wait for the presentation engine *on the XR queue*, ahead of the
-//! runtime's own work on it, and a slow compositor would stall the headset.
-//! Instead the next window image is acquired one frame ahead with a *fence*,
-//! and a frame is mirrored only when that fence has already signalled and the
-//! image's previous blit has already completed; otherwise the frame is
-//! skipped. The submit waits on nothing. Everything is created once and kept,
-//! unlike the capture, because this runs up to once a frame.
-//!
-//! `CORDIAL_NO_XR_MIRROR=1` turns it off, and with it the two usage bits it
-//! adds to the swapchains it reads and writes (`guest_xr` and `vulkan.rs`), so
-//! the control is the build without it.
+//! `CORDIAL_NO_XR_MIRROR=1` turns it off, along with the two usage bits it adds
+//! to the swapchains (`guest::xr` and `vulkan.rs`).
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::ffi_util::fn_from_address;
 
 const VK_SUCCESS: i32 = 0;
 const VK_SUBOPTIMAL_KHR: i32 = 1_000_001_003;
@@ -82,10 +69,10 @@ const FEATURE_FILTER_LINEAR: u32 = 0x1000;
 /// `VK_IMAGE_USAGE_TRANSFER_DST_BIT`, which `vulkan.rs` adds to the window
 /// swapchain in an XR session so the blit may write it.
 pub const USAGE_TRANSFER_DST: u32 = 0x2;
-/// `XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT`, which `guest_xr` adds to the
-/// engine's colour swapchains so the blit may read them. Monado creates its
-/// images with exactly the usage asked for (`vk_compositor_flags.c`), and the
-/// engine asks for `COLOR_ATTACHMENT | SAMPLED` (0x21).
+/// `XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT`, which `guest::xr` adds to the engine's
+/// colour swapchains so the blit may read them. Monado creates images with
+/// exactly the usage asked for, and the engine asks for only
+/// `COLOR_ATTACHMENT | SAMPLED` (0x21).
 pub const XR_USAGE_TRANSFER_SRC: u64 = 0x8;
 
 // Laid out by hand, as in `capture.rs`, to the specification's C layout.
@@ -199,6 +186,7 @@ struct Fns {
     create_semaphore: extern "C" fn(u64, *const SimpleCreateInfo, *const c_void, *mut u64) -> i32,
     get_fence_status: extern "C" fn(u64, u64) -> i32,
     reset_fences: extern "C" fn(u64, u32, *const u64) -> i32,
+    wait_for_fences: extern "C" fn(u64, u32, *const u64, u32, u64) -> i32,
     create_command_pool: extern "C" fn(u64, *const PoolCreateInfo, *const c_void, *mut u64) -> i32,
     allocate_command_buffers: extern "C" fn(u64, *const CmdAllocInfo, *mut u64) -> i32,
     reset_command_buffer: extern "C" fn(u64, u32) -> i32,
@@ -212,43 +200,46 @@ struct Fns {
     queue_present: extern "C" fn(u64, *const Present) -> i32,
 }
 
-macro_rules! load {
-    ($get:expr, $dev:expr, $name:literal) => {{
-        let p = $get($dev, concat!($name, "\0").as_ptr() as *const c_char);
-        if p.is_null() {
-            return Err(concat!("the driver has no ", $name).to_string());
-        }
-        // SAFETY: the loader returned a function for exactly this name, whose
-        // signature is the one the Vulkan specification gives it.
-        unsafe { std::mem::transmute::<*mut c_void, _>(p) }
-    }};
+/// One device-level entry point from the driver.
+///
+/// # Safety
+/// `F` must be the signature the Vulkan specification gives `name`.
+unsafe fn load<F: Copy>(gdpa: Gdpa, device: u64, name: &CStr) -> Result<F, String> {
+    // SAFETY: the loader answers with a function for exactly this name, and
+    // its type is the caller's contract.
+    unsafe { fn_from_address(gdpa(device, name.as_ptr())) }
+        .ok_or_else(|| format!("the driver has no {}", name.to_string_lossy()))
 }
 
 impl Fns {
     fn load(gdpa: Gdpa, d: u64) -> Result<Fns, String> {
-        Ok(Fns {
-            get_device_queue: load!(gdpa, d, "vkGetDeviceQueue"),
-            get_swapchain_images: load!(gdpa, d, "vkGetSwapchainImagesKHR"),
-            acquire_next_image: load!(gdpa, d, "vkAcquireNextImageKHR"),
-            create_fence: load!(gdpa, d, "vkCreateFence"),
-            create_semaphore: load!(gdpa, d, "vkCreateSemaphore"),
-            get_fence_status: load!(gdpa, d, "vkGetFenceStatus"),
-            reset_fences: load!(gdpa, d, "vkResetFences"),
-            create_command_pool: load!(gdpa, d, "vkCreateCommandPool"),
-            allocate_command_buffers: load!(gdpa, d, "vkAllocateCommandBuffers"),
-            reset_command_buffer: load!(gdpa, d, "vkResetCommandBuffer"),
-            begin_command_buffer: load!(gdpa, d, "vkBeginCommandBuffer"),
-            end_command_buffer: load!(gdpa, d, "vkEndCommandBuffer"),
-            cmd_pipeline_barrier: load!(gdpa, d, "vkCmdPipelineBarrier"),
-            cmd_clear_color_image: load!(gdpa, d, "vkCmdClearColorImage"),
-            cmd_blit_image: load!(gdpa, d, "vkCmdBlitImage"),
-            queue_submit: load!(gdpa, d, "vkQueueSubmit"),
-            // The host's own, not `vulkan.rs`'s counting wrapper: these are
-            // Cordial's presents, not the engine's, and counting them there
-            // would make `cordial_info`'s present count -- the wedge test --
-            // read as though the engine were presenting.
-            queue_present: load!(gdpa, d, "vkQueuePresentKHR"),
-        })
+        // SAFETY: each field of `Fns` is declared with the signature the
+        // specification gives the command it is loaded from.
+        unsafe {
+            Ok(Fns {
+                get_device_queue: load(gdpa, d, c"vkGetDeviceQueue")?,
+                get_swapchain_images: load(gdpa, d, c"vkGetSwapchainImagesKHR")?,
+                acquire_next_image: load(gdpa, d, c"vkAcquireNextImageKHR")?,
+                create_fence: load(gdpa, d, c"vkCreateFence")?,
+                create_semaphore: load(gdpa, d, c"vkCreateSemaphore")?,
+                get_fence_status: load(gdpa, d, c"vkGetFenceStatus")?,
+                reset_fences: load(gdpa, d, c"vkResetFences")?,
+                wait_for_fences: load(gdpa, d, c"vkWaitForFences")?,
+                create_command_pool: load(gdpa, d, c"vkCreateCommandPool")?,
+                allocate_command_buffers: load(gdpa, d, c"vkAllocateCommandBuffers")?,
+                reset_command_buffer: load(gdpa, d, c"vkResetCommandBuffer")?,
+                begin_command_buffer: load(gdpa, d, c"vkBeginCommandBuffer")?,
+                end_command_buffer: load(gdpa, d, c"vkEndCommandBuffer")?,
+                cmd_pipeline_barrier: load(gdpa, d, c"vkCmdPipelineBarrier")?,
+                cmd_clear_color_image: load(gdpa, d, c"vkCmdClearColorImage")?,
+                cmd_blit_image: load(gdpa, d, c"vkCmdBlitImage")?,
+                queue_submit: load(gdpa, d, c"vkQueueSubmit")?,
+                // The host's own, not `vulkan.rs`'s counting wrapper, or these
+                // would be counted as the engine presenting and hide a wedge
+                // from `cordial_info`.
+                queue_present: load(gdpa, d, c"vkQueuePresentKHR")?,
+            })
+        }
     }
 }
 
@@ -265,10 +256,9 @@ struct Window {
     usage: u32,
 }
 
-/// One window image's own objects. Per image rather than per frame in flight
-/// because a present's wait semaphore may be reused only once the image it
-/// presented has come back, and "the image came back" is what the acquire
-/// fence says.
+/// One window image's own objects. Per image, because a present's wait semaphore
+/// may be reused only once that image has come back, which the acquire fence
+/// says.
 struct Slot {
     cb: u64,
     done: u64,
@@ -277,6 +267,7 @@ struct Slot {
 
 struct Live {
     fns: Fns,
+    device: u64,
     swapchain: u64,
     queue: u64,
     images: Vec<u64>,
@@ -287,25 +278,25 @@ struct Live {
     filter: u32,
 }
 
+type Size = (u32, u32);
+
 #[derive(Default)]
 struct State {
     window: Option<Window>,
-    /// A canvas size differing from the swapchain's, and since when; see
-    /// [`resize_due`].
-    pending: Option<((u32, u32), std::time::Instant)>,
-    last_resize: Option<std::time::Instant>,
+    /// The swapchain's size, the other size the canvas has, and since when; see
+    /// [`settled`].
+    stale: Option<(Size, Size, Instant)>,
     live: Option<Live>,
+    /// Replaced, but its swapchain is not destroyed yet and may still be blitted to.
+    retired: Vec<Live>,
     /// Why the mirror stopped, said once. A window swapchain that cannot be
     /// written is a setup fact, not a per-frame event.
     dead: Option<String>,
 }
 
-// SAFETY: plain handles and function pointers, only touched under `STATE`.
-unsafe impl Send for State {}
-
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-/// Set by `guest_xr` once `xrCreateSession` succeeds: the window swapchain
+/// Set by `guest::xr` once `xrCreateSession` succeeds: the window swapchain
 /// created after it belongs to an engine that will never present to it.
 pub static SESSION: AtomicBool = AtomicBool::new(false);
 
@@ -317,7 +308,7 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| {
         let off = std::env::var_os("CORDIAL_NO_XR_MIRROR").is_some_and(|v| !v.is_empty() && v != "0");
         if off {
-            eprintln!("[android] xr mirror: off (CORDIAL_NO_XR_MIRROR)");
+            tracing::info!(target: "xr", "xr mirror: off (CORDIAL_NO_XR_MIRROR)");
         }
         !off
     })
@@ -329,32 +320,51 @@ pub fn info() -> String {
 }
 
 /// From `vkCreateSwapchainKHR`, after it succeeds.
-pub fn note_window_swapchain(device: u64, surface: u64, swapchain: u64, width: u32, height: u32, format: u32, usage: u32) {
+pub fn note_window_swapchain(
+    device: u64,
+    surface: u64,
+    swapchain: u64,
+    width: u32,
+    height: u32,
+    format: u32,
+    usage: u32,
+) {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.get_or_insert_with(State::default);
     s.window = Some(Window { device, surface, swapchain, width, height, format, usage });
-    // A new swapchain means new images; the old slots' semaphores and command
-    // buffers are left rather than destroyed, because nothing here can tell
-    // whether the old swapchain's last present has finished waiting on them.
-    // A handful of handles per window resize.
-    s.live = None;
+    // The old slots' semaphores and command buffers are leaked, a handful per
+    // resize, because nothing says the old swapchain's last present has finished
+    // waiting on them.
+    s.retired.extend(s.live.take());
     s.dead = None;
 }
 
 /// From `vkDestroySwapchainKHR`, before it is forwarded: taking the lock is
 /// what stops a mirror frame on the XR thread using a swapchain another thread
-/// is destroying.
+/// is destroying. The GPU has to be done with it too, and only the mirror knows
+/// of its blits, so they are waited for here.
 pub fn forget_swapchain(swapchain: u64) {
+    const LONGEST: Duration = Duration::from_secs(1);
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = g.as_mut() {
-        if s.window.is_some_and(|w| w.swapchain == swapchain) {
-            s.window = None;
-            s.live = None;
-        }
+    let Some(s) = g.as_mut() else { return };
+    if s.window.is_some_and(|w| w.swapchain == swapchain) {
+        s.window = None;
+        s.retired.extend(s.live.take());
     }
+    s.retired.retain(|l| {
+        if l.swapchain != swapchain {
+            return true;
+        }
+        let blits: Vec<u64> = l.slots.iter().map(|slot| slot.submitted).collect();
+        let rc = (l.fns.wait_for_fences)(l.device, blits.len() as u32, blits.as_ptr(), 1, LONGEST.as_nanos() as u64);
+        if rc != VK_SUCCESS {
+            tracing::warn!(target: "xr", "xr mirror: waiting for the last blits returned {rc}");
+        }
+        false
+    });
 }
 
-/// The left eye, as `guest_xr::release` found it.
+/// The left eye, as `guest::xr::release` found it.
 pub struct Eye {
     pub physical_device: u64,
     pub queue_family: u32,
@@ -384,8 +394,10 @@ pub fn frame(eye: &Eye) {
         // frame is the cost of a resize.
         drop(g);
         match super::vulkan::recreate_mirror_swapchain(w.device, w.swapchain, width, height) {
-            Ok(_) => eprintln!("[android] xr mirror: window swapchain {}x{} -> {width}x{height}", w.width, w.height),
-            Err(e) => eprintln!("[android] xr mirror: could not follow the window to {width}x{height}: {e}"),
+            Ok(_) => {
+                tracing::debug!(target: "xr", "xr mirror: window swapchain {}x{} -> {width}x{height}", w.width, w.height)
+            }
+            Err(e) => tracing::warn!(target: "xr", "xr mirror: could not follow the window to {width}x{height}: {e}"),
         }
         return;
     }
@@ -393,12 +405,14 @@ pub fn frame(eye: &Eye) {
         match setup(&w, eye) {
             Ok(l) => {
                 let deg = |f: [f32; 4]| f.map(|a| (a.to_degrees() * 10.0).round() / 10.0);
-                eprintln!(
-                    "[android] xr mirror: left eye field of view (left, right, up, down, degrees): {:?}",
+                tracing::debug!(
+                    target: "xr",
+                    "xr mirror: left eye field of view (left, right, up, down, degrees): {:?}",
                     deg(eye.fov)
                 );
-                eprintln!(
-                    "[android] xr mirror: left eye {}x{} (VkFormat {}) into the window swapchain {}x{} \
+                tracing::info!(
+                    target: "xr",
+                    "xr mirror: left eye {}x{} (VkFormat {}) into the window swapchain {}x{} \
                      (VkFormat {}, {} images), {} filter",
                     eye.rect.2, eye.rect.3, eye.format, w.width, w.height, w.format, l.images.len(),
                     if l.filter == FILTER_LINEAR { "linear" } else { "nearest" }
@@ -406,7 +420,7 @@ pub fn frame(eye: &Eye) {
                 s.live = Some(l);
             }
             Err(e) => {
-                eprintln!("[android] xr mirror: off: {e}");
+                tracing::warn!(target: "xr", "xr mirror: off: {e}");
                 s.dead = Some(e);
                 return;
             }
@@ -420,24 +434,26 @@ pub fn frame(eye: &Eye) {
         Ok(false) => {
             SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
-        // Going fullscreen left the window swapchain out of date at a size the
-        // canvas then kept, so no resize followed and a mirror that stopped
-        // here stayed frozen while the headset carried on. The surface is
-        // fine; the swapchain wants rebuilding at the size it already has.
+        // Going fullscreen can leave the swapchain out of date at a size the
+        // canvas keeps, so no resize follows: rebuild it at the size it has.
         Err(e) if e == OUT_OF_DATE => {
-            s.live = None;
+            s.retired.extend(s.live.take());
             drop(g);
-            let size = super::wayland::current().map(|c| c.geometry()).map_or((w.width, w.height), |c| {
-                (c.0.max(1) as u32, c.1.max(1) as u32)
-            });
+            let size = super::wayland::current()
+                .map(|c| c.geometry())
+                .map_or((w.width, w.height), |c| (c.0.max(1) as u32, c.1.max(1) as u32));
             match super::vulkan::recreate_mirror_swapchain(w.device, w.swapchain, size.0, size.1) {
-                Ok(_) => eprintln!("[android] xr mirror: window swapchain out of date, rebuilt at {}x{}", size.0, size.1),
-                Err(e) => eprintln!("[android] xr mirror: window swapchain out of date, and rebuilding it failed: {e}"),
+                Ok(_) => {
+                    tracing::debug!(target: "xr", "xr mirror: window swapchain out of date, rebuilt at {}x{}", size.0, size.1)
+                }
+                Err(e) => {
+                    tracing::warn!(target: "xr", "xr mirror: window swapchain out of date, and rebuilding it failed: {e}")
+                }
             }
         }
         Err(e) => {
-            eprintln!("[android] xr mirror: stopped: {e}");
-            s.live = None;
+            tracing::warn!(target: "xr", "xr mirror: stopped: {e}");
+            s.retired.extend(s.live.take());
             s.dead = Some(e);
         }
     }
@@ -445,38 +461,33 @@ pub fn frame(eye: &Eye) {
 
 const OUT_OF_DATE: &str = "the window swapchain is out of date";
 
-/// The canvas size to recreate the window swapchain at, when it is due.
-///
-/// A fallback, not the main path: the engine itself rebuilds its window
-/// swapchain on most resizes, from the surface extent `vulkan.rs` reports,
-/// and the log of a dragged resize showed it doing so at every step but one.
-/// So the mirror waits [`SETTLE`] for a size to hold, or [`MAX_LAG`] since its
-/// own last rebuild, before doing it itself; acting sooner would race the
-/// engine to the same swapchain.
-fn resize_due(s: &mut State, w: &Window) -> Option<(u32, u32)> {
-    const SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
-    const MAX_LAG: std::time::Duration = std::time::Duration::from_millis(500);
+/// The canvas size to recreate the window swapchain at, when due. A fallback:
+/// the engine rebuilds its own swapchain on most resizes, so this acts only
+/// once the canvas has kept another size for a while, to avoid racing it.
+fn resize_due(s: &mut State, w: &Window) -> Option<Size> {
     let canvas = super::wayland::current().map(|c| c.geometry())?;
     let size = (canvas.0.max(1) as u32, canvas.1.max(1) as u32);
-    if size == (w.width, w.height) {
-        s.pending = None;
-        return None;
+    settled(&mut s.stale, (w.width, w.height), size, Instant::now()).then_some(size)
+}
+
+/// Whether the canvas has kept `size`, which is not the size `made`, for `LAG`.
+/// Timed from the last change: each rebuild leaks a few objects, so a window
+/// being dragged is not worth one every `LAG`.
+fn settled(stale: &mut Option<(Size, Size, Instant)>, made: Size, size: Size, now: Instant) -> bool {
+    const LAG: Duration = Duration::from_millis(500);
+    if size == made {
+        *stale = None;
+        return false;
     }
-    let now = std::time::Instant::now();
-    let since = match s.pending {
-        Some((p, t)) if p == size => t,
-        _ => {
-            s.pending = Some((size, now));
-            now
-        }
+    let since = match *stale {
+        Some((m, c, t)) if (m, c) == (made, size) => t,
+        _ => stale.insert((made, size, now)).2,
     };
-    let lagging = s.last_resize.is_none_or(|t| now.duration_since(t) >= MAX_LAG);
-    if now.duration_since(since) >= SETTLE || lagging && s.pending.is_some_and(|(_, t)| t != now) {
-        s.pending = None;
-        s.last_resize = Some(now);
-        return Some(size);
+    let due = now.duration_since(since) >= LAG;
+    if due {
+        *stale = None;
     }
-    None
+    due
 }
 
 fn setup(w: &Window, eye: &Eye) -> Result<Live, String> {
@@ -487,17 +498,19 @@ fn setup(w: &Window, eye: &Eye) -> Result<Live, String> {
     let f = Fns::load(gdpa, w.device)?;
     let phys = eye.physical_device;
 
+    // SAFETY: the annotation is this command's signature in the specification.
     let supported: extern "C" fn(u64, u32, u64, *mut u32) -> i32 =
         super::vulkan::instance_fn(c"vkGetPhysicalDeviceSurfaceSupportKHR")
-            .map(|p| unsafe { std::mem::transmute::<*mut c_void, _>(p) })
+            .and_then(|p| unsafe { fn_from_address(p) })
             .ok_or("no vkGetPhysicalDeviceSurfaceSupportKHR")?;
     let mut ok = 0u32;
     if supported(phys, eye.queue_family, w.surface, &mut ok) != VK_SUCCESS || ok == 0 {
         return Err(format!("queue family {} cannot present to the window surface", eye.queue_family));
     }
+    // SAFETY: as above.
     let props: extern "C" fn(u64, i32, *mut [u32; 3]) =
         super::vulkan::instance_fn(c"vkGetPhysicalDeviceFormatProperties")
-            .map(|p| unsafe { std::mem::transmute::<*mut c_void, _>(p) })
+            .and_then(|p| unsafe { fn_from_address(p) })
             .ok_or("no vkGetPhysicalDeviceFormatProperties")?;
     let mut src = [0u32; 3];
     let mut dst = [0u32; 3];
@@ -552,7 +565,17 @@ fn setup(w: &Window, eye: &Eye) -> Result<Live, String> {
     if (f.create_fence)(w.device, &unsignalled, std::ptr::null(), &mut acquire_fence) != VK_SUCCESS {
         return Err("vkCreateFence failed".into());
     }
-    Ok(Live { fns: f, swapchain: w.swapchain, queue, images, slots, acquire_fence, ahead: None, filter })
+    Ok(Live {
+        fns: f,
+        device: w.device,
+        swapchain: w.swapchain,
+        queue,
+        images,
+        slots,
+        acquire_fence,
+        ahead: None,
+        filter,
+    })
 }
 
 /// Ask for the next window image without waiting; the fence says when it is
@@ -594,7 +617,12 @@ fn mirror(l: &mut Live, w: &Window, eye: &Eye) -> Result<bool, String> {
     let (cb, target) = (slot.cb, l.images[index as usize]);
 
     (f.reset_command_buffer)(cb, 0);
-    let begin = CmdBeginInfo { s_type: ST_COMMAND_BUFFER_BEGIN_INFO, next: std::ptr::null(), flags: CMD_ONE_TIME, inheritance: std::ptr::null() };
+    let begin = CmdBeginInfo {
+        s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
+        next: std::ptr::null(),
+        flags: CMD_ONE_TIME,
+        inheritance: std::ptr::null(),
+    };
     (f.begin_command_buffer)(cb, &begin);
 
     let whole = Range { aspect: ASPECT_COLOR, base_mip: 0, mips: 1, base_layer: 0, layers: 1 };
@@ -612,18 +640,44 @@ fn mirror(l: &mut Live, w: &Window, eye: &Eye) -> Result<bool, String> {
         range,
     };
     let barrier = |src_stage, dst_stage, b: &[Barrier]| {
-        (f.cmd_pipeline_barrier)(cb, src_stage, dst_stage, 0, 0, std::ptr::null(), 0, std::ptr::null(), b.len() as u32, b.as_ptr());
+        (f.cmd_pipeline_barrier)(
+            cb,
+            src_stage,
+            dst_stage,
+            0,
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            b.len() as u32,
+            b.as_ptr(),
+        );
     };
     // Into transfer layouts. The eyes' last writer is the engine's colour
     // output, submitted before this release; the window image's old contents
     // are not wanted.
-    barrier(STAGE_ALL_COMMANDS | STAGE_TOP, STAGE_TRANSFER, &[
-        bar(eye.image, eye_range, ACCESS_COLOR_ATTACHMENT_WRITE, ACCESS_TRANSFER_READ, LAYOUT_COLOR_ATTACHMENT, LAYOUT_TRANSFER_SRC),
-        bar(target, whole, 0, ACCESS_TRANSFER_WRITE, LAYOUT_UNDEFINED, LAYOUT_TRANSFER_DST),
-    ]);
+    barrier(
+        STAGE_ALL_COMMANDS | STAGE_TOP,
+        STAGE_TRANSFER,
+        &[
+            bar(
+                eye.image,
+                eye_range,
+                ACCESS_COLOR_ATTACHMENT_WRITE,
+                ACCESS_TRANSFER_READ,
+                LAYOUT_COLOR_ATTACHMENT,
+                LAYOUT_TRANSFER_SRC,
+            ),
+            bar(target, whole, 0, ACCESS_TRANSFER_WRITE, LAYOUT_UNDEFINED, LAYOUT_TRANSFER_DST),
+        ],
+    );
     // Black bars, then the eye fitted to the window.
     (f.cmd_clear_color_image)(cb, target, LAYOUT_TRANSFER_DST, &[0.0, 0.0, 0.0, 1.0], 1, &whole);
-    barrier(STAGE_TRANSFER, STAGE_TRANSFER, &[bar(target, whole, ACCESS_TRANSFER_WRITE, ACCESS_TRANSFER_WRITE, LAYOUT_TRANSFER_DST, LAYOUT_TRANSFER_DST)]);
+    barrier(
+        STAGE_TRANSFER,
+        STAGE_TRANSFER,
+        &[bar(target, whole, ACCESS_TRANSFER_WRITE, ACCESS_TRANSFER_WRITE, LAYOUT_TRANSFER_DST, LAYOUT_TRANSFER_DST)],
+    );
     let left = View { layer: eye.layer, rect: eye.rect, fov: eye.fov };
     for (layer, src, dst) in compose(left, w.width, w.height) {
         let blit = Blit {
@@ -636,10 +690,21 @@ fn mirror(l: &mut Live, w: &Window, eye: &Eye) -> Result<bool, String> {
     }
     // Back to where the runtime expects the eye to be, and the window image
     // to where a present expects it.
-    barrier(STAGE_TRANSFER, STAGE_ALL_COMMANDS | STAGE_BOTTOM, &[
-        bar(eye.image, eye_range, ACCESS_TRANSFER_READ, ACCESS_COLOR_ATTACHMENT_READ | ACCESS_COLOR_ATTACHMENT_WRITE, LAYOUT_TRANSFER_SRC, LAYOUT_COLOR_ATTACHMENT),
-        bar(target, whole, ACCESS_TRANSFER_WRITE, 0, LAYOUT_TRANSFER_DST, LAYOUT_PRESENT_SRC),
-    ]);
+    barrier(
+        STAGE_TRANSFER,
+        STAGE_ALL_COMMANDS | STAGE_BOTTOM,
+        &[
+            bar(
+                eye.image,
+                eye_range,
+                ACCESS_TRANSFER_READ,
+                ACCESS_COLOR_ATTACHMENT_READ | ACCESS_COLOR_ATTACHMENT_WRITE,
+                LAYOUT_TRANSFER_SRC,
+                LAYOUT_COLOR_ATTACHMENT,
+            ),
+            bar(target, whole, ACCESS_TRANSFER_WRITE, 0, LAYOUT_TRANSFER_DST, LAYOUT_PRESENT_SRC),
+        ],
+    );
     (f.end_command_buffer)(cb);
 
     let submit = Submit {
@@ -667,7 +732,7 @@ fn mirror(l: &mut Live, w: &Window, eye: &Eye) -> Result<bool, String> {
         indices: &index,
         results: std::ptr::null_mut(),
     };
-    let rc = (f.queue_present)(l.queue, &present);
+    let rc = super::wayland::present_canvas(|| (f.queue_present)(l.queue, &present));
     if rc == VK_ERROR_OUT_OF_DATE_KHR {
         return Err(OUT_OF_DATE.into());
     }
@@ -687,16 +752,14 @@ struct View {
     fov: [f32; 4],
 }
 
+/// Four coordinates of a source or destination rectangle.
+type Quad = (i32, i32, i32, i32);
+
 /// The blit that fits the left eye into a `dw`x`dh` window with black bars:
-/// (layer, source corners, destination corners).
-///
-/// Fitted in tangent space, where a projection is linear, so a lopsided field
-/// of view keeps its true shape and straight ahead stays where the eye has
-/// it. Never cropped: a crop to the window's aspect read as zoomed in. A
-/// two-eye composite in SteamVR's style was tried and taken out again at the
-/// user's request; the left eye alone is what a person in the headset sees
-/// with that eye.
-fn compose(eye: View, dw: u32, dh: u32) -> Vec<(u32, (i32, i32, i32, i32), (i32, i32, i32, i32))> {
+/// (layer, source corners, destination corners). Fitted in tangent space, where
+/// a projection is linear, so a lopsided field of view keeps its shape. Never
+/// cropped, which reads as zoomed in.
+fn compose(eye: View, dw: u32, dh: u32) -> Vec<(u32, Quad, Quad)> {
     let [l, r, u, d] = eye.fov;
     let mut t = [l.tan(), r.tan(), d.tan(), u.tan()];
     // A view with no usable field of view is taken as symmetric about its
@@ -715,12 +778,16 @@ fn compose(eye: View, dw: u32, dh: u32) -> Vec<(u32, (i32, i32, i32, i32), (i32,
     let (rx, ry, rw, rh) = eye.rect;
     let src = (rx, ry, rx + rw as i32, ry + rh as i32);
     let dst = (dx(t[0]), dy(t[3]), dx(t[1]), dy(t[2]));
-    if dst.2 > dst.0 && dst.3 > dst.1 { vec![(eye.layer, src, dst)] } else { Vec::new() }
+    if dst.2 > dst.0 && dst.3 > dst.1 {
+        vec![(eye.layer, src, dst)]
+    } else {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{compose, View};
+    use super::*;
 
     // Roughly a Quest 3's left eye: wider outwards than inwards.
     const L: [f32; 4] = [-0.90, 0.75, 0.85, -0.90];
@@ -751,5 +818,78 @@ mod tests {
         assert_eq!(b.len(), 1);
         // 896x1007 fitted into 1280x720: full height, centred.
         assert_eq!(b[0].2, (320, 0, 960, 720));
+    }
+
+    #[test]
+    fn a_window_being_dragged_is_not_rebuilt_until_it_rests() {
+        let (made, start) = ((1280, 720), Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut stale = None;
+        for step in 0..20 {
+            let size = (1280 + step as u32 + 1, 720);
+            assert!(!settled(&mut stale, made, size, at(step * 100)), "step {step}");
+        }
+        assert!(!settled(&mut stale, made, (1300, 720), at(2_399)));
+        assert!(settled(&mut stale, made, (1300, 720), at(2_400)));
+        assert!(!settled(&mut stale, made, made, at(5_000)));
+        assert!(!settled(&mut stale, made, (1300, 720), at(5_001)), "timed from the new change");
+    }
+
+    static WAITED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    extern "C" fn wait(_: u64, n: u32, fences: *const u64, all: u32, _: u64) -> i32 {
+        assert_eq!(all, 1);
+        // SAFETY: `n` fences, from the caller's slice.
+        WAITED.lock().unwrap().extend(unsafe { std::slice::from_raw_parts(fences, n as usize) });
+        VK_SUCCESS
+    }
+
+    extern "C" fn uncalled() {
+        std::process::abort();
+    }
+
+    extern "C" fn driver(_: u64, name: *const c_char) -> *mut c_void {
+        // SAFETY: `Fns::load` passes C string literals.
+        match unsafe { CStr::from_ptr(name) }.to_bytes() {
+            b"vkWaitForFences" => wait as *const () as *mut c_void,
+            _ => uncalled as *const () as *mut c_void,
+        }
+    }
+
+    fn mirrored(swapchain: u64) {
+        let slots = [1, 2].map(|n| Slot { cb: 0, done: 0, submitted: swapchain * 10 + n }).into();
+        let fns = Fns::load(driver, 1).unwrap();
+        let live = Live {
+            fns,
+            device: 1,
+            swapchain,
+            queue: 0,
+            images: vec![0, 0],
+            slots,
+            acquire_fence: 0,
+            ahead: None,
+            filter: 0,
+        };
+        note_window_swapchain(1, 1, swapchain, 1280, 720, 0, 0);
+        STATE.lock().unwrap().as_mut().unwrap().live = Some(live);
+    }
+
+    #[test]
+    fn a_swapchain_is_not_destroyed_under_its_last_blits() {
+        let waited = || std::mem::take(&mut *WAITED.lock().unwrap());
+        // Replaced by the mirror, twice, before the first is destroyed.
+        mirrored(7);
+        mirrored(8);
+        mirrored(9);
+        assert!(waited().is_empty(), "replacing one never waits");
+        forget_swapchain(8);
+        assert_eq!(waited(), [81, 82]);
+        forget_swapchain(7);
+        assert_eq!(waited(), [71, 72]);
+        // The engine destroying the one in use.
+        forget_swapchain(9);
+        assert_eq!(waited(), [91, 92]);
+        forget_swapchain(9);
+        assert!(waited().is_empty(), "each is waited for once");
     }
 }

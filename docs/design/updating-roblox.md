@@ -1,7 +1,7 @@
 # Updating the Roblox build
 
 **Status:** implemented. `crates/cordial-update` is the logic and
-`crates/cordial-shell/src/updater.rs` is the header-bar button and the settings,
+`crates/cordial-shell/src/updater.rs` and `updater/` are the header-bar button and the settings,
 built 2026-08-03. The decision it was waiting on is
 [ADR-015](../adr/ADR-015-fetching-the-roblox-build.md), and it is accepted.
 
@@ -61,34 +61,33 @@ cost of hiding it is that nobody can answer "what version am I on" without
 finding a menu. Showing the current version and its changelog is useful on its
 own, which is why the first state is not a dead end.
 
-The *Manual* state deliberately still offers a check — opening the window is one.
+*Only when I check* deliberately still offers a check: opening the window is one.
 Turning off automatic checking is a statement about background network use, not a
 refusal to ever know.
 
 ## Settings
 
-**Auto update** — one dropdown:
+**Roblox updates**, one dropdown:
 
-- *Update in background* — check, and fetch what it finds, subject to the two
+- *Download automatically*: check, and fetch what it finds, subject to the two
   switches below.
-- *Ask* — check, and when Cordial starts with an update waiting, **open the
+- *Ask first*: check, and when Cordial starts with an update waiting, **open the
   changelog with an Update button on it**. A dialog rather than a badge: the
   point of asking is that somebody is asked, and a quiet state change is what the
   other two modes already leave behind.
-- *Manual* — no request of any kind until the header-bar button is pressed, at
+- *Only when I check*: no request of any kind until the header-bar button is pressed, at
   which point it checks once.
 
 **Download on Wi-Fi** and **Download on metered connection** — one switch each.
 Wi-Fi on and metered off is the default.
 
-### Why the third option is called Manual
+### Why the third option is not called Disabled
 
-Not *Disabled*, and the word is the setting's meaning. It turns off every
-automatic behaviour — no background check, no dialog on launch, no download —
-and it does not turn the feature off, because the button still checks on demand.
-This document already says why in its own words: turning off automatic checking
-is a statement about background network use, not a refusal to ever know.
-*Disabled* contradicts that sentence; *Manual* states it.
+It turns off every automatic behaviour (no background check, no dialog on launch,
+no download) and it does not turn the feature off, because the button still checks
+on demand. This document already says why in its own words: turning off automatic
+checking is a statement about background network use, not a refusal to ever know.
+*Disabled* contradicts that sentence; *Only when I check* states it.
 
 ### The two-dropdown argument, and what happened to it
 
@@ -104,12 +103,11 @@ because it was not wrong:
 
 **The owner specified the dropdown-plus-two-switches shape, twice, and it is
 their call.** The contradiction is real and reachable: both switches off with
-*Update in background* selected can never download anything. What the argument
+*Download automatically* selected can never download anything. What the argument
 above was actually objecting to is a page that expresses a contradiction
-*silently*, so the contradiction is named instead —
-`cordial_update::settings::NEVER_DOWNLOADS` is the sentence, the settings page
-shows it as a warning row that appears exactly when both switches are off, and
-`may_download` gives the same words back when a download is held.
+*silently*, so the contradiction was named instead, with a warning row.
+**Superseded:** there is one switch now, so no combination downloads nothing and
+the row is gone; `may_download` says why a download is held.
 
 `UpdateSettings::plan` is still total, which is the property the two-dropdown
 shape was chosen for: every combination of the three controls and each of
@@ -133,13 +131,13 @@ somebody unplugging an ethernet cable to find out.
 mechanism as GameMode and the Secret Service, so no new dependency.
 
 **It has four values, not two**: yes, no, guess-yes, guess-no. A phone hotspot
-commonly reports *guess-yes*. Both guesses must be treated as metered — reading
-a guess as "not metered" is how somebody's data allowance pays for a 115 MB
-download they never asked for. Unknown is also metered, for the same reason, and
-so is any number a later NetworkManager adds that this code does not recognise.
+commonly reports *guess-yes*. Yes and guess-yes are metered; no and guess-no are
+not. Unknown is metered, and so is any number a later NetworkManager adds that
+this code does not recognise.
 
-**What this costs is larger than it reads, and it was not obvious until it was
-measured.** An ordinary desktop on a wired or wireless LAN does not report `NO`:
+**Guess-no was held back until 2026-12-28, and that left background updating as a
+badge.** NetworkManager answers it for an ordinary wired or wireless link with no
+explicit setting:
 
 ```text
 $ busctl --system get-property org.freedesktop.NetworkManager \
@@ -147,23 +145,10 @@ $ busctl --system get-property org.freedesktop.NetworkManager \
 u 4
 ```
 
-Four is `GUESS_NO`. So on that machine — a perfectly ordinary one, nothing
-unusual about its connection — the default settings do **not**
-background-download. A guess is metered, so it is *Download on metered
-connection* that governs an ordinary LAN, and that switch is off by default. It
-checks, and waits to be asked, saying which of the four answers it got. That is
-the rule doing exactly what it says and it is the safe direction, but anyone who
-reads "Download on Wi-Fi, on" as "downloads for most people" will be wrong. The
-dialog's connection row is where that is made legible: it prints
-`Metered::describe` and then names which of the two switches is the one
-governing this connection.
-
-Whether `NO` is a high enough bar is a fair thing to argue about — the
-alternative is treating `GUESS_NO` as unmetered and `GUESS_YES` as metered,
-which is what the guess is *for*. It is not argued here because the design and
-ADR-015 both say guesses are metered, and quietly implementing the other reading
-is the thing AGENTS.md says not to do. If it should change, change it here and
-in `cordial_update::metered::is_metered`, whose test names the case.
+Four is `GUESS_NO`. With that guess counted as metered and the metered switch off
+by default, nothing was ever downloaded there unasked. A hotspot, which is what
+the rule protects, answers guess-yes. The dialog's connection line prints
+`Metered::describe` and what the switch does about it.
 
 ## Checking is cheap; downloading is not
 
@@ -376,8 +361,8 @@ else. So the answer exists before the question is asked.
 
 ## What the shell half turned out to be
 
-`crates/cordial-shell/src/updater.rs`. The button, its three states, the window
-behind it, and the Updates page in Settings.
+`crates/cordial-shell/src/updater.rs` and `updater/`. The button, its three states, the window
+behind it, and the Updates group on Settings' Version page.
 `cordial_update::settings::Automatic` exposes `index`/`from_index` for the
 dropdown, the same seam `shell_config::AppearanceScheme` already uses; the two
 switches are plain booleans on `ShellConfig` and `updater::update_settings` puts
@@ -405,7 +390,7 @@ becomes `Download`, on the day there is a file to fetch.
 refresh icon in *Manual* do what it draws, and it means there is no "not checked"
 state inside the dialog: that state lives on the button.
 
-**`CORDIAL_SHELL_PRESENT=settings,settings=updates,update` opens those windows
+**`CORDIAL_SHELL_PRESENT=settings,settings=version,update` opens those windows
 at startup**, `settings=<page>` on a named preferences page. A
 test seam, and it exists because AGENTS.md forbids synthesising input at the
 compositor and Wayland has no window-targeted injection, so "click the button and

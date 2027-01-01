@@ -48,7 +48,7 @@ rustPlatform.buildRustPackage.override { stdenv = clangStdenv; } (finalAttrs: {
   cargoHash = "sha256-etdVYyzOiBTCzZ2TuQpWwD0580UjHfahLd0wZ5w7YCk=";
 
   nativeBuildInputs = [
-    cmake # driven by crates/cordial-linker-sys/build.rs, not by the setup hook
+    cmake # driven by crates/cordial-native/build.rs, not by the setup hook
     pkg-config
     wrapGAppsHook4
   ];
@@ -111,16 +111,16 @@ rustPlatform.buildRustPackage.override { stdenv = clangStdenv; } (finalAttrs: {
   '';
 
   postInstall = ''
-    # Fails the build if the webview features did not take.
-    readelf -d "$out/bin/cordial-run" | grep -qi webkit
+    # Fails the build if the webview features did not take. Not `grep -q`,
+    # which can kill readelf mid-write and fail a good build under `pipefail`.
+    readelf -d "$out/bin/cordial-run" | grep -i webkit >/dev/null
 
     ln -s cordial-shell "$out/bin/cordial"
 
     for plugin in plugins/*/; do
       id=$(basename "$plugin")
       [ -f "$plugin/plugin.json" ] || continue
-      install -Dm644 "$plugin/plugin.json" "$out/share/cordial/plugins/$id/plugin.json"
-      install -Dm644 "$plugin/main.ts" "$out/share/cordial/plugins/$id/main.ts"
+      install -Dm644 -t "$out/share/cordial/plugins/$id" "$plugin"*
     done
 
     install -Dm644 packaging/icons/hicolor/scalable/apps/io.github.AxxzyWasTaken.CordialSilicon.svg \

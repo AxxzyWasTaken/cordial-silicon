@@ -5,10 +5,11 @@ not inferred from the dex. This is the difference between *which* Android APIs
 are referenced (framework-api-inventory.md) and *which ones Roblox reaches for
 on the startup path* — the second is the work queue.
 
-Regenerate:
+Regenerate (requires a build with `CORDIAL_JNI_DEBUG=1`):
 
 ```bash
-cordial-load --lib-dir <apk lib/x86_64> --host-libc --dump-classes out.cpp
+CORDIAL_JNI_DEBUG=1 cargo run --release --bin cordial-run -- \
+  --lib-dir <apk lib/x86_64> --host-libc --dump-classes out.cpp
 ```
 
 ## 22 classes
@@ -52,10 +53,8 @@ had to be answered before the next became visible at all.
 | `video/MediaCodecInfoUtils` | no codecs — `libmediandk` is stubbed |
 | `universalapp/logging/LoggingProtocol` | process uptime |
 
-Outstanding on the startup path: `java/lang/ClassLoader` (`loadClass`, `findClass`)
-and `Class.getClassLoader`, which Roblox uses to resolve classes by name at
-runtime; and the `promptNativePurchase` overloads, which are not on any path that
-matters yet.
+Outstanding on the startup path: the `promptNativePurchase` overloads, which are
+not on any path that matters yet.
 
 ### A note on descriptors
 

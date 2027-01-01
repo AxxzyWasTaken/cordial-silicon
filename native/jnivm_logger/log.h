@@ -1,26 +1,10 @@
-// The logger libjnivm already knows how to use.
+// The logger libjnivm already knows how to use: its CMakeLists defines
+// `HAVE_LOGGER` and links a target called `logger` if one exists. `patches/0009`
+// adds one line in each of two files.
 //
-// `third_party/libjnivm/src/jnivm/internal/log.h` is written as
-//
-//     #ifdef HAVE_LOGGER
-//     #include <log.h>
-//     #define LOG(...) Log::debug(__VA_ARGS__)
-//     #else
-//     #define LOG(tag, format, ...) printf(...)
-//     #endif
-//
-// and its CMakeLists defines `HAVE_LOGGER` and links whatever it finds when a
-// target called `logger` exists. So this is the seam the library already
-// offers, and **nothing in `third_party/` is patched to use it** — a vendored
-// dependency with local edits is a dependency nobody dares update, and the JNI
-// surface is the part of this project most likely to need updating.
-//
-// What it buys: libjnivm's `Constructed Unresolved symbol` line is the only
-// notice Cordial gets that the engine asked for a Java class, method or field
-// nobody has written. It used to go to stdout and nowhere else, interleaved
-// with the engine's own narration. Now it also goes to
-// `crate::unimplemented`, so the end-of-run report can say what the client
-// asked for and did not get.
+// It sends libjnivm's `Constructed Unresolved symbol` line, the only notice that
+// the engine asked for something nobody has written, to `crate::unimplemented` as
+// well as stdout, for the end-of-run report.
 
 #pragma once
 

@@ -1,56 +1,21 @@
-// The host's battery, told to the engine.
-//
+// The host's battery, told to the engine through
 // `NativeGLInterface.reportBatteryStateChanged(II)V` and
-// `NativeGLInterface.reportBatteryStatus(Lcom/roblox/engine/jni/model/
-// BatteryStatus;)V` are exported by every build this project has looked at and
-// neither had ever been called. See `crates/cordial-runtime/src/battery.rs` for
-// the sysfs read, the argument-meaning reasoning (`docs/traces/
-// waydroid-roblox-startup.log.gz` settles what the two ints track together, not
-// their exact numbering, which is `INFERRED` from Android's own public
-// `BatteryManager` constants), and why every optional field below is left
-// unset rather than guessed at.
+// `reportBatteryStatus(BatteryStatus)V`.
 //
-// `BatteryStatus`'s fields were not guessed either. `tools/dex_method.py
-// ~/.cache/cordial-dex/ --class .../BatteryStatus` shows only a no-arg
-// `<init>()V` — a plain field-carrying object, the same shape as
-// `DeviceStaticParams` in `android_classes.cpp` — so this project's own
-// `tools/dex_fields.py` was written to answer the next question that tool
-// leaves open: what the fields are named and typed. Declaration metadata only
-// — the dex's `field_ids` table and each class's `encoded_field` list, the same
-// category of information `dex_method.py` already reads for methods, not a
-// decompilation of how anything is implemented. It found fifteen public
-// instance fields, every one a boxed `java.lang.{Integer,Boolean,Long,Float}`
-// or `String` rather than a primitive — nullable on purpose, on Roblox's side,
-// which is exactly the shape a battery that cannot answer every question wants.
+// `crates/cordial-runtime/src/battery.rs` reads sysfs; the numbering of the two
+// ints is `INFERRED` from Android's `BatteryManager` constants.
 //
-// Two nested enums confirm the reading of `status`/`plugged`/`health` as raw
-// Android ints rather than Roblox-internal ones: `BatteryStatus$a`'s seven
-// members (`COLD`, `DEAD`, `GOOD`, `OVERHEAT`, `OVER_VOLTAGE`, `UNKNOWN`,
-// `UNSPECFIED_FAILURE` — that misspelling is Roblox's, preserved rather than
-// corrected because it is what the dex says) are exactly Android's seven
-// `BATTERY_HEALTH_*` values; `$b`'s six (`AC`, `DOCK`, `NOT_PLUGGED`,
-// `UNKNOWN`, `USB`, `WIRELESS`) are `BATTERY_PLUGGED_*` plus "not plugged" and
-// "unknown"; `$c`'s five (`CHARGING`, `DISCHARGING`, `FULL`, `NOT_CHARGING`,
-// `UNKNOWN`) are `BATTERY_STATUS_*`. Each carries `androidValue`/`robloxValue`
-// int fields, i.e. a lookup from Android's raw number to Roblox's own —
-// confirming the outer object's plain-`Integer` fields are meant to receive
-// Android's raw numbers, with Roblox doing its own translation on the far
-// side, not Cordial's job to replicate.
+// `BatteryStatus` has fifteen public boxed fields (`tools/dex_fields.py`),
+// nullable so questions can go unanswered. Its nested enums match Android's
+// `BATTERY_HEALTH_*`, `BATTERY_PLUGGED_*` and `BATTERY_STATUS_*`, so Android's
+// raw numbers go in. `UNSPECFIED_FAILURE` is Roblox's misspelling.
 //
-// **What was not established, because no APK was available in the session that
-// wrote this**: the actual live-run confirmation every other class in this
-// file's neighbours got, of which fields the engine actually reads off a
-// `reportBatteryStatus` argument. `DeviceStaticParams`'s own header describes
-// how that confirmation normally happens — return a live object and let
-// libjnivm's `Constructed Unresolved symbol` log name whatever field the
-// engine reached for that was not yet hooked. All fifteen fields below are
-// hooked pre-emptively, which is the honest inverse of that gap: it does not
-// under-claim (nothing here uses fields the engine ignores as evidence they
-// exist) but it also has not been watched happen. Confirming that, or finding
-// out some of these fifteen are never read, is `tools/hook_descriptors.py`'s
-// job for spelling and `CORDIAL_JNI_TRACE=1` in a real run for the rest.
+// **Which fields the engine reads has not been observed**; `CORDIAL_JNI_TRACE=1`
+// on a real run would settle it.
 
 #include <jnivm.h>
+
+#include "to_jni.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -65,27 +30,12 @@ using jnivm::ENV;
 using jnivm::Object;
 using String = jnivm::String;
 
-template <class T>
-static auto to_jni(jnivm::ENV* env, const std::shared_ptr<T>& p) {
-    return jnivm::JNITypes<std::shared_ptr<T>>::ToJNIType(env, p);
-}
-
 jnivm::ENV* process_env();
 
 // ---------------------------------------------------------------- box types
 //
-// libjnivm has no built-in `java.lang.Integer`/`Boolean`/`Long`/`Float` —
-// `BatteryStatus` is the first surface in this tree to need a boxed field
-// rather than a primitive one or a `String`. Real application code unboxes
-// through `intValue()`/`booleanValue()`/`longValue()`/`floatValue()`, so that
-// is what is registered here; nothing assumes the engine pokes at these
-// classes' private layout, which would be exactly the kind of ART-internals
-// guess `docs/adr/` and AGENTS.md both warn away from.
-//
-// Kept minimal on purpose: no `valueOf`, no caching, no interning. Cordial is
-// always the one constructing these — the engine only ever reads a
-// `BatteryStatus` Cordial built — so there is no call path that needs a
-// factory the engine itself invokes.
+// libjnivm has no boxed types, so these register what Java code unboxes through
+// (`intValue()` and the rest). No `valueOf`: only Cordial constructs them.
 
 class JavaInteger : public Object {
 public:
@@ -149,45 +99,30 @@ static std::shared_ptr<JavaFloat> box_float(jfloat v) {
 
 // ------------------------------------------------------------- BatteryStatus
 
-/// `com.roblox.engine.jni.model.BatteryStatus` — see this file's header for
-/// where the fifteen field names below came from and what is and is not
-/// confirmed about them.
+/// `com.roblox.engine.jni.model.BatteryStatus`.
 ///
-/// Every field defaults to null (`nullptr`), which is the honest state for
-/// "sysfs on this machine did not answer this question" — a boxed type reads
-/// as Java `null` from an unset `shared_ptr`, not a fabricated zero.
-/// `battery_low` and `battery_saver_mode` are never set by anything in this
-/// file: Cordial has no low-battery threshold or power-saver concept of its
-/// own to report, and inventing one — Android's real low-battery event is a
-/// system policy decision, not a sysfs fact — would be exactly the kind of
-/// comfortable lie this project's `native/opensles.cpp` precedent argues
-/// against. `energy_counter` is likewise never set: no sysfs node on any
-/// machine this was written against maps to it by name, and guessing a
-/// formula (current × voltage, say) under a field called "energy counter"
-/// would misrepresent a derived number as a measured one.
+/// Null means sysfs did not answer. `battery_low`, `battery_saver_mode` and
+/// `energy_counter` are never set: an invented value would look measured.
 class BatteryStatus : public Object {
 public:
     std::shared_ptr<JavaBoolean> present;
     std::shared_ptr<JavaInteger> batteryPercentage;
-    std::shared_ptr<JavaBoolean> batterySaverMode; // always null — see class doc
+    std::shared_ptr<JavaBoolean> batterySaverMode; // always null, see class doc
     std::shared_ptr<JavaInteger> chargeCounter;
     std::shared_ptr<JavaInteger> currentAverage;
     std::shared_ptr<JavaInteger> currentNow;
-    std::shared_ptr<JavaLong> energyCounter;       // always null — see class doc
+    std::shared_ptr<JavaLong> energyCounter;       // always null, see class doc
     std::shared_ptr<JavaInteger> health;
     std::shared_ptr<JavaInteger> plugged;
     std::shared_ptr<JavaInteger> power;
-    std::shared_ptr<JavaBoolean> batteryLow;       // always null — see class doc
+    std::shared_ptr<JavaBoolean> batteryLow;       // always null, see class doc
     std::shared_ptr<JavaInteger> status;
     std::shared_ptr<String> technology;
     std::shared_ptr<JavaFloat> temperature;
     std::shared_ptr<JavaInteger> voltage;
 
-    // libjnivm rewrites an *instance* `<init>` lookup into a *static* one with
-    // the return type folded into the signature — `ClientLocalFlags` in
-    // `init_params.cpp` hit this first and its own comment explains it in
-    // full. Same idiom here: a zero-argument static factory, matching the
-    // dex's `<init>()V`.
+    // libjnivm rewrites an instance `<init>` lookup into a static one (see
+    // `ClientLocalFlags` in `init_params.cpp`), hence a static factory.
     static std::shared_ptr<BatteryStatus> ctor(ENV*, Class*) {
         return std::make_shared<BatteryStatus>();
     }
@@ -215,10 +150,7 @@ public:
     }
 };
 
-/// Registers the box types and `BatteryStatus`. Called once, from
-/// `android_classes.cpp`'s `cordial_register_android_classes` — see that
-/// file's own list of `register_*_classes` calls, which this joins rather than
-/// duplicates the pattern of.
+/// Registers the box types and `BatteryStatus`.
 void register_battery_classes(jnivm::ENV* env) {
     JavaInteger::Register(env);
     JavaBoolean::Register(env);
@@ -231,19 +163,13 @@ void register_battery_classes(jnivm::ENV* env) {
 
 // --------------------------------------------------------------- extern "C"
 //
-// The Rust-facing surface, matching the shape `init_params.cpp`'s
-// `cordial_pass_current_refresh_rate` and friends already establish: resolve
-// the exported native by symbol name on the Rust side, hand the function
-// pointer in here, and this file does the `jnivm::ENV`/`jobject` plumbing Rust
-// cannot name.
+// Rust resolves the exported native and passes the function pointer in.
 
 extern "C" {
 
-/// `NativeGLInterface.reportBatteryStateChanged(II)V`.
-///
-/// `status` and `plugged` are Android's own `BatteryManager` raw values — see
-/// this file's header and `crates/cordial-runtime/src/battery.rs` for where
-/// that reading came from and what about it is `INFERRED`.
+/// `NativeGLInterface.reportBatteryStateChanged(II)V`. `status` and `plugged`
+/// are Android's `BatteryManager` raw values (`INFERRED`, see this file's
+/// header).
 int cordial_report_battery_state_changed(void* fn, int status, int plugged, char* err,
                                           size_t err_len) {
     using Call = void (*)(JNIEnv*, jclass, jint, jint);
@@ -266,18 +192,12 @@ int cordial_report_battery_state_changed(void* fn, int status, int plugged, char
     }
 }
 
-/// Every field of `BatteryStatus`, as a flat C struct so the FFI boundary does
-/// not need fifteen positional parameters of five different types. Each
-/// nullable field carries its own `has_*` flag; when clear the corresponding
-/// value is ignored and the Java field is left null, not zeroed — the whole
-/// point being that Cordial only claims what sysfs actually answered. Mirrored
-/// on the Rust side as a `#[repr(C)]` struct in `crates/cordial-linker-sys`.
+/// `BatteryStatus` as a flat C struct, mirrored `#[repr(C)]` in
+/// `crates/cordial-native`. A clear `has_*` flag leaves the Java field null,
+/// not zero.
 ///
-/// `temperature_c` is a real Celsius float, not the tenths-of-a-degree integer
-/// Android's own `EXTRA_TEMPERATURE` uses and `battery.rs` reads out of
-/// sysfs's `temp` node — this class's field is declared `Ljava/lang/Float;`,
-/// not `Integer`, which only makes sense as an already-converted value, so the
-/// division happens on the Rust side before this struct is filled in.
+/// `temperature_c` is Celsius, already divided on the Rust side from sysfs's
+/// tenths, since the field is a `java/lang/Float`.
 struct CordialBatteryStatus {
     int32_t has_present;
     int32_t present;

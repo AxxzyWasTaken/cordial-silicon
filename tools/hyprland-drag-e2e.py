@@ -20,8 +20,8 @@ explicitly for every child and refuses to start if the private directory
 already holds a compositor.
 
 The virtual pointer is `zwlr_virtual_pointer_v1` into the *nested* Hyprland,
-which is the one form of injection AGENTS.md allows. It must exist before
-Cordial starts, because Cordial reads the seat's capabilities once.
+which is the one form of injection AGENTS.md allows. It exists before Cordial
+starts, as a real mouse would.
 
 What this measures, and the control. Each right drag is run and the readbacks
 are `cordial_pointerlock` (`requested`, `confirmed`, `held_for_lock`) and the
@@ -48,23 +48,16 @@ OUT = os.environ.get("CORDIAL_HYPR_E2E_OUT", os.path.expanduser("~/.cache/cordia
 BOX = "cordial"
 BUTTON_SECONDARY = 2
 
-HYPR_CONF = """monitor=,1280x800@60,0x0,1
-misc {
-    disable_hyprland_logo = true
-    disable_splash_rendering = true
-}
-animations {
-    enabled = false
-}
-decoration {
-    blur { enabled = false }
-    shadow { enabled = false }
-}
-general {
-    border_size = 0
-    gaps_in = 0
-    gaps_out = 0
-}
+# Lua, because 0.57 ignores the older format and then tiles its own welcome
+# windows beside Cordial. 0.56.2 reads it too.
+HYPR_CONF = """hl.monitor({ output = "", mode = "1280x800@60", position = "0x0", scale = 1 })
+hl.config({
+    general = { border_size = 0, gaps_in = 0, gaps_out = 0 },
+    decoration = { blur = { enabled = false }, shadow = { enabled = false } },
+    animations = { enabled = false },
+    misc = { disable_hyprland_logo = true, disable_splash_rendering = true },
+    ecosystem = { no_update_news = true, no_donation_nag = true },
+})
 """
 
 
@@ -151,11 +144,9 @@ class Case:
 
 def start_stack():
     """KWin (virtual) then Hyprland inside it. Returns the Hyprland display path."""
-    if os.path.exists(RT) and os.listdir(RT):
-        sys.exit(f"FAIL: {RT} is not empty; something else may be using it")
     os.makedirs(RT, mode=0o700, exist_ok=True)
     os.makedirs(OUT, exist_ok=True)
-    conf = os.path.join(OUT, "hypr.conf")
+    conf = os.path.join(OUT, "hypr.lua")
     with open(conf, "w") as fh:
         fh.write(HYPR_CONF)
     # KWin gets its own session bus: left on the real one it would register
@@ -175,20 +166,46 @@ def start_stack():
         time.sleep(0.3)
     if not os.path.exists(f"{RT}/wayland-1"):
         sys.exit(f"FAIL: Hyprland never created its socket; see {OUT}/hypr.log")
-    sigs = os.listdir(f"{RT}/hypr")
-    return f"{RT}/wayland-1", sigs[0]
+    sig = os.listdir(f"{RT}/hypr")[0]
+    wait_for_output_and_keyboard(sig)
+    return f"{RT}/wayland-1", sig
+
+
+def wait_for_output_and_keyboard(sig, timeout=10):
+    """Fail here if the nested Hyprland came up with no monitor or no keyboard.
+
+    Hyprland 0.56.2 with aquamarine 0.15.1 sometimes never announces what KWin
+    gave it, and never recovers (11 of 114 parallel starts; none of 121 with
+    0.57.2 and aquamarine 0.16.0). The client then runs, and every pointer
+    assertion fails as though Cordial had lost the pointer. Polled, because a
+    good start can take a moment. The keyboard is the KWin seat's own, so it is
+    due before any virtual device exists.
+    """
+    want = {"monitor": ("monitors", "Monitor "), "keyboard": ("devices", "Keyboard at")}
+    deadline = time.time() + timeout
+    while True:
+        missing = [name for name, (query, mark) in want.items() if mark not in in_box(
+            f"XDG_RUNTIME_DIR={RT} HYPRLAND_INSTANCE_SIGNATURE={sig} hyprctl {query}").stdout]
+        if not missing:
+            return
+        if time.time() > deadline:
+            sys.exit(f"FAIL: the nested Hyprland has no {' and no '.join(missing)} after {timeout} s. "
+                     f"That is the nested compositor and not Cordial, which has not been started; "
+                     f"run it again, or use Hyprland 0.57 or later. See {OUT}/hypr.log")
+        time.sleep(0.3)
 
 
 def stop_stack():
-    for name, marker in (("Hyprland", f"{RT}"), ("kwin_wayland", "--socket kw")):
+    for name in ("Hyprland", "kwin_wayland"):
         for pid in subprocess.run(["pidof", name], capture_output=True, text=True).stdout.split():
             try:
-                argv = open(f"/proc/{pid}/cmdline").read().replace("\0", " ")
+                argv = open(f"/proc/{pid}/cmdline").read().split("\0")
             except OSError:
                 continue
             # Only ours: a Hyprland we started names our config, KWin our socket.
-            if (name == "Hyprland" and "hypr.conf" in argv and OUT in argv) or \
-               (name == "kwin_wayland" and marker in argv and "--virtual" in argv):
+            # Whole arguments: `--socket kwin-lab` is another test's.
+            if (name == "Hyprland" and os.path.join(OUT, "hypr.lua") in argv) or \
+               (name == "kwin_wayland" and "--virtual" in argv and "kw" in argv):
                 os.kill(int(pid), 15)
     time.sleep(1)
     shutil.rmtree(RT, ignore_errors=True)
@@ -213,6 +230,11 @@ def main():
         if not os.path.exists(path):
             sys.exit(f"FAIL: missing {path}")
 
+    # Before the `try`: its `finally` stops the compositors and deletes RT, which
+    # here would be somebody else's.
+    if os.path.exists(RT) and os.listdir(RT):
+        sys.exit(f"FAIL: {RT} is not empty; something else may be using it")
+
     case = Case()
     client = ptr = None
     scratch = os.path.join(OUT, "xdg")
@@ -227,7 +249,9 @@ def main():
         for sub in ("data", "cache", "config"):
             os.makedirs(f"{scratch}/{sub}", exist_ok=True)
         env.update(WAYLAND_DISPLAY=display, GDK_BACKEND="wayland", XDG_CURRENT_DESKTOP="Hyprland",
-                   HYPRLAND_INSTANCE_SIGNATURE=sig, CORDIAL_DEV_CONTROL="1", CORDIAL_TRACE_MOUSE="1",
+                   # The outer session's, left in place, decides the lock surface.
+                   XDG_SESSION_DESKTOP="Hyprland",
+                   HYPRLAND_INSTANCE_SIGNATURE=sig, CORDIAL_DEV_CONTROL="1", CORDIAL_LOG="info,engine=debug,input::mouse=trace",
                    XDG_DATA_HOME=f"{scratch}/data", XDG_CACHE_HOME=f"{scratch}/cache",
                    XDG_CONFIG_HOME=f"{scratch}/config")
         if args.control:
@@ -457,7 +481,7 @@ def extra_gestures(case, dev, ptr, log_path):
     time.sleep(3)
     still = dev.lock()
     case.check("still locked after three quiet seconds", still.get("confirmed"), "true")
-    case.check("still held", still.get("held_for_lock"), "2")
+    case.check("still held", str(int(still.get("buttons", "0")) & BUTTON_SECONDARY), str(BUTTON_SECONDARY))
     ptr.cmd("rel 20 0", 0.1)
     ptr.cmd("up right", 0.6)
     got = engine_buttons(log_text(log_path)[mark:]).get(BUTTON_SECONDARY, [0, 0])
@@ -469,7 +493,8 @@ def extra_gestures(case, dev, ptr, log_path):
     ptr.cmd("down right", 0.5)
     ptr.cmd("click left", 0.4)
     ptr.cmd("rel 10 0", 0.1)
-    case.check("the right drag survived a left click", dev.lock().get("held_for_lock"), "2")
+    case.check("the right drag survived a left click",
+               str(int(dev.lock().get("buttons", "0")) & BUTTON_SECONDARY), str(BUTTON_SECONDARY))
     ptr.cmd("up right", 0.6)
     seen = engine_buttons(log_text(log_path)[mark:])
     case.check("the engine saw the left click whole", seen.get(1, [0, 0]), [1, 1])

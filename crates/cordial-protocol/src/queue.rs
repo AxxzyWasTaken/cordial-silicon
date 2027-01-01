@@ -1,16 +1,8 @@
-//! The bounded event queue a runtime puts between its engine threads and the
-//! socket (spec section 2).
-//!
-//! **A launcher that stops reading must never stall the engine.** Events are
-//! produced on engine threads; if the socket's send buffer fills, a queue that
-//! blocks would block the engine with it. This one never blocks a producer: at
-//! capacity the *newest* event is dropped and counted, and the count goes out
-//! as `events.dropped {count}` ahead of the next event that does get through,
-//! so the launcher learns it missed something instead of seeing a clean stream.
-//!
-//! The counter `n` is assigned when an event leaves the queue, not when it
-//! enters, so a dropped event consumes no number and the launcher's `n` runs
-//! without gaps. The loss is reported by `events.dropped` and not inferred.
+//! The bounded event queue between a runtime's engine threads and the socket (spec
+//! section 2). **A launcher that stops reading must never stall the engine**: at
+//! capacity the newest event is dropped and counted, and `events.dropped {count}` goes
+//! out ahead of the next event that gets through. The counter `n` is assigned on
+//! leaving the queue, so the launcher sees no gaps.
 
 use crate::frame::Event;
 use serde_json::{json, Value};
@@ -87,18 +79,14 @@ impl EventQueue {
 
     /// Like [`pop`](Self::pop), waiting up to `timeout` for something to send.
     pub fn pop_timeout(&self, timeout: Duration) -> Option<Event> {
-        let mut inner = self.lock();
-        if inner.queue.is_empty() && inner.dropped == 0 {
-            inner = self.ready.wait_timeout(inner, timeout).unwrap_or_else(|e| e.into_inner()).0;
-        }
-        Self::take(&mut inner)
+        // `while`, since a condition variable may wake with nothing to send.
+        let nothing = |inner: &mut Inner| inner.queue.is_empty() && inner.dropped == 0;
+        let waited = self.ready.wait_timeout_while(self.lock(), timeout, nothing);
+        Self::take(&mut waited.unwrap_or_else(|e| e.into_inner()).0)
     }
 
-    /// A number for an event that does not go through the queue, so it takes its
-    /// place in the same sequence. `bye` is the case: it goes straight to a
-    /// controller that is being replaced, not to the one the pump writes to, and
-    /// a counter that went backwards across it would look like a fault to a
-    /// launcher checking `n`.
+    /// A number for an event that bypasses the queue (`bye`, sent straight to a
+    /// controller being replaced), so `n` never goes backwards.
     pub fn take_number(&self) -> u64 {
         let mut inner = self.lock();
         let n = inner.next_n;
@@ -132,6 +120,23 @@ impl EventQueue {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn a_wake_up_with_nothing_to_send_does_not_end_the_wait() {
+        let q = Arc::new(EventQueue::new());
+        let producer = {
+            let q = q.clone();
+            std::thread::spawn(move || {
+                for _ in 0..5 {
+                    std::thread::sleep(Duration::from_millis(20));
+                    q.ready.notify_one();
+                }
+                q.push("late", json!({}));
+            })
+        };
+        assert_eq!(q.pop_timeout(Duration::from_secs(30)).expect("the event").ev, "late");
+        producer.join().unwrap();
+    }
 
     #[test]
     fn events_leave_in_order_with_a_gapless_counter() {

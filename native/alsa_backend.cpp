@@ -1,45 +1,24 @@
-// ALSA, the third host backend (ADR-023), and the one whose shape differs most.
+// ALSA, a host backend (ADR-023). **ALSA hands over nothing**, only a device
+// whose write blocks when full, so this backend owns a writer thread, the only
+// thing that touches the device once open. Three rules:
 //
-// PipeWire and PulseAudio both hand this process a thread and ask it to fill a
-// buffer, which is the pull contract `OutputStream` was drawn around. **ALSA
-// hands over nothing.** There is no callback, no loop thread, and no "there is
-// room for N" notification -- there is a device you write to, which blocks when
-// it is full. So this backend owns a writer thread, and that thread is the only
-// thing in the file that touches the device once it is open.
+// Report what was granted, not asked: the `_near` setters change the value and
+// the engine reads it back (docs/analysis/aaudio-contract.md). The burst is the
+// real period size, since FMOD sizes itself from `getFramesPerBurst`. **No mutex
+// on `snd_pcm_t*`**: `close` stops the writer with an atomic, joins, then frees;
+// a shared mutex is an AB-BA deadlock.
 //
-// That single difference is where a port like this goes wrong, and it goes
-// wrong in three specific ways this file is arranged to avoid:
-//
-//   * **Reporting what was asked for rather than what was granted.** ALSA's
-//     `_near` setters take a value and *change it* to the nearest the hardware
-//     will do. The engine looks up no `AAudioStreamBuilder_setSampleRate` and
-//     no `_setChannelCount` (`docs/analysis/aaudio-contract.md`); it opens a
-//     stream and reads back what it got. So every number this reports is read
-//     out of the configured device afterwards, never remembered from the
-//     request.
-//   * **Guessing the burst.** `getFramesPerBurst` is what FMOD multiplies by
-//     nine to size itself, so it must be the real period size and nothing else.
-//   * **Locking against the writer.** The obvious ALSA idiom is a mutex around
-//     `snd_pcm_t*` taken by both the writer and `close()`. That is the AB-BA
-//     shape `c7215eb` fixed on the OpenSL path -- `close` holding a lock while
-//     waiting for a thread that wants the same lock. There is no such mutex
-//     here: the writer owns the handle for its whole life, `close` asks it to
-//     stop with an atomic and joins, and only then is anything freed.
-//
-// One capability is genuinely lost and ADR-023 records it rather than papering
-// over it. An empty `CORDIAL_AUDIO_SINK` on PipeWire and PulseAudio means
-// "follow whatever the session calls the default, and keep following it" -- a
-// standing instruction, so changing the default sink mid-game moves the stream.
-// ALSA resolves `default` once, inside alsa-lib's configuration, at
-// `snd_pcm_open`. Nothing moves a running stream. The device string is not
-// portable either: a PipeWire `node.name` is not a PCM name.
+// An empty `CORDIAL_AUDIO_SINK` does not follow the default sink here: ALSA
+// resolves `default` once. A PipeWire `node.name` is not a PCM name either.
 
 #include "pipewire_backend.h"
+#include "cordial_log.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -51,11 +30,8 @@
 namespace cordial::audio {
 namespace {
 
-/// Everything this file calls in `libasound`, resolved once.
-///
-/// Spelled out rather than macro-generated so a missing symbol names itself
-/// instead of failing as a null call -- the same reason `pulse_backend.cpp`
-/// does it this way.
+/// Everything this file calls in `libasound`, resolved once. Spelled out, so a
+/// missing symbol names itself.
 struct Alsa {
     int (*open)(snd_pcm_t**, const char*, snd_pcm_stream_t, int);
     int (*close)(snd_pcm_t*);
@@ -86,9 +62,9 @@ const Alsa* alsa() {
     static const Alsa* table = [] () -> const Alsa* {
         void* lib = ::dlopen("libasound.so.2", RTLD_LAZY | RTLD_LOCAL);
         if (!lib) {
-            std::fprintf(stderr,
-                "I/Cordial-ALSA            libasound.so.2 is not on this machine; the ALSA "
-                "backend is unavailable.\n");
+            cordial_logf(CORDIAL_LOG_INFO, "audio",
+                "libasound.so.2 is not on this machine; the ALSA "
+                "backend is unavailable.");
             return nullptr;
         }
         auto* t = new Alsa{};
@@ -96,9 +72,9 @@ const Alsa* alsa() {
         auto need = [&] (auto& slot, const char* name) {
             void* sym = ::dlsym(lib, name);
             if (!sym) {
-                std::fprintf(stderr,
-                    "E/Cordial-ALSA            libasound.so.2 has no %s; refusing to use a "
-                    "half-resolved backend.\n", name);
+                cordial_logf(CORDIAL_LOG_ERROR, "audio",
+                    "libasound.so.2 has no %s; refusing to use a "
+                    "half-resolved backend.", name);
                 ok = false;
                 return;
             }
@@ -173,43 +149,43 @@ private:
 
 /// The whole backend, on one thread that owns the device.
 ///
-/// `snd_pcm_writei` blocking when the device is full *is* the pacing: there is
-/// no callback to wait for and no sleep to tune, which is why this loop has
-/// neither. The realtime rule from `pipewire_backend.h` applies to everything
-/// reachable from the `fill_` call below, exactly as it does inside PipeWire's
-/// `process()` -- no lock, no allocation, no logging on that path. The buffer
-/// is sized once in `open` for that reason.
+/// `snd_pcm_writei` blocking on a full device *is* the pacing. The realtime rule
+/// from `pipewire_backend.h` applies to everything reached from `fill_`: no
+/// lock, allocation or logging, hence the buffer sized once in `open`.
 void AlsaStream::writer() {
     const Alsa* a = alsa();
     while (!quit_.load(std::memory_order_relaxed)) {
         const uint32_t frames = period_;
         if (running_.load(std::memory_order_relaxed) && fill_) {
             if (!fill_(buffer_.data(), frames, user_)) {
-                // The engine asked to stop being pulled. Silence from here
-                // rather than a teardown, for the same reason `set_running`
-                // does: this may be reached from inside the engine's own
-                // callback, and tearing the device down underneath it would be
-                // the deadlock this file's header is about.
+                // The engine asked to stop being pulled. Silence, not teardown:
+                // this may be inside its own callback, where teardown deadlocks.
                 running_.store(false, std::memory_order_relaxed);
             }
         } else {
             std::memset(buffer_.data(), 0, buffer_.size() * sizeof(float));
             silence_.fetch_add(1, std::memory_order_relaxed);
         }
-        snd_pcm_sframes_t wrote = a->writei(pcm_, buffer_.data(), frames);
-        if (wrote < 0) {
-            // **Recover rather than give up.** An underrun is ordinary on a
-            // desktop -- the scheduler was late once -- and a backend that
-            // stops on the first one is a backend that stops. `snd_pcm_recover`
-            // handles EPIPE and ESTRPIPE and returns the error untouched when
-            // it is neither, which is the only case worth reporting.
+        // A signal can end a write early, so what is left goes in another.
+        for (uint32_t done = 0; done < frames;) {
+            snd_pcm_sframes_t wrote =
+                a->writei(pcm_, buffer_.data() + static_cast<size_t>(done) * channels_, frames - done);
+            if (wrote > 0) {
+                done += static_cast<uint32_t>(wrote);
+                continue;
+            }
+            if (wrote == 0) break;
+            // **Recover rather than give up**: an underrun is ordinary.
+            // `snd_pcm_recover` handles EPIPE and ESTRPIPE and returns anything
+            // else untouched. The rest of this period is late, so it is dropped.
             int err = a->recover(pcm_, static_cast<int>(wrote), 1 /* silent */);
             if (err < 0) {
-                std::fprintf(stderr,
-                    "E/Cordial-ALSA            write failed and could not recover: %s; the "
-                    "stream is stopping.\n", a->strerror(err));
+                cordial_logf(CORDIAL_LOG_ERROR, "audio",
+                    "write failed and could not recover: %s; the "
+                    "stream is stopping.", a->strerror(err));
                 return;
             }
+            break;
         }
     }
 }
@@ -223,7 +199,7 @@ bool AlsaStream::open(uint32_t, bool, const char*, const char* target_node_name,
     fill_ = cb;
     user_ = user;
 
-    // A PCM name, not a PipeWire node name -- see the header. `default` is
+    // A PCM name, not a PipeWire node name (see the header). `default` is
     // alsa-lib's own configured default, which on a machine running PipeWire is
     // usually its ALSA plugin, and on one that is not is the hardware.
     const char* device = (target_node_name && target_node_name[0]) ? target_node_name : "default";
@@ -237,9 +213,9 @@ bool AlsaStream::open(uint32_t, bool, const char*, const char* target_node_name,
         if (err < 0) { a->close(pcm_); }
     }
     if (err < 0) {
-        std::fprintf(stderr,
-            "I/Cordial-ALSA            could not open PCM \"%s\": %s; this backend is "
-            "unavailable for this run.\n", device, a->strerror(err));
+        cordial_logf(CORDIAL_LOG_INFO, "audio",
+            "could not open PCM \"%s\": %s; this backend is "
+            "unavailable for this run.", device, a->strerror(err));
         pcm_ = nullptr;
         return false;
     }
@@ -249,7 +225,7 @@ bool AlsaStream::open(uint32_t, bool, const char*, const char* target_node_name,
 
     // Asked for, then read back. **Every `_near` call may change the value it
     // is given**, and what the engine is told has to be what the device
-    // granted -- not what this file would have preferred.
+    // granted, not what this file would have preferred.
     unsigned int rate = 48000;
     unsigned int channels = 2;
     snd_pcm_uframes_t period = 1024;
@@ -276,9 +252,9 @@ bool AlsaStream::open(uint32_t, bool, const char*, const char* target_node_name,
     a->hw_params_free(params);
 
     if (!ok || rate_ == 0 || channels_ == 0 || period_ == 0) {
-        std::fprintf(stderr,
-            "E/Cordial-ALSA            \"%s\" would not take float32 interleaved at any rate "
-            "this backend can offer.\n", device);
+        cordial_logf(CORDIAL_LOG_ERROR, "audio",
+            "\"%s\" would not take float32 interleaved at any rate "
+            "this backend can offer.", device);
         close();
         return false;
     }
@@ -288,12 +264,18 @@ bool AlsaStream::open(uint32_t, bool, const char*, const char* target_node_name,
     // Sized once, here, because the writer may not allocate.
     buffer_.assign(static_cast<size_t>(period_) * channels_, 0.0f);
     quit_.store(false, std::memory_order_relaxed);
-    thread_ = std::thread([this] { writer(); });
+    try {
+        thread_ = std::thread([this] { writer(); });
+    } catch (const std::system_error& e) {
+        cordial_logf(CORDIAL_LOG_ERROR, "audio", "could not start the ALSA writer: %s", e.what());
+        close();
+        return false;
+    }
 
-    std::fprintf(stderr,
-        "I/Cordial-ALSA            opened %u Hz, %u channel(s), PCM_FLOAT, %u frames per "
+    cordial_logf(CORDIAL_LOG_INFO, "audio",
+        "opened %u Hz, %u channel(s), PCM_FLOAT, %u frames per "
         "period, on \"%s\". Rate and channels are what the device granted, not what was "
-        "asked for.\n", rate_, channels_, period_, device);
+        "asked for.", rate_, channels_, period_, device);
     return true;
 }
 
@@ -321,11 +303,8 @@ void AlsaStream::close() {
 } // namespace
 
 bool alsa_available() {
-    // Opening and closing a PCM is the only thing that proves a device is
-    // there, and ADR-023 requires a probe this trustworthy because
-    // `supportsAAudio()` is a one-way door: a backend that says yes and then
-    // cannot open leaves the session silent with no fallback. It is not free
-    // and it can fail transiently, which is exactly why it is cached.
+    // Only opening a PCM proves a device is there, and `supportsAAudio()` is a
+    // one-way door (ADR-023). It can fail transiently, hence cached.
     static const bool ok = [] {
         const Alsa* a = alsa();
         if (!a) return false;

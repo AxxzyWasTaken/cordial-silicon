@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-extern "C" {
+unsafe extern "C" {
     fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
@@ -16,11 +16,8 @@ const MAP_NORESERVE: i32 = 0x4000;
 
 /// An owned anonymous mapping, unmapped on drop.
 ///
-/// Never mapped executable. The guest's code is only ever *read* -- dynarmic
-/// fetches instructions through `MemoryReadCode` and runs its own
-/// translation -- so a guest image, and in particular Cordial's stub page,
-/// has no reason to be executable by the host, and not being so means a
-/// stray host jump into one faults instead of running arm64 bytes as x86.
+/// Never mapped executable: dynarmic only reads guest code, so a stray host jump
+/// into it faults instead of running arm64 bytes as x86.
 pub struct Mapping {
     ptr: *mut u8,
     len: usize,
@@ -40,18 +37,15 @@ impl Mapping {
         let len = (len + 0xfff) & !0xfff;
         // SAFETY: a fresh anonymous mapping aliases nothing.
         let ptr = unsafe {
-            mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+            mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
         };
         assert!(ptr as isize != -1, "mmap of {len} bytes failed");
         Mapping { ptr: ptr.cast(), len, guard: 0 }
     }
 
-    /// A guest thread's stack: `len` usable bytes above a 64 KiB guard that
-    /// is neither readable nor writable, as bionic places one below each
-    /// thread's stack. A guest overflow then faults at once instead of
-    /// writing into whatever the kernel mapped below. `addr()` and `len()`
-    /// describe the usable part.
+    /// A guest thread's stack: `len` usable bytes above a 64 KiB guard, as bionic
+    /// places one, so an overflow faults at once. `addr()` and `len()` describe the
+    /// usable part.
     pub fn stack(len: usize) -> Mapping {
         const GUARD: usize = 64 << 10;
         let len = (len + 0xfff) & !0xfff;

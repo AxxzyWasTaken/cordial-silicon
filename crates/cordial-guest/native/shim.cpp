@@ -1,16 +1,11 @@
-// A C ABI over dynarmic's A64 Jit, for crates/cordial-guest.
+// A C ABI over dynarmic's A64 Jit, for crates/cordial-guest: Rust cannot
+// implement its C++ callback classes. It makes no decisions; every callback that
+// is not plain memory access goes back to Rust.
 //
-// dynarmic's interface is C++ classes with virtual callbacks, which Rust
-// cannot implement directly. This file is the whole of the translation, and
-// it deliberately makes no decisions: every callback that is not plain memory
-// access goes straight back to Rust, which is where the stub table, the
-// dispatcher and the honest-failure policy live.
-//
-// Memory is identity-mapped (docs/vr/dynarmic-design.md §2): a guest address
-// is a host address. The Jit reaches memory through fastmem at base 0 with 64
-// address bits, so the callbacks below run only for the paths fastmem does
-// not take -- exclusive accesses without fastmem_exclusive_access, and the
-// recompile-after-fault path.
+// Memory is identity-mapped (docs/vr/dynarmic-design.md §2) and reached through
+// fastmem at base 0, so the callbacks below run only for what fastmem does not
+// take: exclusive accesses without fastmem_exclusive_access, and
+// recompile-after-fault.
 
 #include <atomic>
 #include <cstdint>
@@ -78,10 +73,8 @@ bool exclusive_store(VAddr a, T value, T expected) {
                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
-// The last guest addresses the translator fetched code from on this thread.
-// dynarmic reports an internal failure by assertion, which names neither the
-// guest address nor the instruction; this is how a report can say which
-// guest block was being translated when it happened.
+// The last guest addresses fetched on this thread. dynarmic's assertions name no
+// guest address, so a report reads this to say which block it was translating.
 thread_local uint64_t t_fetch_ring[64];
 // Guest instructions fetched for translation, process-wide. dynarmic reads
 // code only when it translates a block, so this counts the translation
@@ -105,11 +98,52 @@ void report_fetches() {
     std::abort();
 }
 
+// Readable ranges this thread has already found in /proc/self/maps, so a
+// fetch costs a loop over a few entries rather than a read of the maps.
+// libroblox's code is one mapping, so nearly every fetch hits the first.
+struct Range {
+    uint64_t lo, hi;
+};
+thread_local Range t_readable[8];
+thread_local unsigned t_readable_next;
+
+// Whether the guest's code at `a` can be read. Without this a branch to an
+// unmapped address faults the host inside MemoryReadCode with only a host rip
+// (#154); answered false, dynarmic raises NoExecuteFault with the guest's PC.
+//
+// ponytail: a range cached here is never dropped, so a guest that unmaps
+// code and then jumps into it still faults on the host as before.
+bool readable(uint64_t a) {
+    for (const Range& r : t_readable)
+        if (a >= r.lo && a < r.hi)
+            return true;
+    std::FILE* f = std::fopen("/proc/self/maps", "re");
+    if (!f)
+        return true;  // nothing to go on: load it, as before
+    char line[512];
+    bool found = false;
+    while (std::fgets(line, sizeof line, f)) {
+        unsigned long long lo, hi;
+        char perms[5];
+        if (std::sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) == 3 && a >= lo && a < hi) {
+            if (perms[0] == 'r') {
+                t_readable[t_readable_next++ % 8] = {lo, hi};
+                found = true;
+            }
+            break;
+        }
+    }
+    std::fclose(f);
+    return found;
+}
+
 struct Callbacks final : Dynarmic::A64::UserCallbacks {
     cg_callbacks cb{};
     cg_jit* self = nullptr;
 
     std::optional<std::uint32_t> MemoryReadCode(VAddr a) override {
+        if (!readable(a))
+            return std::nullopt;
         t_fetch_ring[t_fetch_next++ % 64] = a;
         g_fetches.fetch_add(1, std::memory_order_relaxed);
         return load<uint32_t>(a);
@@ -137,11 +171,8 @@ struct Callbacks final : Dynarmic::A64::UserCallbacks {
         return __sync_bool_compare_and_swap(reinterpret_cast<unsigned __int128*>(a), expected, value);
     }
 
-    // Host callees run under whatever MXCSR dynarmic derived from the guest's
-    // FPCR, because CallSVC does not switch it back. That is left alone on
-    // purpose: on Android the libc the engine calls runs under the engine's
-    // own FPCR, and a rounding mode the guest set is one it expects its
-    // callees to honour.
+    // CallSVC leaves MXCSR as dynarmic set it from the guest's FPCR, on purpose: on
+    // Android the engine's libc runs under the engine's own rounding mode.
     void CallSVC(uint32_t imm) override { cb.svc(cb.user, self, imm); }
     void ExceptionRaised(VAddr pc, Dynarmic::A64::Exception e) override {
         cb.exception(cb.user, self, pc, static_cast<uint32_t>(e));
@@ -276,11 +307,10 @@ void cg_jit_clear_exclusive(cg_jit* j) noexcept { j->jit->ClearExclusiveState();
 
 uint64_t cg_translated_instructions() noexcept { return g_fetches.load(std::memory_order_relaxed); }
 
-// Every guest-to-host call goes through here. A C++ exception from the
-// callee -- libjnivm reports misuse by throwing -- would otherwise unwind
-// into the translator's emitted code, which has no unwind tables, and end in
-// std::terminate with no word about which call threw. cg_host_call carries
-// CFI, so the unwinder reaches this frame through it.
+// Every guest-to-host call goes through here: a C++ exception from the callee
+// (libjnivm throws on misuse) would otherwise unwind into emitted code, which
+// has no unwind tables, and end in std::terminate saying nothing. cg_host_call
+// carries CFI, so the unwinder gets back here.
 uint64_t cg_host_call(const void* f, const uint64_t gpr[6], const uint64_t xmm[8][2],
                       const uint64_t* stack, uint64_t nstack, void* out);
 

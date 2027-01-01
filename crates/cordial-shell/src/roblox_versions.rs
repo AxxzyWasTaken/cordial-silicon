@@ -1,23 +1,9 @@
-//! The Version page: which Roblox build this profile runs, and which builds
-//! Cordial is keeping.
-//!
-//! ADR-033's picker. The store and the pin already existed and a pin could only
-//! be set by writing a file by hand, which is not a rollback anybody a Roblox
-//! update has just broken is going to find.
-//!
-//! One list, one row per build, each carrying its own actions: a tick on the one
-//! this profile uses, play to use it and launch now, and remove. It was first
-//! built as a radio group with a second "Kept builds" group repeating every
-//! version beside a Remove button, which put the same build in two places and
-//! the two things anybody does with it on different parts of the page.
-//!
-//! Below the kept builds, the versions the mirror lists for x86-64 that are not
-//! kept, each with a download. That list is asked for when this page is first
-//! shown and never at startup, so a slow or absent mirror costs a row saying so
-//! and not a slow Settings window. A download goes through the same signature
-//! check as an update and into the store beside the build in use, and becomes
-//! this profile's pin -- unpinned, it would be the oldest thing in the store and
-//! pruned on the next launch.
+//! The Version page: which Roblox build this profile runs and which builds
+//! Cordial keeps (ADR-033), with a row's actions to use, launch or remove it.
+//! Below are the mirror's x86-64 versions not kept, listed when the page is
+//! first shown. A download passes the update's signature check and becomes this
+//! profile's pin, or it would be the oldest entry and pruned at the next
+//! launch.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -34,24 +20,25 @@ use cordial_update::provider::{self, mirror, Available, Cancel};
 use cordial_update::store::{self, Entry};
 use cordial_update::Unreachable;
 
-use crate::download_progress::Meter;
+use crate::download_progress::{download_button, Meter, MeterRow};
 use crate::shell_config::ShellConfig;
 
 /// Said above the choice, not after a failure, because the failure it pre-empts
 /// looks like Cordial breaking: Roblox refuses clients older than a minimum it
 /// sets server-side, whenever it chooses, and every pin ends there eventually.
-const SERVER_MINIMUM: &str =
-    "A pinned build that stops joining games was retired by Roblox, not broken by Cordial.";
+const SERVER_MINIMUM: &str = "A pinned build that stops joining games was retired by Roblox, not broken by Cordial.";
 
-/// What a row says about one build, beneath its version number.
-///
-/// `loaded_by` is compared against this Cordial because that is the claim the
-/// record supports: the engine got through `dlopen` with this shim. A different
-/// Cordial having loaded it says less, and no record at all is not a sign of
-/// trouble -- every build kept before the record existed has none -- so it is
-/// worded as unknown rather than as a warning.
+/// Said of a build on the list of ADR-106.
+const KNOWN_BROKEN: &str = "Known not to work with this version of Cordial";
+
+/// The line under a version number. `loaded_by` is compared with this Cordial,
+/// as the record means this shim got it through `dlopen`. No record is worded
+/// as unknown, not a warning: older builds have none.
 pub fn describe(entry: &Entry, current: Option<&str>, this_cordial: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if entry.known_broken {
+        parts.push(KNOWN_BROKEN.into());
+    }
     if current == Some(entry.version.as_str()) {
         parts.push("Latest".into());
     }
@@ -87,11 +74,9 @@ fn subtitle(active: bool, detail: &str) -> String {
     }
 }
 
-/// The versions offered for download, minus every build the store already has
-/// whole. The two sources spell one build differently -- the mirror's
-/// `2.738.1397` is the store's `2.738.0.1397` -- so this compares builds, not
-/// strings. A build kept without its APK is still offered, because downloading
-/// it is how it becomes choosable.
+/// The versions offered for download, minus those the store has whole. Compares
+/// builds, not strings (the mirror's `2.738.1397` is the store's
+/// `2.738.0.1397`). A build kept without its APK is still offered.
 pub fn downloadable<'a>(offered: &'a [Available], kept: &[Entry]) -> Vec<&'a Available> {
     offered
         .iter()
@@ -107,21 +92,54 @@ enum Offer {
 }
 
 struct View {
-    /// Weak, because `build_version_page` hands this page a strong reference to
-    /// the view. The other way round as well would be a cycle nothing breaks.
-    page: glib::WeakRef<adw::PreferencesPage>,
     config: Rc<RefCell<ShellConfig>>,
-    groups: RefCell<Vec<adw::PreferencesGroup>>,
+    config_path: PathBuf,
+    /// The line under the runtimes about what is kept.
+    note: adw::PreferencesGroup,
+    /// The Android runtime's row on the Runtimes group, and everything
+    /// currently inside it, so a repopulate can take it out and put it back.
+    android: adw::ExpanderRow,
+    android_rows: RefCell<Vec<gtk::Widget>>,
     offer: RefCell<Offer>,
+    /// Download Roblox, Import from a file, Import from Sober and their meter
+    /// (`settings::roblox::build_build_row`). Persistent: they own a running import's state.
+    acquire: Vec<adw::ActionRow>,
+    acquire_meter: gtk::Widget,
     /// Kept across repopulating rather than rebuilt with the rest, because the
     /// meter inside it is the only thing showing a download that is running.
-    downloads: adw::PreferencesGroup,
-    download_rows: gtk::ListBox,
+    meter_row: gtk::ListBoxRow,
+    /// The list inside the download dialog, replaced each time it opens and
+    /// refilled when the mirror answers while it is open.
+    download_rows: RefCell<Option<gtk::ListBox>>,
     meter: Rc<Meter>,
     busy: RefCell<Option<(String, Arc<Cancel>)>>,
 }
 
-pub fn build_version_page(config: Rc<RefCell<ShellConfig>>) -> adw::PreferencesPage {
+/// The Version page, with the builds between `first` and `last`, which belong to
+/// `settings::version`.
+pub fn build_version_page(
+    parent: &gtk::Window,
+    config: Rc<RefCell<ShellConfig>>,
+    config_path: PathBuf,
+    first: Option<&adw::PreferencesGroup>,
+    last: &adw::PreferencesGroup,
+) -> adw::PreferencesPage {
+    // The acquire rows redraw this page when an import lands, but exist before
+    // it does, so they reach it through a cell filled in below.
+    let redraw: Rc<RefCell<Option<Weak<View>>>> = Rc::new(RefCell::new(None));
+    let (acquire, acquire_meter, refresh) = crate::settings::build_build_row(
+        parent,
+        Rc::new({
+            let redraw = redraw.clone();
+            move || {
+                if let Some(view) = redraw.borrow().clone() {
+                    repopulate_soon(&view);
+                }
+            }
+        }),
+    );
+    let config_for_runtimes = config.clone();
+    let config_path_for_runtimes = config_path.clone();
     let page = adw::PreferencesPage::builder()
         .title("Version")
         // The name `open_on_start` addresses it by: `settings=version`.
@@ -130,55 +148,99 @@ pub fn build_version_page(config: Rc<RefCell<ShellConfig>>) -> adw::PreferencesP
         .icon_name("document-open-recent-symbolic")
         .build();
 
-    let downloads = adw::PreferencesGroup::builder()
-        .title("Available to download")
-        // No architecture named here: the mirror provider already filters by
-        // the host's own ABI (`cordial_update::apk::HOST_ABI`), so every row
-        // this group can show is one this machine can run.
-        .description(
-            "Signature-checked before Cordial keeps it; downloading one makes it this profile's build.",
-        )
+    // The meter sits in the runtime's own row, where a running download is
+    // visible, rather than in the dialog that started it (which closes). It is
+    // one persistent widget: nothing else shows a download that is running.
+    let meter_row = MeterRow::new();
+    let (meter, meter_row) = (meter_row.meter.clone(), meter_row.row.clone());
+
+    let android = adw::ExpanderRow::builder().title("Android").build();
+    let runtimes = adw::PreferencesGroup::builder()
+        .title("Runtimes")
+        .description("Press a runtime to see its builds. Each keeps its own.")
         .build();
-    let download_rows = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
-    download_rows.add_css_class("boxed-list");
-    // The meter before the row list, not after it. It used to sit below every
-    // row this group has to offer -- measured live (nested-compositor
-    // screenshots, 2026-09-23): with the ~30 rows APKPure typically lists,
-    // the meter renders correctly and reports real progress
-    // ("11% -- 25 MB of 229 MB, 204 MB to go") from the moment a download
-    // starts, but it sits far enough below the fold that nobody scrolls to
-    // it, which is indistinguishable from no progress bar existing at all.
-    // Reported as exactly that: "Downloading a Roblox build shows no
-    // progress bar." The download-rows list can only grow, so ordering is
-    // the fix rather than a size on the group -- the row that was clicked
-    // already shows a Stop button in place either way.
-    let meter = Meter::new();
-    meter.widget().set_margin_top(12);
-    meter.widget().set_margin_bottom(12);
-    downloads.add(meter.widget());
-    downloads.add(&download_rows);
+    runtimes.add(&android);
+    // What is kept and why, under the list once there is something in it.
+    let note = adw::PreferencesGroup::builder()
+        .description(
+            "Android keeps the newest build, the one before it, the last one that loaded, any build a profile is pinned to and any a client is running. Removing one does not touch Sober's files.",
+        )
+        .visible(false)
+        .build();
+    if let Some(first) = first {
+        page.add(first);
+    }
+    page.add(&runtimes);
+    page.add(&note);
+    page.add(last);
 
     let view = Rc::new(View {
-        page: page.downgrade(),
+        acquire,
+        acquire_meter: {
+            // A bare hidden box in an expander leaves an empty sliver row, so
+            // the box gets a row that follows its visibility.
+            let widget = acquire_meter.widget().clone();
+            let row = gtk::ListBoxRow::builder().activatable(false).selectable(false).child(&widget).build();
+            row.set_visible(widget.is_visible());
+            widget.connect_visible_notify({
+                let row = row.clone();
+                move |w| row.set_visible(w.is_visible())
+            });
+            row.upcast()
+        },
         config,
-        groups: RefCell::new(Vec::new()),
+        config_path,
+        note,
+        android,
+        android_rows: RefCell::new(Vec::new()),
         offer: RefCell::new(Offer::NotAsked),
-        downloads,
-        download_rows,
+        meter_row,
+        download_rows: RefCell::new(None),
         meter,
         busy: RefCell::new(None),
     });
+    *redraw.borrow_mut() = Some(Rc::downgrade(&view));
     populate(&view);
+    // Every other runtime that is here gets its row beside Android's. Android
+    // keeps its own bespoke rows for now (pins, the mirror list).
+    for row in crate::runtime_versions::sections(config_for_runtimes, config_path_for_runtimes) {
+        runtimes.add(&row);
+    }
 
-    // **The one strong reference to the view, and it has to exist.** Every
-    // handler on a row holds a `Weak`, so with nothing holding the view it was
-    // dropped as this function returned and `repopulate_soon` found nothing to
-    // repopulate. Held by a signal on the page, it lives exactly as long as the
-    // page does. The mirror is asked here, on first showing, rather than when
-    // Settings is built: most openings of Settings never visit this page.
+    last.add(&avoid_broken_row(&view, refresh));
+
+    // The one strong reference to the view: row handlers hold a `Weak`, so
+    // without this it drops on return. The page's signal keeps it as long as
+    // the page. The mirror is asked on first showing, as most openings of
+    // Settings never come here.
     let held = view.clone();
     page.connect_map(move |_| ask(&held));
     page
+}
+
+/// The switch for the list of builds known not to work (ADR-106). It belongs to the updates, and is
+/// made here because the rows above change with it.
+fn avoid_broken_row(view: &Rc<View>, refresh: Rc<dyn Fn()>) -> adw::SwitchRow {
+    let row = adw::SwitchRow::builder()
+        .name("avoid_broken_builds")
+        .title("Avoid builds known not to work")
+        .subtitle("Gets a short list from GitHub with each check, and stays on the last build that loaded.")
+        .active(view.config.borrow().avoid_broken_builds)
+        .build();
+    let weak = Rc::downgrade(view);
+    row.connect_active_notify(move |row| {
+        let Some(view) = weak.upgrade() else { return };
+        view.config.borrow_mut().avoid_broken_builds = row.is_active();
+        if let Err(e) = crate::shell_config::save(&view.config_path, &view.config.borrow()) {
+            tracing::warn!(target: "settings", "could not save the choice to avoid broken builds: {e}");
+        }
+        // Turned on, it waits for the next check, like the setting above it.
+        if !row.is_active() {
+            cordial_update::broken::forget(&store::root());
+            refresh();
+        }
+    });
+    row
 }
 
 /// Ask the mirror which versions exist, once, off the main thread.
@@ -188,14 +250,18 @@ fn ask(view: &Rc<View>) {
     }
     *view.offer.borrow_mut() = Offer::Asking;
     let weak = Rc::downgrade(view);
-    crate::updater::on_worker_reporting(
+    crate::worker::on_worker_reporting(
         |_: &dyn Fn(())| mirror::offered().map_err(|e| e.to_string()),
         |_| {},
         move |outcome| {
             if let Some(view) = weak.upgrade() {
                 *view.offer.borrow_mut() = match outcome {
                     Ok(listed) => Offer::Listed(listed),
-                    Err(why) => Offer::Failed(why),
+                    Err(why) => {
+                        let line = crate::download_progress::loggable(&why);
+                        tracing::warn!(target: "update", "could not list versions to download: {line}");
+                        Offer::Failed(why)
+                    }
                 };
                 populate(&view);
             }
@@ -216,13 +282,13 @@ fn repopulate_soon(view: &Weak<View>) {
 
 /// The tick on the active row, and an invisible one of the same size on every
 /// other row so the titles line up in a column rather than jumping sideways.
-fn tick(active: bool) -> gtk::Image {
+pub(crate) fn tick(active: bool) -> gtk::Image {
     let image = gtk::Image::from_icon_name("object-select-symbolic");
     image.set_opacity(if active { 1.0 } else { 0.0 });
     image
 }
 
-fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
+pub(crate) fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
     let button = gtk::Button::from_icon_name(icon);
     button.set_valign(gtk::Align::Center);
     button.add_css_class("flat");
@@ -234,12 +300,8 @@ fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
 /// this page whenever a launch or an update keys a build, and a list assembled
 /// once is wrong by the next one.
 fn populate(view: &Rc<View>) {
-    let Some(page) = view.page.upgrade() else { return };
-    for group in view.groups.borrow_mut().drain(..) {
-        page.remove(&group);
-    }
-    if view.downloads.parent().is_some() {
-        page.remove(&view.downloads);
+    for row in view.android_rows.borrow_mut().drain(..) {
+        view.android.remove(&row);
     }
     let weak = Rc::downgrade(view);
 
@@ -254,34 +316,37 @@ fn populate(view: &Rc<View>) {
     let pinned_anywhere = profile::all_pinned_versions();
     let this_cordial = env!("CARGO_PKG_VERSION");
 
-    let list = adw::PreferencesGroup::builder()
-        .title(format!("Roblox version for {profile_name}"))
-        .description(SERVER_MINIMUM)
-        .build();
+    // Nothing to choose between, so only the ways to get a build are listed. A
+    // pin keeps the list: Latest is then the way back from it.
+    let nothing_kept = entries.is_empty() && pinned.is_none();
+    view.android.set_subtitle(&match pinned.as_ref().or(current.as_ref()) {
+        Some(version) => format!("Roblox {version}, used by the {profile_name} profile"),
+        None => "Roblox is not downloaded yet".to_string(),
+    });
+    let list = Rows(view);
+    if !nothing_kept {
+        list.add(&adw::ActionRow::builder().title("Server minimum").subtitle(SERVER_MINIMUM).build());
+    }
 
     let profile_dir = match profile_dir {
         Ok(dir) => dir,
         Err(e) => {
             let row = adw::ActionRow::builder().title("This profile cannot hold a pin").subtitle(e).build();
             list.add(&row);
-            add_group(view, list);
             return;
         }
     };
 
     // Shown where the choice is, rather than only by the launch refusing: a
     // pin that cannot be honoured stops this profile launching at all.
-    let status = adw::ActionRow::builder().title("").build();
-    status.set_visible(false);
-    status.set_subtitle_lines(4);
-    // Derived from the state rather than raised by the click, because every
-    // choice repopulates this page and an event-driven message would vanish
-    // with the rows. It stands for as long as the profile would run a build
-    // older than the one it last ran.
+    let status = crate::runtime_versions::status_row();
+    // Derived from state rather than the click, because every choice
+    // repopulates the page and an event's message would vanish with the rows.
     let target = pinned.clone().or_else(|| current.clone());
-    if let Some(warning) = target.as_deref().and_then(|t| {
-        profile::downgrade_warning(profile::last_roblox_version(&profile_dir).as_deref(), t)
-    }) {
+    if let Some(warning) = target
+        .as_deref()
+        .and_then(|t| profile::downgrade_warning(profile::last_roblox_version(&profile_dir).as_deref(), t))
+    {
         show_status(&status, "Older than this profile last ran", &warning);
     }
 
@@ -289,26 +354,29 @@ fn populate(view: &Rc<View>) {
         .title("Latest")
         .subtitle(subtitle(
             pinned.is_none(),
-            &match &current {
-                Some(v) => format!("Roblox {v} now, and newer builds as they are downloaded"),
-                None => "The newest build Cordial has, and newer builds as they are downloaded".into(),
+            &match (&current, store::held_back(&entries)) {
+                (Some(v), Some(newest)) => crate::install::held_back_line(v, &newest.version),
+                (Some(v), None) => format!("Roblox {v} now, and newer builds as they are downloaded"),
+                (None, _) => "The newest build Cordial has, and newer builds as they are downloaded".into(),
             },
         ))
         .activatable(true)
         .build();
-    follow.set_subtitle_lines(2);
     follow.add_prefix(&tick(pinned.is_none()));
     let play = icon_button("media-playback-start-symbolic", "Use Latest and launch");
     follow.add_suffix(&play);
-    list.add(&follow);
+    if !nothing_kept {
+        list.add(&follow);
+    }
     connect_use(&follow, &play, &profile_dir, None, &status, &weak);
 
     if let Some(pin) = pinned.as_deref().filter(|p| !entries.iter().any(|e| e.version == *p)) {
         let row = adw::ActionRow::builder()
             .title(format!("Roblox {pin}"))
-            .subtitle("Pinned, but Cordial no longer has this build. This profile will not launch until you choose another.")
+            .subtitle(
+                "Pinned, but Cordial no longer has this build. This profile will not launch until you choose another.",
+            )
             .build();
-        row.set_subtitle_lines(3);
         row.add_prefix(&tick(true));
         list.add(&row);
     }
@@ -322,7 +390,6 @@ fn populate(view: &Rc<View>) {
             // its own APK would run against another version's assets.
             .activatable(entry.complete)
             .build();
-        row.set_subtitle_lines(2);
         row.add_prefix(&tick(active));
 
         let play = icon_button("media-playback-start-symbolic", "Use this build and launch");
@@ -339,7 +406,10 @@ fn populate(view: &Rc<View>) {
         let (status_for_remove, weak_for_remove) = (status.clone(), weak.clone());
         remove.connect_clicked(move |_| match store::remove_in(&root, &version, &pinned_anywhere) {
             Ok(()) => repopulate_soon(&weak_for_remove),
-            Err(e) => show_status(&status_for_remove, "The build was not removed", &e),
+            Err(e) => {
+                tracing::warn!(target: "update", "Roblox {version} was not removed: {e}");
+                show_status(&status_for_remove, "The build was not removed", &e)
+            }
         });
         row.add_suffix(&remove);
 
@@ -350,38 +420,85 @@ fn populate(view: &Rc<View>) {
     }
     list.add(&status);
 
-    if entries.is_empty() {
-        let row = adw::ActionRow::builder()
-            .title("No builds kept yet")
-            .subtitle("Cordial keeps a build here once it knows which version it is, which happens the next time Roblox launches or updates.")
-            .build();
-        row.set_subtitle_lines(3);
-        list.add(&row);
-    }
-    add_group(view, list);
+    view.note.set_visible(!entries.is_empty());
 
-    if !entries.is_empty() {
-        let note = adw::PreferencesGroup::builder()
-            .description(
-                "Cordial keeps the newest build, the one before it, any build a profile is pinned to and any a client is running. Removing one does not touch Sober's files.",
-            )
-            .build();
-        add_group(view, note);
+    list.add(&view.meter_row);
+    // The last row, the same on every runtime's list: it opens the mirror's
+    // versions as plain rows in a dialog.
+    let more = adw::ActionRow::builder()
+        .title("Download a build…")
+        .subtitle("Signature-checked before Cordial keeps it; it becomes this profile's build.")
+        .activatable(true)
+        .build();
+    more.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+    let weak_more = weak.clone();
+    more.connect_activated(move |row| {
+        if let Some(view) = weak_more.upgrade() {
+            open_download_dialog(&view, row);
+        }
+    });
+    list.add(&more);
+    for row in &view.acquire {
+        list.add(row);
     }
-
-    page.add(&view.downloads);
-    fill_downloads(view, &entries, &profile_dir);
+    list.add(&view.acquire_meter);
+    refresh_download_dialog(view);
 }
 
-fn add_group(view: &Rc<View>, group: adw::PreferencesGroup) {
-    if let Some(page) = view.page.upgrade() {
-        page.add(&group);
+/// The mirror's versions in a dialog. No architecture is named: the provider
+/// already filters by the host's ABI.
+fn open_download_dialog(view: &Rc<View>, from: &adw::ActionRow) {
+    tracing::debug!(target: "update", "Cordial (android) download dialog opened");
+    let rows = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
+    rows.add_css_class("boxed-list");
+    *view.download_rows.borrow_mut() = Some(rows.clone());
+    refresh_download_dialog(view);
+
+    let group = adw::PreferencesGroup::new();
+    group.add(&rows);
+    let page = adw::PreferencesPage::new();
+    page.add(&group);
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+    toolbar.set_content(Some(&page));
+    let dialog =
+        adw::Dialog::builder().title("Download a build").content_width(480).content_height(560).child(&toolbar).build();
+    let weak = Rc::downgrade(view);
+    dialog.connect_closed(move |_| {
+        if let Some(view) = weak.upgrade() {
+            *view.download_rows.borrow_mut() = None;
+        }
+    });
+    dialog.present(Some(from));
+}
+
+/// Refills the dialog's list, if it is open.
+fn refresh_download_dialog(view: &Rc<View>) {
+    if view.download_rows.borrow().is_none() {
+        return;
     }
-    view.groups.borrow_mut().push(group);
+    let Ok(profile_dir) = profile::dir(&view.config.borrow().profile) else { return };
+    fill_downloads(view, &store::list(), &profile_dir);
+}
+
+/// Adds to the Android runtime's row and remembers what it added, so the next
+/// `populate` can take it all out again.
+struct Rows<'a>(&'a Rc<View>);
+
+impl Rows<'_> {
+    fn add(&self, widget: &impl IsA<gtk::Widget>) {
+        self.0.android.add_row(widget);
+        self.0.android_rows.borrow_mut().push(widget.clone().upcast());
+    }
+}
+
+fn failed_listing_row(why: &str) -> adw::ActionRow {
+    // `why` quotes the mirror's address, and an `&` in markup blanks the subtitle.
+    adw::ActionRow::builder().title("Could not list versions to download").subtitle(why).use_markup(false).build()
 }
 
 fn fill_downloads(view: &Rc<View>, entries: &[Entry], profile_dir: &Path) {
-    let rows = &view.download_rows;
+    let Some(rows) = view.download_rows.borrow().clone() else { return };
     while let Some(child) = rows.first_child() {
         rows.remove(&child);
     }
@@ -398,8 +515,7 @@ fn fill_downloads(view: &Rc<View>, entries: &[Entry], profile_dir: &Path) {
             return;
         }
         Offer::Failed(why) => {
-            let row = adw::ActionRow::builder().title("Could not list versions to download").subtitle(why).build();
-            row.set_subtitle_lines(4);
+            let row = failed_listing_row(why);
             let retry = icon_button("view-refresh-symbolic", "Ask again");
             retry.connect_clicked(move |_| {
                 if let Some(view) = weak.upgrade() {
@@ -423,32 +539,30 @@ fn fill_downloads(view: &Rc<View>, entries: &[Entry], profile_dir: &Path) {
     }
 
     let busy = view.busy.borrow();
+    let broken = cordial_update::broken::kept(&store::root());
     for available in offered {
         let row = adw::ActionRow::builder().title(format!("Roblox {}", available.name)).build();
-        match &*busy {
-            Some((name, cancel)) if *name == available.name => {
-                let stop = icon_button("process-stop-symbolic", "Stop the download");
-                let cancel = cancel.clone();
-                stop.connect_clicked(move |b| {
-                    cancel.stop();
-                    b.set_sensitive(false);
-                });
-                row.add_suffix(&stop);
-            }
-            other => {
-                let download = icon_button("folder-download-symbolic", "Download this build and use it");
-                // One at a time: they would share the store's staging directory,
-                // and the second is refused by its lock anyway.
-                download.set_sensitive(other.is_none());
-                let (available, profile_dir, weak) = (available.clone(), profile_dir.to_path_buf(), weak.clone());
-                download.connect_clicked(move |_| {
-                    if let Some(view) = weak.upgrade() {
-                        start_download(&view, available.clone(), profile_dir.clone());
-                    }
-                });
-                row.add_suffix(&download);
-            }
+        if broken.lists(&available.name) {
+            row.set_subtitle(KNOWN_BROKEN);
         }
+        let running = match &*busy {
+            Some((name, cancel)) if *name == available.name => Some(cancel.clone()),
+            _ => None,
+        };
+        let download = download_button("Download this build and use it", running.clone(), busy.is_some());
+        if running.is_none() {
+            let (available, profile_dir, weak) = (available.clone(), profile_dir.to_path_buf(), weak.clone());
+            download.connect_clicked(move |button| {
+                // The meter is in the runtime's row, so the dialog's job is done.
+                if let Some(dialog) = button.ancestor(adw::Dialog::static_type()).and_downcast::<adw::Dialog>() {
+                    dialog.close();
+                }
+                if let Some(view) = weak.upgrade() {
+                    start_download(&view, available.clone(), profile_dir.clone());
+                }
+            });
+        }
+        row.add_suffix(&download);
         rows.append(&row);
     }
 }
@@ -459,11 +573,12 @@ fn start_download(view: &Rc<View>, version: Available, profile_dir: PathBuf) {
     }
     let cancel = Arc::new(Cancel::new());
     *view.busy.borrow_mut() = Some((version.name.clone(), cancel.clone()));
+    view.meter_row.set_visible(true);
     view.meter.start();
     repopulate_soon(&Rc::downgrade(view));
 
     let (meter, finished, weak) = (view.meter.clone(), view.meter.clone(), Rc::downgrade(view));
-    crate::updater::on_worker_reporting(
+    crate::worker::on_worker_reporting(
         move |report: &dyn Fn(provider::Progress)| {
             provider::obtain_into_store(&version, &store::root(), &cancel, &mut |p| report(p))
         },
@@ -496,13 +611,8 @@ fn show_status(status: &adw::ActionRow, title: &str, detail: &str) {
     status.set_visible(true);
 }
 
-/// Clicking the row makes it this profile's build; play does that and then
-/// launches.
-///
-/// Play writes the pin rather than overriding one launch. ADR-033 left a
-/// per-launch override out on purpose -- cheap to add, impossible to take away
-/// -- so pressing play on an old build leaves the profile on it, and the tick
-/// moving to that row is what says so.
+/// Clicking the row makes it this profile's build; play also launches. Play
+/// writes the pin: ADR-033 left a per-launch override out on purpose.
 fn connect_use(
     row: &adw::ActionRow,
     play: &gtk::Button,
@@ -517,10 +627,19 @@ fn connect_use(
         move || -> bool {
             match profile::set_pinned_version(&profile_dir, version.as_deref()) {
                 Ok(()) => {
+                    // A row in this runtime's list launches this runtime, whatever
+                    // the Settings picker said last: the button sits inside it.
+                    if let Some(view) = view.upgrade() {
+                        let changed = view.config.borrow_mut().game_runtime.take().is_some();
+                        if changed && let Err(e) = crate::shell_config::save(&view.config_path, &view.config.borrow()) {
+                            tracing::warn!(target: "settings", "could not save the runtime choice: {e}");
+                        }
+                    }
                     repopulate_soon(&view);
                     true
                 }
                 Err(e) => {
+                    tracing::warn!(target: "settings", "could not save the Roblox version choice: {e}");
                     show_status(&status, "The choice was not saved", &e);
                     false
                 }
@@ -569,6 +688,7 @@ mod tests {
             signer: None,
             provenance: None,
             version_code: None,
+            known_broken: false,
         }
     }
 
@@ -618,5 +738,13 @@ mod tests {
     fn the_active_row_leads_with_being_active() {
         assert_eq!(subtitle(true, "118.7 MB"), "Active — used on launch · 118.7 MB");
         assert_eq!(subtitle(false, "118.7 MB"), "118.7 MB");
+    }
+
+    #[test]
+    #[ignore = "needs a display; run alone with --ignored"]
+    fn why_listing_failed_is_shown_as_written() {
+        adw::init().unwrap();
+        let why = "could not reach https://m.example.invalid/app_version?hl=en-US&package_name=x";
+        assert!(crate::shows(&failed_listing_row(why), why));
     }
 }

@@ -221,7 +221,149 @@ repro above stands on that directory faked into existence with an extra
 bwrap layer wrapped around the outside, purely for the test, and that
 scaffolding itself has not been ruled out as the cause. The path-bind defect
 this ADR set out to fix is fixed; the web view is a fix and a new, separate,
-still-open question, not a fix and a close.
+still-open question, not a fix and a close. (Cause found since: next section.)
+
+## libwayland-client is the host's (2026-12-18, #153)
+
+linuxdeploy's excludelist drops `libwayland-client.so.0` because Mesa breaks
+when an older copy is bundled. The closure step above copied Ubuntu 24.04's
+1.22 back in. Mesa 26's Vulkan and EGL drivers need newer symbols, such as
+`wl_display_create_queue_with_name`, so neither loaded and the game window
+stayed blank. The library is now on the never-bundle list, and the build fails
+if anything on that list is in the AppDir's `usr/lib`.
+
+Measured on Arch (Wayland 1.26.0, Mesa 26.3.2, RX 6800 XT) with the v0.35.3
+AppImage extracted, against a copy with only that file removed:
+
+| | as shipped | without it |
+|---|---|---|
+| `--doctor` | `VK_ERROR_INCOMPATIBLE_DRIVER` | RADV, Vulkan 1.4.363 |
+| Engine, 2 signed-out launches each | `Unable to create Vulkan instance`, `eglGetDisplay 300c` | `Vulkan Device: AMD Radeon RX 6800 XT` |
+| WebKitGTK's MiniBrowser, 2 runs each | aborts, `EGL_BAD_PARAMETER` | no abort |
+
+So the web view's abort had the same cause. Two things are still open there:
+nobody has looked at a drawn page, and on a host with no
+`/usr/lib/x86_64-linux-gnu`, such as Arch, AppRun binds nothing and
+`WebKitNetworkProcess` is not found. These runs faked that directory.
+
+`libwayland-egl`, `-cursor` and `-server` stay bundled, because GTK or
+WebKitGTK needs them and a host may lack one. That is safe: Mesa 26.3.2's
+Vulkan and EGL drivers do not link them. The cost of leaving out
+`libwayland-client` is that a host without it, such as the bare `ubuntu:24.04`
+container measured above, can no longer start the AppImage.
+
+## The web view on Arch, and TLS (2026-12-21)
+
+The v0.36.2 AppImage on Arch had two faults. `WebKitNetworkProcess` was not
+found, because AppRun's whole wrap was gated on `/usr/libexec`, which Arch has
+not got, so it was skipped without a word. With the helpers in place, HTTPS
+failed: no GIO TLS module was bundled, and the bundled GIO looks for one in
+`/usr/lib/x86_64-linux-gnu/gio/modules`, which only Debian-family hosts have.
+
+A third fault hid the fix for Debian. AppRun bound `injected-bundle` inside the
+directory it had just bound from the AppDir, which did not contain one. In an
+extracted AppDir bwrap creates it. In a mounted image it cannot (`Can't create
+file .../injected-bundle: Read-only file system`, measured on the v0.36.2 image
+mounted with `--appimage-mount` under a simulated Debian layout), so the wrap
+was dropped. The measurements above used extracted AppDirs and missed it.
+
+What changed:
+
+- AppRun makes one tmpfs overlay, on the multiarch directory where there is one
+  and on `/usr/lib` where there is not. The loader goes behind an overlayfs on
+  Arch and Fedora. That was rejected earlier as having no gain; it now does.
+- The Fedora-path binds are gone. The bundled library names only the multiarch
+  path.
+- The injected bundle ships inside `usr/libexec/webkitgtk-6.0`.
+- The build compiles bubblewrap 0.13.1 from a pinned tarball. Ubuntu 24.04's is
+  0.9.0 and `--overlay-src` arrived in 0.11, so the bundled copy could not make
+  this namespace and a host without its own got no web windows.
+- `libgiognutls.so` ships in `usr/lib/gio/modules`, named by
+  `GIO_EXTRA_MODULES`. The proxy modules in the same package are left out, so
+  the desktop's proxy settings are still not read by the web view.
+
+Measured on Arch with the v0.36.2 AppDir, `cordial-shell` replaced by the
+bundled MiniBrowser, on `gtk4-broadwayd`. The page fetched
+`https://example.com/` and `https://expired.badssl.com/`. The module is Ubuntu
+24.04's own `libgiognutls.so`, and the AppDir was bound read-only. The first and
+last rows were run twice; the middle one once, by the same method:
+
+| | example.com | expired certificate |
+|---|---|---|
+| as shipped | no page, `WebKitNetworkProcess` not found | |
+| new AppRun, no module | fails | fails |
+| new AppRun, module | loads | refused |
+
+Asked directly, the bundled libgio gives `GTlsBackendGnutls` with that module
+and `GDummyTlsBackend` as shipped.
+
+With this host's bwrap hidden, and again with Ubuntu's 0.9.0 in its place, the
+bundled 0.9.0 left `WebKitNetworkProcess` not found. The bundled 0.13.1 loaded
+example.com and refused the expired certificate in both cases (one run each).
+
+Simulated Fedora and Debian layouts put the helpers and bundle at the multiarch
+path. `--doctor` gave the same report inside and outside the namespace on an
+RX 6800 XT. Not tried: a real Fedora or Debian host, Roblox's sign-in, and
+accelerated drawing.
+
+`tools/appimage-web-check.py` now repeats this on every AppImage CI builds, on
+Arch, Fedora and Ubuntu containers without WebKitGTK or bubblewrap, and a
+release waits for it. It fails on v0.36.2, and on an image with only the TLS
+module removed, only the bundle back in its old place, or only the old
+`/usr/libexec` condition. CI turns Ubuntu's namespace restriction off for it; what
+happens with the restriction on is in the next section.
+
+Still limited:
+
+- A host with something mounted under `/usr/lib` cannot be overlaid either
+  (measured with a tmpfs on `/usr/lib/modules`).
+- The bundled GnuTLS reads `/etc/ssl/certs/ca-certificates.crt`. Arch and
+  Debian have it. So does a fresh Fedora 44, but one upgraded from 42 or 43 can
+  lack it ([Red Hat bug 2461749](https://bugzilla.redhat.com/show_bug.cgi?id=2461749),
+  open when read). Verification then fails rather than being skipped.
+- `GIO_EXTRA_MODULES` reaches programs Cordial starts, as `LD_LIBRARY_PATH` and
+  `XDG_DATA_DIRS` already do. Nothing scrubs any of them.
+- Arch is now wrapped, so what Cordial starts there runs in a user namespace
+  with `no_new_privs`, as it already did on Fedora and Debian.
+
+## Ubuntu's restriction ends the process (2026-12-31)
+
+An earlier version of this file inferred that Ubuntu 24.04 and newer refuse the
+namespace. They do, and the result was worse than a window that fails: WebKitGTK
+treats a failed bubblewrap as fatal, so the program that opened the page ends. In
+Cordial that is the game.
+
+Measured in virtual machines made from Ubuntu's own cloud images, with
+`kernel.apparmor_restrict_unprivileged_userns` at its default of 1. The v0.37.8
+AppDir opened a local page in its MiniBrowser, as in the section above. The
+`.deb` row is a program with no AppArmor profile using the distribution's
+WebKitGTK, which is what the package's is:
+
+| | restricted | restriction off |
+|---|---|---|
+| 24.04, AppImage, host without WebKitGTK | ends, `Failed to spawn child process` (2 of 2) | page loads (2 of 2) |
+| 24.04, AppImage, host with WebKitGTK, as the desktop has | ends, `Failed to fully launch dbus-proxy` | not run |
+| 24.04, `.deb` | ends, the same way | page loads |
+| 26.04, AppImage, with and without the host's WebKitGTK | ends, the same way | not run |
+| 26.04, `.deb` | page loads | not run |
+
+26.04 ships a profile for `/usr/bin/bwrap`, so one layer works. AppRun's namespace
+is that layer, and the profile refuses WebKitGTK's sandbox inside it.
+
+In the game itself, signed out, in a container on GitHub's Ubuntu 24.04 runner with
+the restriction on, one run each: clicking Terms ended 0.37.8 with SIGTRAP. The
+build with the check below stayed up and showed its message.
+
+Cordial now asks first (`crates/cordial-host-core/src/web_sandbox.rs`) and shows a
+message in place of the window, and `--doctor` warns. No page opens that did not
+before. Two ways to make them open were left alone:
+
+- `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1` would run Roblox's pages, and
+  whatever they load, with the user's own access to their files.
+- An AppArmor profile that allows namespaces is what Ubuntu ships for its own
+  browsers, and would fix the `.deb`. It loosens a system setting for Cordial and
+  an AppImage cannot install one, so it is a decision of its own. Taken for the
+  `.deb` in [ADR-108](ADR-108-an-apparmor-profile-in-the-deb.md).
 
 ## What this does not do
 
@@ -229,6 +371,8 @@ still-open question, not a fix and a close.
 still says Ubuntu 24.04 fails on the `v4_20` floor; the floor has since moved,
 which may make that job's own base choice worth revisiting, but that is a
 separate change with its own verification and is out of scope here.
+**Superseded 2026-12-22:** the `.deb` now builds on 24.04 too, because 25.10 went
+out of support in July 2026.
 
 **It does not re-verify the web view end-to-end on this base.** See above —
 flagged, not silently carried forward, and not blocking the measurements this

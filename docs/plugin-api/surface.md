@@ -52,16 +52,19 @@ You cannot withdraw or update a notification. Cordial picks the portal id (`cord
 | Parameter | Type | Required | Notes |
 |---|---|---|---|
 | `client_id` | string | yes | A Discord application snowflake, ASCII digits only |
-| `details` | string | no | First line, at most 128 characters |
-| `state` | string | no | Second line, at most 128 characters |
+| `details` | string | no | First line, at most 128 characters. Under 2 shows no line. |
+| `state` | string | no | Second line, at most 128 characters. Under 2 shows no line. |
 | `start` | integer | no | Unix seconds. Alone it shows an elapsed counter. |
 | `end` | integer | no | Unix seconds. With `start` it shows a countdown. |
 | `large_image_key` | string | no | A key Cordial issued, not a URL. An empty string clears the picture. |
-| `large_text` | string | no | Hover text |
+| `large_text` | string | no | Hover text. Left out under 2 characters. |
 | `small_image_key` | string | no | As `large_image_key` |
-| `small_text` | string | no | Hover text |
+| `small_text` | string | no | Hover text. Left out under 2 characters. |
 | `place_id` | integer | no | The experience being played. Cordial turns it into buttons. |
 | `job_id` | string | no | The server instance, a UUID. Needed for a "Join server" button. |
+| `cordial_button` | boolean | no | `false` leaves out Cordial's own button. Default `true`. |
+| `join_label`, `page_label`, `cordial_label` | string | no | Text for the join, game page and Cordial buttons, 1 to 32 characters (an emoji counts as two). The links stay Cordial's. |
+| `cordial` | any | no | Accepted and ignored, so the [`game.presence`](events.md#core-events) payload can be passed straight back |
 
 Returns `null`. Cordial assembles Discord's `timestamps` and `assets` sub-objects itself from the flat fields. A key that nothing has resolved renders as no picture. A plugin cannot set a button link: Cordial builds `roblox://experiences/start?placeId=…&gameInstanceId=…` itself, offers the join button only when a `job_id` is present, and falls back to the game page.
 
@@ -153,13 +156,12 @@ The usual case costs no round trip: the document arrives in the `cordial/init` h
 | `settings must be a JSON object` | An array, number or string |
 | `settings are 1234567 bytes; the limit is 1048576` | Capped at one mebibyte, measured on the pretty-printed text |
 | `<path> is not a JSON object` or `<path> is not usable (…)` | The file on disk is unreadable. Reported rather than answered as empty, so you do not overwrite what the user had. |
-| `settings.get needs an open profile; this Cordial has no settings store` | Only from the test `Session` built without a profile |
 
 A write goes to `settings.json.new` and is renamed, so a plugin killed mid-write leaves the previous document.
 
 ## Preferences: the user's answers
 
-You declare fields in `plugin.json` and Cordial builds the page. There is no capability for declaring: declaring a field is how you get a page ([ADR-020](../adr/ADR-020-declarative-plugin-preferences.md)).
+You declare fields in `plugin.json` and Cordial builds the page. There is no capability for declaring: declaring a field is how you get a page ([ADR-096](../adr/ADR-096-plugin-pages.md)).
 
 ```json
 {
@@ -174,19 +176,30 @@ You declare fields in `plugin.json` and Cordial builds the page. There is no cap
     { "key": "mode", "type": "choice", "title": "Mode", "default": "slow",
       "options": [ { "value": "slow", "label": "Slow" },
                    { "value": "fast", "label": "Fast" } ] },
-    { "key": "note", "type": "text", "title": "Note", "default": "" }
-  ]
+    { "key": "note", "type": "text", "title": "Note", "default": "",
+      "show-when": { "key": "mode", "is": "fast" } },
+    { "key": "words", "type": "list", "title": "Words", "default": ["one", "two"] }
+  ],
+  "preview": { "file": "preview.svg", "description": "What the picture shows",
+               "samples": { "name": "Example" } }
 }
 ```
 
 | `type` | Row | Its own keys |
 |---|---|---|
 | `bool` | `AdwSwitchRow` | `default` |
-| `int` | `AdwSpinRow` | `default`, `minimum`, `maximum`, `step` |
+| `int` | `AdwSpinRow`, or a slider with `"slider": true` | `default`, `minimum`, `maximum`, `step`, `slider` |
 | `choice` | `AdwComboRow` | `default`, `options` of `{value,label}` |
 | `text` | `AdwEntryRow` | `default` |
+| `list` | `AdwExpanderRow` the user adds lines to and removes them from | `default`, an array of strings |
 
-Every field takes `key` and `title`, and optionally `description` and `group`. Fields sharing a `group` become one group on the page, in order of first appearance, with ungrouped fields first. In a `choice`, `value` is what lands in the document and `label` is prose, so renaming a label does not reset anybody's choice.
+Every field takes `key` and `title`, and optionally `description`, `group` and `show-when`. Fields sharing a `group` become one group on the page, in order of first appearance, with ungrouped fields first. In a `choice`, `value` is what lands in the document and `label` is prose, so renaming a label does not reset anybody's choice.
+
+**`show-when`** puts a row on the page only while an earlier row has the answer in `is`. A hidden row keeps its answer and you still receive it, so check the other key as well.
+
+**`preview`** is an SVG file in your plugin's folder, drawn at the top of the page and again whenever an answer changes. `{{key}}` in the file becomes that answer: a switch is `1` or `0` (use it as an `opacity`), a list is joined with commas, and anything typed is escaped. `{{key|other}}` draws `other` while the answer is empty. `samples` is optional, for a plugin that fills `{name}` in text answers itself: with it, `{name}` is drawn as its sample, and an answer naming anything else counts as empty. It is a picture, so links, scripts and files it refers to do nothing. The finished example is [`tests/fixtures/page`](../../crates/cordial-plugins/tests/fixtures/page/plugin.json).
+
+Cordial puts a line above every plugin's page saying which plugin it belongs to, and never to enter a password there.
 
 The manifest is refused at install, by name with the key quoted, if any of these fails:
 
@@ -197,7 +210,11 @@ The manifest is refused at install, by name with the key quoted, if any of these
 | A non-empty `title` with no control characters; the same for `description`, `group` and every option `label` where present |
 | `int`: `minimum` no greater than `maximum`, a `default` inside the range, `step` greater than zero if given |
 | `choice`: at least one option, no two sharing a `value`, a `default` that is one of them |
+| `int` with `slider`: both `minimum` and `maximum` |
 | `text`: a `default` of at most 4 KiB with no control characters |
+| `list`: at most 32 items, no two the same, each a non-empty line of at most 200 characters |
+| `show-when`: `key` names an earlier field, and `is` is an answer that field can have |
+| `preview`: at least one field, a `file` inside the plugin's folder and a `description`. A file over 256 KiB is not drawn. |
 
 Length caps on drawable text are bytes, not codepoints, so 150 characters in a non-Latin script can be refused by a message saying "at most 200 characters". Your words are drawn as text, never markup, and a control character anywhere refuses the whole plugin rather than being stripped.
 
@@ -209,11 +226,14 @@ const prefs = (await call("preferences.get")).result;
 
 **The document is always complete and valid**: every declared key is present and every value fits its declaration. No `?? default` and no range checks. A saved value that no longer fits your manifest falls back to the current default and Cordial logs `plugin <id>: preference …`. Keys nothing declares are dropped. A plugin that declares no fields and holds `settings.read` gets `{}`; `null` still means not granted.
 
-**There is no `preferences.set`.** A plugin that could rewrite the answers could have the page show its choice back as the user's. Your own state goes in `settings.json`. You cannot draw the page yourself: you are a separate process with no display, and one able to draw in Cordial's window could imitate its sign-in dialog.
+**There is no `preferences.set`.** A plugin that could rewrite the answers could have the page show its choice back as the user's. Your own state goes in `settings.json`. Your code cannot draw on the page: it is a separate process with no display.
 
 ## Asset overlays: `assets.override`
 
 A plugin, or the user directly, may supply files that resolve in place of Roblox's own for the same name. Nothing is written into the APK or into anything extracted from it, so there is no cleanup: stop consulting a root and the original resolves again ([ADR-010](../adr/ADR-010-plugin-asset-overlays.md), which reverses [ADR-004](../adr/ADR-004-plugin-asset-overrides.md)).
+
+> [!NOTE]
+> Plugin overlays work with Cordial (android) only. With [Cordial (rosemary)](../cordial-rosemary.md), the macOS client, `assets.override` answers with an error, a plugin's shipped `overlay/` is not applied, and only your own overlay folder is.
 
 ### Two routes
 
@@ -236,6 +256,7 @@ await call("assets.override", { clear: true });
 | Refusal | Cause |
 |---|---|
 | `"../../etc" must be a path inside the plugin's own directory` | Absolute path or `..`. Refused rather than rewritten, as a manifest's `entry` is. |
+| `the macOS client cannot replace assets from a plugin, so nothing was registered` | The game is running on Cordial (rosemary). Carry on without the overlay. |
 
 The directory does not have to exist: registering a missing one succeeds and contributes no files. If an overlay appears to do nothing, check the path first. Your root is unregistered when your process ends, however it ends.
 
@@ -247,8 +268,8 @@ Roots form a stack, lowest first: every plugin in registration order, then the u
 
 | | |
 |---|---|
-| **Can be replaced** | Anything under the APK's `assets/` tree that the engine reads through `AAssetManager`: textures, sounds, fonts, models. Lookup checks the process cache, then the overlay stack, then the archive. |
-| **Cannot, today** | Anything the engine opens by a real filesystem path. The resolver exists and is tested, but `native/system_paths.cpp` is not wired, and it must be wired for `stat`, `open`, `fopen` and `access` together. Assume the `AAssetManager` route only. |
+| **Can be replaced** | Anything under the APK's `assets/` tree that the engine reads, through `AAssetManager` or by file path: textures, sounds, fonts, models. Lookup checks the process cache, then the overlay stack, then the archive. |
+| **Partly** | By file path, a folder listing does not show a file only your overlay has, `realpath` never names your file, and a link to an asset from outside the asset folder (the run directory's `exe/cacert.pem`) still reads the original. |
 | **Cannot, ever** | Writes. Reads resolve to the overlay and writes go to the original. |
 | **Cannot** | Anything outside the asset tree. It is not a general filesystem redirect. |
 

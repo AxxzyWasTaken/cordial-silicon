@@ -1,17 +1,12 @@
 //! Re-delivering the surface and platform parameters to a running engine.
 //!
-//! The two `nativeAppBridgeV2UpdateSurface{App,Game}WithPlatformParams` natives
-//! are what the Java side calls whenever a `SurfaceView` it owns changes, and
-//! Sober's log shows them again well after startup, not once. Cordial calls them
-//! at start (`bin/load.rs`) and never again.
-//!
-//! This exists to run one experiment on a client already in the state under
-//! investigation: after a join through the app shell's own Play button, a new
-//! game DataModel is created inside the running engine, and nothing here hands
-//! it the parameters a Java `SurfaceView` callback would have. Whether that is
-//! why WASD and Space do nothing there is `INFERRED` until a client in that
-//! state is seen to recover from this call, so it is reachable only through the
-//! development control socket's `updatesurface` verb.
+//! The Java side calls `nativeAppBridgeV2UpdateSurface{App,Game}WithPlatformParams`
+//! whenever a `SurfaceView` it owns changes, well after startup too. Cordial
+//! calls them at start (`bin/cordial-run/`), again for the app when a session ends
+//! (`game_launch`), and on demand through the development control socket's
+//! `updatesurface` verb. That verb is an experiment: whether a missing delivery
+//! is why WASD and Space do nothing after a join from the app shell's Play
+//! button is `INFERRED` until a client in that state recovers from it.
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Mutex;
@@ -20,7 +15,7 @@ static UPDATE_APP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static UPDATE_GAME: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static GEOMETRY: Mutex<Option<(String, i32, i32)>> = Mutex::new(None);
 
-/// Remember the natives and the arguments `load.rs` delivered them with, so a
+/// Remember the natives and the arguments `bin/cordial-run/` delivered them with, so a
 /// later call builds the same objects.
 pub fn register(app: *mut c_void, game: *mut c_void, assets: &str, width: i32, height: i32) {
     UPDATE_APP.store(app, Ordering::Relaxed);
@@ -51,8 +46,8 @@ pub fn redeliver(app: bool, game: bool) -> Vec<String> {
             continue;
         }
         // SAFETY: `ptr` was resolved by symbol lookup against the loaded
-        // libroblox.so in `load.rs` and the library is never unloaded.
-        let r = unsafe { cordial_linker_sys::game_activity::appbridge_update_surface(ptr, &assets, w, h, is_game) };
+        // libroblox.so in `bin/cordial-run/` and the library is never unloaded.
+        let r = unsafe { cordial_native::game_activity::appbridge_update_surface(ptr, &assets, w, h, is_game) };
         said.push(match r {
             Ok(()) => format!("{which}: delivered at {w}x{h}"),
             Err(e) => format!("{which}: failed: {e}"),

@@ -1,26 +1,11 @@
 // Android's `/system` tree, served from a directory Cordial owns.
 //
-// Roblox asks the platform for `/system/fonts/NotoSansCJK-Regular.ttc`. On
-// Android that always exists. On a Linux host there is no `/system` at all, the
-// lookup fails, and the engine turns the failure into an *empty* path and throws
-// during app startup:
-//
-//     RBXCRASH: UnhandledException (St13runtime_error Path does not exist: "")
-//
-// Which is a genuinely hard failure to read from the outside — the exception
-// names no path, because by then there isn't one. It was found by tracing the
-// path-taking libc calls and noticing that the same thread stats the font, gets
-// -1, and immediately stats "" three times.
-//
-// Serving `/system` is not a workaround for a Roblox bug. It is part of what an
-// Android runtime owes the code it hosts, exactly like `AAssetManager` or
-// `ALooper`. Cordial owns the symbol table, so the redirect belongs at the libc
-// boundary rather than anywhere near the engine.
-//
-// Written in C++ because `open` is variadic, and forwarding a C variadic to the
-// real `open` is the one thing C does better here — the same reason liblog.cpp
-// is C++.
+// Without it the engine turns a failed `/system/fonts/...` lookup into an *empty*
+// path and throws at startup (`Path does not exist: ""`). The redirect is at the
+// libc boundary, since Cordial owns the symbol table. C++ because `open` is
+// variadic.
 
+#include <atomic>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdio>
@@ -37,6 +22,8 @@
 #include <cstdint>
 #include <unistd.h>
 
+#include "cordial_log.h"
+
 namespace {
 
 /// The host directory standing in for `/system`. Set once from Rust before the
@@ -44,15 +31,13 @@ namespace {
 char g_root[PATH_MAX];
 size_t g_root_len = 0;
 
-/// `CORDIAL_TRACE_PATHS=1`. Every function here is fixed-arity except `open`,
-/// which is forwarded properly, so this is safe to leave on — unlike
-/// `CORDIAL_TRACE=1`, which wraps variadics with fixed-arity declarations and
-/// makes the engine abort.
+/// `CORDIAL_LOG=linker::paths=trace`, set from Rust by `cordial_set_path_trace`
+/// so an untraced call costs one bool. Safe to leave on: only `open` is
+/// variadic and it is forwarded properly, unlike `CORDIAL_TRACE=1`, which makes
+/// the engine abort.
 ///
-/// These wrappers are the only place the path calls are intercepted. An earlier
-/// version had a second set in `trace.rs`; because both landed in the same
-/// symbol map the tracing copy silently won and the redirect never ran, which
-/// looked exactly like the redirect not working.
+/// Keep these the only interception of the path calls: a second set in
+/// `trace.rs` can win the symbol map, and then the redirect never runs.
 bool g_trace = false;
 
 void trace(const char* call, const char* path, const char* result) {
@@ -62,7 +47,7 @@ void trace(const char* call, const char* path, const char* result) {
     // The thread id is not decoration: Roblox spreads this work over twenty-odd
     // threads, and a single interleaved log invites reading two unrelated calls
     // as cause and effect.
-    std::fprintf(stderr, "[paths] tid=%ld %s(\"%s\") = %s\n",
+    cordial_logf(CORDIAL_LOG_TRACE, "linker::paths", "tid=%ld %s(\"%s\") = %s",
                  (long)::syscall(SYS_gettid), call, path ? path : "(null)", result);
 }
 
@@ -75,10 +60,8 @@ void trace_i(const char* call, const char* path, long r) {
     trace(call, path, b);
 }
 
-/// Rewrite `/system/<rest>` to `<root>/<rest>`.
-///
-/// Returns null when the path is not under `/system`, which is the overwhelming
-/// majority of calls — the cost on that path is one `strncmp`.
+/// Rewrite `/system/<rest>` to `<root>/<rest>`, or null when not under
+/// `/system`.
 const char* remap(const char* path, char* buf, size_t n) {
     if (!path || g_root_len == 0) {
         return nullptr;
@@ -94,106 +77,119 @@ const char* remap(const char* path, char* buf, size_t n) {
     return buf;
 }
 
-#define REMAP(path)                          \
-    char _buf[PATH_MAX];                     \
-    const char* _p = remap(path, _buf, sizeof _buf); \
-    const char* real = _p ? _p : (path)
+/// The asset overlay resolver, `cordial_overlay_resolve` in `android/asset.rs`. A
+/// pointer rather than an `extern` reference because this file is also linked into
+/// targets without `cordial-runtime`.
+using OverlayResolver = int (*)(const char*, int, char*, size_t);
+std::atomic<OverlayResolver> g_overlay{nullptr};
+
+/// Whether an overlay answers `path`, written to `buf`. Keeps `errno`: the lookup
+/// may touch the filesystem, and the caller's call has not happened yet.
+bool overlaid(const char* path, bool write, char* buf, size_t n) {
+    const OverlayResolver resolve = g_overlay.load(std::memory_order_relaxed);
+    if (!resolve || !path) {
+        return false;
+    }
+    const int saved = errno;
+    const int hit = resolve(path, write, buf, n);
+    errno = saved;
+    return hit != 0;
+}
+
+/// The path a call should actually use: the `/system` stand-in, else an overlay
+/// file, else the path as given. Every wrapper but `realpath` goes through here,
+/// so that a size and the bytes cannot come from different files (ADR-021).
+const char* redirect(const char* path, bool write, char* buf, size_t n) {
+    if (const char* system = remap(path, buf, n)) {
+        return system;
+    }
+    return overlaid(path, write, buf, n) ? buf : path;
+}
+
+#define REDIRECT(path, write)  \
+    char _buf[PATH_MAX];       \
+    const char* real = redirect(path, write, _buf, sizeof _buf)
 
 int s_stat(const char* path, struct stat* out) {
-    REMAP(path);
+    REDIRECT(path, false);
     int r = ::stat(real, out);
     trace_i("stat", real, r);
     return r;
 }
 
 int s_lstat(const char* path, struct stat* out) {
-    REMAP(path);
+    REDIRECT(path, false);
     int r = ::lstat(real, out);
     trace_i("lstat", real, r);
     return r;
 }
 
 int s_access(const char* path, int mode) {
-    REMAP(path);
+    REDIRECT(path, (mode & W_OK) != 0);
     int r = ::access(real, mode);
     trace_i("access", real, r);
     return r;
 }
 
 DIR* s_opendir(const char* path) {
-    REMAP(path);
+    REDIRECT(path, false);
     DIR* d = ::opendir(real);
     trace(d ? "opendir" : "opendir!", real, d ? "ok" : "null");
     return d;
 }
 
+/// The one wrapper that never answers with the overlay's location: a later write
+/// there would not be seen as an asset write and would land on the plugin's
+/// file. It answers for the original, or for an overlay-only name, the path as
+/// asked.
 char* s_realpath(const char* path, char* resolved) {
-    REMAP(path);
+    char system[PATH_MAX];
+    const char* remapped = remap(path, system, sizeof system);
+    const char* real = remapped ? remapped : path;
+    // **Never let glibc `malloc` the result**: the engine frees with its own
+    // mimalloc, which faults on a pointer it did not issue. So `realpath(path,
+    // NULL)` resolves into a stack buffer for the trace and reports failure.
+    // `vasprintf` and `getcwd(NULL, n)` likewise, in foreign_alloc.cpp.
+    char tmp[PATH_MAX];
+    char* out = resolved ? resolved : tmp;
+    const int saved = errno;
+    char* r = ::realpath(real, out);
+    char overlay[PATH_MAX];
+    if (!r && errno == ENOENT && !remapped && overlaid(path, false, overlay, sizeof overlay)) {
+        std::snprintf(out, PATH_MAX, "%s", path);
+        errno = saved;
+        r = out;
+    }
     if (!resolved) {
-        // glibc's `realpath(path, NULL)` is a GNU extension: it `malloc`s the
-        // result buffer itself and hands ownership to the caller, who is
-        // expected to `free` it. That allocation comes from the *host's*
-        // allocator — Roblox statically links its own (mimalloc, going by
-        // `DFLog::Mimalloc`), and every one of its `malloc`/`free`/`new`/
-        // `delete` symbols is resolved internally, never through Cordial's
-        // symbol table. When the engine later releases a buffer this call
-        // handed it, that release runs entirely inside Roblox's own
-        // allocator, which indexes a table keyed by the pointer's own
-        // address to find the arena that owns it. A host-`malloc`'d pointer
-        // was never registered in that table, so the lookup's first level
-        // comes back null and the very next dereference — unconditional,
-        // with no null check — faults.
-        //
-        // This is exactly what feeds Roblox's cURL-based HTTP stack the
-        // CA-bundle path (`./exe/cacert.pem`, resolved once per connection
-        // going by `CORDIAL_TRACE_PATHS=1`): confirmed live under lldb with a
-        // breakpoint on this function — `resolved` is null, the host
-        // `realpath` call mallocs, and the pointer it returns is the exact
-        // address that later faults on the `HttpClient` thread with
-        // `rax=0x0, rcx=0xe000` — a segment-map miss for foreign memory.
-        //
-        // There is no buffer Cordial can hand back here that is safe for the
-        // engine to free through its own allocator, because that allocator's
-        // bookkeeping is not reachable from here (its `malloc`/`free` are not
-        // exported). The only safe move is to never produce the host
-        // allocation in the first place. Resolving into a stack buffer only
-        // for the trace log and reporting failure (as `realpath` is
-        // documented to do when resolution cannot be completed) is a real,
-        // if slightly degraded, POSIX outcome: the caller falls back to the
-        // path it already had, which is what every caller of this GNU form is
-        // required to handle.
-        //
-        // `vasprintf` and `getcwd(NULL, n)` have the same shape and get the same
-        // treatment in foreign_alloc.cpp.
-        char tmp[PATH_MAX];
-        char* r = ::realpath(real, tmp);
         trace("realpath", real, r ? r : "null (unsupported: no caller buffer)");
         errno = r ? ENOTSUP : errno;
         return nullptr;
     }
-    char* r = ::realpath(real, resolved);
     trace("realpath", real, r ? r : "null");
     return r;
 }
 
 ssize_t s_readlink(const char* path, char* buf, size_t n) {
-    REMAP(path);
+    REDIRECT(path, false);
     ssize_t r = ::readlink(real, buf, n);
     trace_i("readlink", real, (long)r);
     return r;
 }
 
 FILE* s_fopen(const char* path, const char* mode) {
-    REMAP(path);
+    REDIRECT(path, mode && std::strpbrk(mode, "wa+"));
     FILE* f = ::fopen(real, mode);
     trace("fopen", real, f ? "ok" : "null");
     return f;
 }
 
-/// `open` is variadic: the mode argument exists only for `O_CREAT`/`O_TMPFILE`.
-/// Reading it unconditionally would walk the register save area for an argument
-/// the caller never pushed, which is the mistake that makes `CORDIAL_TRACE=1`
-/// abort the engine.
+/// Creating and truncating flags count too, so `O_RDONLY|O_CREAT` is a write.
+bool is_write(int flags) {
+    return (flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC | O_APPEND)) != 0;
+}
+
+/// `open` is variadic: the mode exists only for `O_CREAT`/`O_TMPFILE`, and
+/// reading it otherwise reads an argument the caller never pushed.
 int s_open(const char* path, int flags, ...) {
     unsigned mode = 0;
     if (flags & (O_CREAT | O_TMPFILE)) {
@@ -202,34 +198,27 @@ int s_open(const char* path, int flags, ...) {
         mode = va_arg(ap, unsigned);
         va_end(ap);
     }
-    REMAP(path);
+    REDIRECT(path, is_write(flags));
     int r = ::open(real, flags, mode);
     trace_i("open", real, r);
     return r;
 }
 
-/// `statvfs`, which the engine imports and Cordial had never intercepted.
+/// What bionic's FORTIFY makes of an `open` with no mode, and most of the engine's
+/// opens. Left to glibc it reads the original after `stat` has answered for the overlay.
+int s_open_2(const char* path, int flags) {
+    REDIRECT(path, is_write(flags));
+    int r = ::open(real, flags);
+    trace_i("__open_2", real, r);
+    return r;
+}
+
+/// `statvfs`, redirected for two reasons: path translation, and **struct layout**
+/// (glibc has an `int __f_unused` after `f_fsid`, so bionic code reading
+/// `f_flag` gets padding).
 ///
-/// Two separate defects, and the second is why this is not just a redirect.
-///
-/// **It was not path-translated.** Every other path-taking call here is; this
-/// one went straight to the host with whatever the engine built, and because it
-/// was not in the table it did not appear in `CORDIAL_TRACE_PATHS=1` output
-/// either. A trace that cannot see a call is not evidence the call did not
-/// happen, and a conclusion in flag-init.md §23.2 -- "storage is never
-/// attempted, 19,296 path calls and none of them `rbx-storage`" -- was drawn
-/// with this blind spot in it.
-///
-/// **The struct layouts differ.** bionic's `struct statvfs` runs
-/// `f_fsid, f_flag, f_namemax`; glibc's inserts an `int __f_unused` after
-/// `f_fsid`, which on LP64 pushes `f_flag` and `f_namemax` eight bytes along.
-/// The size fields the engine cares about for free space -- `f_bsize` through
-/// `f_favail` -- happen to align, so this is not obviously fatal, but the engine
-/// reading `f_flag` gets glibc's padding and reading `f_namemax` gets glibc's
-/// `f_flag`. `ST_RDONLY` lives in `f_flag`. This is the same family as the
-/// `sigset_t`, `struct sigaction` and `mallinfo` divergences already recorded,
-/// and it is fixed the same way: fill the bionic shape by hand rather than hope
-/// the two agree.
+/// A call missing from the table is also missing from the path trace, so absence
+/// there proves nothing.
 struct bionic_statvfs {
     unsigned long f_bsize;
     unsigned long f_frsize;
@@ -246,7 +235,7 @@ struct bionic_statvfs {
 };
 
 int s_statvfs(const char* path, bionic_statvfs* out) {
-    REMAP(path);
+    REDIRECT(path, false);
     struct ::statvfs host {};
     const int r = ::statvfs(real, &host);
     trace_i("statvfs", real, r);
@@ -267,7 +256,7 @@ int s_statvfs(const char* path, bionic_statvfs* out) {
     return r;
 }
 
-#undef REMAP
+#undef REDIRECT
 
 } // namespace
 
@@ -292,6 +281,11 @@ extern "C" void cordial_set_system_root(const char* root) {
     }
 }
 
+/// Register the asset overlay resolver.
+extern "C" void cordial_set_overlay_resolver(int (*resolve)(const char*, int, char*, size_t)) {
+    g_overlay.store(resolve, std::memory_order_relaxed);
+}
+
 /// Turn on the path log. Separate from the root so tracing works even when the
 /// redirect is disabled.
 extern "C" void cordial_set_path_trace(int on) {
@@ -309,6 +303,7 @@ extern "C" const CordialSystemSymbol* cordial_system_symbols(size_t* count) {
         {"fopen", (void*)&s_fopen},
         {"statvfs", (void*)&s_statvfs},
         {"open", (void*)&s_open},
+        {"__open_2", (void*)&s_open_2},
     };
     *count = sizeof(table) / sizeof(table[0]);
     return table;

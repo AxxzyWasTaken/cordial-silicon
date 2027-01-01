@@ -1,41 +1,9 @@
-//! The event registry — who may publish what, and who is listening.
+//! The event registry: who may publish what, and who is listening.
 //!
-//! ADR-006 is explicit that this has to be "a real runtime object with
-//! ownership rules, not a hashmap of strings": it records which plugin
-//! declared each type, refuses a publish from anyone else, and must survive a
-//! plugin restarting without letting a different plugin claim its namespace
-//! in the gap.
-//!
-//! Namespacing is not a convention a plugin is trusted to follow. A
-//! declaration is always recorded as `{plugin}/{name}`, where `{plugin}` is
-//! the caller's own id as Cordial already knows it — never a string read out
-//! of the request — so there is no field a plugin can set to type its way
-//! into another plugin's namespace. The "gap" ADR-006 worries about (a
-//! plugin restarting, another plugin grabbing its namespace in between) is
-//! closed the same way: only the plugin whose id prefixes a type can ever
-//! satisfy the ownership check for it, restart or not, so there is nothing
-//! for a different plugin to grab.
-//!
-//! `cordial` is reserved as the owner of core event types and cannot be
-//! claimed by declaring: a plugin that talked its own manifest into being
-//! named `cordial` would otherwise be able to mint fake `cordial/...` events
-//! and no subscriber could tell them from the real ones. This is what makes
-//! "plugins may not publish on core event types" (ADR-006) hold without the
-//! registry needing to know the list of core event types at all — a plugin
-//! simply can never own anything under that prefix.
-//!
-//! ADR-006 leaves open whether a subscriber filters at subscribe time or on
-//! receipt. This registry filters at subscribe time: `subscribe` records the
-//! exact type against the caller, and `subscribers` is a direct lookup rather
-//! than a per-publish scan of every plugin's own filter list. That is the
-//! option ADR-006 itself calls out as better for both privacy and cost, and
-//! it is only available because the registry already has to answer "who
-//! declared this" to authorise `publish` — reusing that answer for `subscribe`
-//! costs nothing extra. The trade is that a plugin cannot subscribe to a type
-//! nobody has declared yet, so a subscriber that starts before its dependency
-//! has to wait for it — which is the dependency resolution ADR-006 already
-//! describes for first-party plugins ("resolved once, shared, not restarted
-//! per dependent"), not a new problem this module invents.
+//! The registry refuses a publish from anyone but the type's declarer (ADR-006). A type is
+//! `{plugin}/{name}` with `{plugin}` the id Cordial knows, never one from the request, and
+//! `cordial` is reserved for core events. `subscribe` refuses an undeclared type, so a
+//! subscriber must start after its dependency.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -63,10 +31,8 @@ impl EventRegistry {
         Self::default()
     }
 
-    /// Register `name` under `plugin`'s own namespace and return the full
-    /// type. Calling this again with the same plugin and name is not an
-    /// error — a plugin re-declaring its own types after a restart must land
-    /// exactly where it was, not be treated as a conflict with itself.
+    /// Register `name` under `plugin`'s namespace and return the full type. Re-declaring after a
+    /// restart is not a conflict.
     pub fn declare(&mut self, plugin: &str, name: &str) -> Result<EventType, String> {
         if plugin == CORE_OWNER {
             return Err(format!(
@@ -75,9 +41,7 @@ impl EventRegistry {
         }
         let full = format!("{plugin}/{name}");
         match self.owners.get(&full) {
-            Some(owner) if owner != plugin => {
-                Err(format!("{full:?} is already declared by {owner:?}"))
-            }
+            Some(owner) if owner != plugin => Err(format!("{full:?} is already declared by {owner:?}")),
             _ => {
                 self.owners.insert(full.clone(), plugin.to_string());
                 Ok(full)
@@ -85,10 +49,8 @@ impl EventRegistry {
         }
     }
 
-    /// Whether `plugin` may publish on `event_type` — true only if `plugin`
-    /// is the one that declared it. This is the entire enforcement of "a
-    /// plugin may only publish on types it declared itself": everything else
-    /// in the module exists to make this check trustworthy.
+    /// Whether `plugin` may publish on `event_type`: only if it declared it. This is the whole
+    /// enforcement.
     pub fn may_publish(&self, plugin: &str, event_type: &str) -> bool {
         self.owners.get(event_type).is_some_and(|owner| owner == plugin)
     }
@@ -98,16 +60,20 @@ impl EventRegistry {
         self.owners.get(event_type).map(String::as_str)
     }
 
-    /// Record that `plugin` wants events of `event_type`. Refused if nobody
-    /// has declared that type yet: a subscription to nothing would wait
-    /// forever with no way to distinguish "the publisher has not started"
-    /// from "this type does not exist", and a typo should look like a typo.
+    /// Record that `plugin` wants events of `event_type`. Refused if undeclared, so a typo does
+    /// not wait for ever looking like a publisher that has not started.
     pub fn subscribe(&mut self, plugin: &str, event_type: &str) -> Result<(), String> {
         if !self.owners.contains_key(event_type) {
             return Err(format!("{event_type:?} has not been declared by any plugin"));
         }
         self.subscriptions.entry(plugin.to_string()).or_default().insert(event_type.to_string());
         Ok(())
+    }
+
+    /// Drop what `plugin` subscribed to, once it has ended. Another version under the same id asks
+    /// for itself. What it declared stays its own.
+    pub fn unsubscribe(&mut self, plugin: &str) {
+        self.subscriptions.remove(plugin);
     }
 
     /// Every plugin that should receive `event_type`, in the order they
@@ -147,11 +113,7 @@ mod tests {
 
     #[test]
     fn a_namespace_cannot_be_claimed_by_another_plugin() {
-        // Two plugins declaring the same bare name land in different
-        // namespaces, because the namespace is derived from the id and not
-        // chosen — so "claiming" someone else's namespace by declaring is
-        // structurally unavailable, and the only door left is publish, which
-        // `may_publish` above already closes.
+        // The namespace comes from the id, so another's cannot be claimed by declaring.
         let mut r = EventRegistry::new();
         let a = r.declare("flag-manager", "changed").unwrap();
         let b = r.declare("launcher", "changed").unwrap();
@@ -174,10 +136,7 @@ mod tests {
 
     #[test]
     fn cordial_is_reserved_and_cannot_be_declared_under() {
-        // Otherwise a plugin naming itself "cordial" could mint fake core
-        // events and no subscriber could tell them from the real ones —
-        // ADR-006's "plugins may not publish on core event types" has to
-        // hold even against a plugin that picks its own id adversarially.
+        // A plugin naming itself "cordial" could otherwise mint fake core events (ADR-006).
         let mut r = EventRegistry::new();
         assert!(r.declare(CORE_OWNER, "launch").is_err());
     }
@@ -190,10 +149,7 @@ mod tests {
 
     #[test]
     fn subscribing_is_broader_than_publishing() {
-        // A plugin holding only events.subscribe (never events.declare or
-        // events.publish) must still be able to receive what someone else
-        // declared and published — that asymmetry is the point of splitting
-        // the three capabilities in the first place.
+        // `events.subscribe` alone must be enough to receive; that is why the three are split.
         let mut r = EventRegistry::new();
         let t = r.declare("flag-manager", "profile-changed").unwrap();
         assert!(r.subscribe("launcher", &t).is_ok());

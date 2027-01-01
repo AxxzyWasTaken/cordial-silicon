@@ -1,36 +1,23 @@
-//! Android's `/system` tree, built from what the host already has.
+//! Android's `/system` tree, built from what the host has.
 //!
-//! Roblox asks for `/system/fonts/NotoSansCJK-Regular.ttc` during app startup.
-//! On Android that file is always there. On a Linux host `/system` does not
-//! exist, and the engine converts the failed lookup into an empty path and
-//! throws `Path does not exist: ""` — an exception that names nothing, because
-//! by the time it is raised there is no path left to name.
-//!
-//! Providing `/system` is the runtime's job, the same way `AAssetManager` and
-//! `ALooper` are. The redirect itself lives at the libc boundary in
-//! `native/system_paths.cpp`; this module builds the directory it points at.
-//!
-//! `/` is read-only on an image-based host, so a real `/system` is not an
-//! option even with privileges — which is the other reason to do this in the
-//! symbol table rather than on the filesystem.
+//! Roblox asks for `/system/fonts/NotoSansCJK-Regular.ttc` at app startup.
+//! Where the lookup fails the engine throws `Path does not exist: ""`, which
+//! names nothing. The redirect is at the libc boundary, in
+//! `native/system_paths.cpp`, because `/` may be read-only; this module builds
+//! the directory it points at.
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 
-extern "C" {
+unsafe extern "C" {
     fn cordial_set_system_root(root: *const std::ffi::c_char);
     fn cordial_set_files_dir(dir: *const std::ffi::c_char);
 }
 
-/// Tell the framework layer which files directory this profile uses.
-///
-/// `native/android_classes.cpp`'s `files_dir()` computed
-/// `cordial/instances/default/data` — the layout ADR-012 replaced — and followed
-/// no `--profile`, so `Context.getFilesDir()` answered about a directory the
-/// client was not using, identically for every profile. Call this with the same
-/// path handed to `nativeSetFilesDirectory`, and before anything asks: the C++
-/// side caches on first use.
+/// Tell the framework layer which files directory this profile uses. Pass the
+/// same path as to `nativeSetFilesDirectory`, and do it before anything asks,
+/// because the C++ side caches on first use (ADR-012).
 pub fn set_files_dir(dir: &Path) {
     if let Ok(c) = CString::new(dir.to_string_lossy().as_bytes()) {
         // SAFETY: the callee copies the string; `c` need not outlive the call.
@@ -40,24 +27,13 @@ pub fn set_files_dir(dir: &Path) {
 
 /// Where the host's fonts live. Searched in order; later entries do not
 /// override earlier ones, so a user font never shadows a system one by accident.
-const FONT_DIRS: &[&str] = &[
-    "/usr/share/fonts",
-    "/usr/local/share/fonts",
-    "/run/host/usr/share/fonts",
-];
+const FONT_DIRS: &[&str] = &["/usr/share/fonts", "/usr/local/share/fonts", "/run/host/usr/share/fonts"];
 
-/// Android font file names worth answering for, and the host fonts that will
-/// stand in when the exact name is missing.
-///
-/// Only the first of these is confirmed to be requested — the engine asked for
-/// it by name, which is how this whole path was found. The rest are the ordinary
-/// AOSP font set; answering them costs a symlink each and turns a future hard
-/// failure into a slightly wrong glyph.
+/// Android font file names worth answering for, with host fonts to stand in.
+/// Only the first is known to be requested; the rest of the AOSP set costs a
+/// symlink each and turns a hard failure into a slightly wrong glyph.
 const ALIASES: &[(&str, &[&str])] = &[
-    (
-        "NotoSansCJK-Regular.ttc",
-        &["NotoSansCJK-Regular.ttc", "NotoSansCJKjp-Regular.otf"],
-    ),
+    ("NotoSansCJK-Regular.ttc", &["NotoSansCJK-Regular.ttc", "NotoSansCJKjp-Regular.otf"]),
     ("Roboto-Regular.ttf", &["NotoSans-Regular.ttf", "DejaVuSans.ttf"]),
     ("Roboto-Bold.ttf", &["NotoSans-Bold.ttf", "DejaVuSans-Bold.ttf"]),
     ("DroidSans.ttf", &["NotoSans-Regular.ttf", "DejaVuSans.ttf"]),
@@ -101,10 +77,10 @@ fn walk(dir: &Path, out: &mut BTreeMap<String, PathBuf>, depth: usize) {
         let p = e.path();
         if p.is_dir() {
             walk(&p, out, depth + 1);
-        } else if is_font(&p) {
-            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                out.entry(name.to_string()).or_insert(p.clone());
-            }
+        } else if is_font(&p)
+            && let Some(name) = p.file_name().and_then(|n| n.to_str())
+        {
+            out.entry(name.to_string()).or_insert(p.clone());
         }
     }
 }
@@ -117,21 +93,13 @@ fn is_font(p: &Path) -> bool {
 }
 
 /// Pick the host file that should answer for an Android font name.
-fn resolve<'a>(
-    candidates: &[&str],
-    fonts: &'a BTreeMap<String, PathBuf>,
-) -> Option<&'a PathBuf> {
+fn resolve<'a>(candidates: &[&str], fonts: &'a BTreeMap<String, PathBuf>) -> Option<&'a PathBuf> {
     candidates.iter().find_map(|c| fonts.get(*c))
 }
 
-/// Build the tree and arm the redirect. Returns the directory serving `/system`.
-///
-/// Never fails the launch: a client that starts with the wrong glyphs is more
-/// useful than one that refuses to start because a font was missing. If nothing
-/// can be linked the redirect is still armed, so the engine's lookups land in a
-/// directory Cordial controls and show up in `CORDIAL_TRACE_PATHS=1` as a miss
-/// there — which is a far better diagnostic than a miss in a `/system` that
-/// cannot exist.
+/// Build the tree and arm the redirect, returning the directory serving
+/// `/system`. Never fails the launch: wrong glyphs beat refusing to start, and
+/// with the redirect armed a miss shows under `linker::paths` tracing.
 pub fn install() -> PathBuf {
     let root = cache_root();
     let fonts_dir = root.join("fonts");
@@ -147,21 +115,10 @@ pub fn install() -> PathBuf {
             linked += 1;
         }
     }
-    // Then the AOSP names the host does not have.
-    for (android, candidates) in ALIASES {
-        let dest = fonts_dir.join(android);
-        if dest.exists() {
-            continue;
-        }
-        if let Some(src) = resolve(candidates, &fonts) {
-            if link(src, &dest) {
-                linked += 1;
-            }
-        }
-    }
+    linked += link_aliases(&fonts, &fonts_dir);
 
     if std::env::var_os("CORDIAL_ANDROID_TRACE").is_some() {
-        println!("[android] /system served from {} ({linked} fonts)", root.display());
+        tracing::debug!(target: "fonts", "/system served from {} ({linked} fonts)", root.display());
     }
 
     if let Ok(c) = CString::new(root.to_string_lossy().as_bytes()) {
@@ -170,6 +127,17 @@ pub fn install() -> PathBuf {
         unsafe { cordial_set_system_root(c.as_ptr()) };
     }
     root
+}
+
+/// Link the AOSP names the host does not have. Each is looked up again on every
+/// start, so a better stand-in installed since then takes over.
+fn link_aliases(fonts: &BTreeMap<String, PathBuf>, fonts_dir: &Path) -> usize {
+    ALIASES
+        .iter()
+        .filter(|(android, _)| !fonts.contains_key(*android))
+        .filter_map(|(android, candidates)| Some((android, resolve(candidates, fonts)?)))
+        .filter(|(android, src)| link(src, &fonts_dir.join(android)))
+        .count()
 }
 
 /// Symlink `src` to `dest`, replacing a stale link. Returns whether `dest` names
@@ -202,14 +170,30 @@ mod tests {
     fn an_alias_prefers_the_exact_name_over_a_stand_in() {
         let mut fonts = BTreeMap::new();
         fonts.insert("DejaVuSans.ttf".to_string(), PathBuf::from("/h/DejaVuSans.ttf"));
-        fonts.insert(
-            "NotoSans-Regular.ttf".to_string(),
-            PathBuf::from("/h/NotoSans-Regular.ttf"),
-        );
+        fonts.insert("NotoSans-Regular.ttf".to_string(), PathBuf::from("/h/NotoSans-Regular.ttf"));
         // Roboto-Regular's candidate list puts NotoSans first, so it wins even
         // though DejaVu is also present.
         let got = resolve(&["NotoSans-Regular.ttf", "DejaVuSans.ttf"], &fonts);
         assert_eq!(got, Some(&PathBuf::from("/h/NotoSans-Regular.ttf")));
+    }
+
+    #[test]
+    fn a_better_stand_in_installed_later_takes_over() {
+        let dir = std::env::temp_dir().join(format!("cordial-font-aliases-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut fonts = BTreeMap::new();
+        for (name, linked) in [("DejaVuSans.ttf", 3), ("NotoSans-Regular.ttf", 3), ("Roboto-Regular.ttf", 2)] {
+            let file = dir.join(format!("host-{name}"));
+            std::fs::write(&file, "").unwrap();
+            fonts.insert(name.to_string(), file.clone());
+            assert_eq!(link_aliases(&fonts, &dir), linked);
+            // A font the host has under the name itself is `install`'s to link.
+            if name != "Roboto-Regular.ttf" {
+                assert_eq!(std::fs::read_link(dir.join("Roboto-Regular.ttf")).unwrap(), file);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

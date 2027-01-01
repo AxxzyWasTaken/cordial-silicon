@@ -33,10 +33,10 @@ The `cordial/init` handshake uses the same shape. It is not an event anyone publ
 > [!WARNING]
 > A plugin that waits for `client.ready` or `window.resized` waits forever. They are in the table so that adding a publisher later cannot forget the capability. Design around the others.
 
-- **`client.launch`** goes out immediately after `start_all` returns, the first moment anybody can be told. `profile` is the active profile's *name*, not its path, and `null` if the path has no final component.
+- **`client.launch`** goes out immediately after `start_all` returns, the first moment anybody can be told. `profile` is the active profile's *name*, not its path, and `null` if the path has no final component. It is not repeated: a plugin switched on, granted or updated while the client runs starts after it and never hears it.
 - **`engine.version`** follows once the version has been read from `libroblox.so`. If it cannot be read nothing is published and Cordial prints `plugins: engine version not readable, so cordial/engine.version is not published`.
 - **`client.shutdown`** is the last thing any plugin is told and is followed by a bounded flush.
-- **`game.presence`** is what a running experience set as its Rich Presence (BloxstrapRPC lines the engine writes to its own log, read by Cordial; nothing is hooked). The payload is the merged presence so far, with keys such as `details`, `state`, `start`, `end`, `large_image_key`, `large_text`, `small_image_key`, `small_text`, `place_id` and `job_id`, and it is `{}` when you leave the game. Gated on `presence.set` rather than `lifecycle.read`, so a plugin allowed to know the client started does not thereby learn what you play. Described from the source, not observed in a run (INFERRED).
+- **`game.presence`** is what a running experience set as its Rich Presence (BloxstrapRPC lines the engine writes to its own log, read by Cordial; nothing is hooked). The payload is the merged presence so far, with keys such as `details`, `state`, `start`, `end`, `large_image_key`, `large_text`, `small_image_key`, `small_text`, `place_id` and `job_id`, and it is `{}` when you leave the game. In a game it also has `cordial`: `experience` and `creator` (from Cordial's own lookup, absent until it answers) and `filled`, the names of the lines Cordial wrote because the game did not. `presence.set` accepts `cordial` and ignores it. The macOS runtime does not send it. Gated on `presence.set` rather than `lifecycle.read`, so a plugin allowed to know the client started does not thereby learn what you play. Described from the source, not observed in a run (INFERRED).
 - Handlers should treat a missing field as normal. `client.shutdown` carries `null` because the name is the whole information.
 - There is no `network.connected`. If you saw it in a list, that list was reading a negative test that proves a name absent from the table reaches nobody.
 
@@ -64,12 +64,9 @@ The loss is counted, not silent.
 | Queue full | The event is dropped and that plugin's counter incremented. The plugin is not told and a push has no sequence number. |
 | Reporting | The client prints `  plugin <id>: <n> core event(s) dropped, its queue was full` at exit. A plugin that already exited is not listed. |
 | Shutdown flush | `flush_core_events(limit)` waits up to `limit` per plugin. The client uses 500 ms, then prints `  plugins: a plugin did not read its queue within 500 ms; exiting without it`. |
-| Measured | In `host.rs`'s own test, 4000 events of 4 KiB published in about 6 ms, 3735 dropped and counted, consumer far behind. That shows the publisher's cost does not track the reader's speed. It does not show a genuinely wedged consumer was survived. |
+| Measured | In a test of the same queue, 4000 events of 4 KiB published in about 6 ms, 3735 dropped and counted, consumer far behind. That shows the publisher's cost does not track the reader's speed. It does not show a genuinely wedged consumer was survived. |
 
 Write a plugin that expects to miss things. One needing exactly-once delivery should ask Cordial for state instead.
-
-> [!NOTE]
-> The repository has two plugin hosts. `crates/cordial-runtime/src/plugin_host.rs` is the one `cordial-run` starts and the one whose messages and limits this page quotes. `cordial_plugins::host::Session` has the same shape and is constructed only in that crate's tests.
 
 ## Plugin-declared events
 

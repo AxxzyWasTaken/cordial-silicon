@@ -1,14 +1,6 @@
-//! A `sha256:` content hash, spelled the way ADR-014 spells one.
-//!
-//! Deliberately the same text form as `cordial_plugins::registry::ContentHash`
-//! — `sha256:` followed by 64 lower-case hex digits — and deliberately not that
-//! type. `ContentHash::of` takes a slice, which for a plugin archive is a few
-//! hundred kilobytes and for an APK is 115 MB resident before the first check
-//! can happen. This one is fed a block at a time by [`crate::download`] as the
-//! bytes come off the socket, so nothing is ever held whole.
-//!
-//! If the two ever have to interoperate, they agree on the text: parse one,
-//! print the other.
+//! A `sha256:` content hash, spelled as ADR-014 and `cordial_plugins::registry::ContentHash`
+//! spell it (`sha256:` and 64 lower-case hex digits), so the two agree on text. Not that type,
+//! because `ContentHash::of` takes a slice and an APK is 115 MB; this one is fed block by block.
 
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -27,17 +19,15 @@ impl Sha256Hash {
     /// reason ADR-014's parser does: the day a second algorithm exists, every
     /// unprefixed hash already written down becomes ambiguous.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let hex = text.strip_prefix("sha256:").ok_or_else(|| {
-            format!("{text:?} does not name its algorithm; write \"sha256:<64 hex digits>\"")
-        })?;
-        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        let hex = text
+            .strip_prefix("sha256:")
+            .ok_or_else(|| format!("{text:?} does not name its algorithm; write \"sha256:<64 hex digits>\""))?;
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
             return Err(format!("{text:?} is not 64 lower-case hex digits after \"sha256:\""));
         }
         let mut digest = [0u8; 32];
         for (i, byte) in digest.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
-                .map_err(|e| format!("{text:?}: {e}"))?;
+            *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|e| format!("{text:?}: {e}"))?;
         }
         Ok(Sha256Hash(digest))
     }

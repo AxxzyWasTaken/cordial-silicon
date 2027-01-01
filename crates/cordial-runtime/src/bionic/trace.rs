@@ -1,22 +1,11 @@
-//! Optional logging wrappers around the libc calls that reveal what Roblox is
-//! trying to do.
+//! Optional logging wrappers around libc calls, to see what Roblox is trying to
+//! do, in order. Enabled with `CORDIAL_TRACE=1`.
 //!
-//! There is no `strace` in the target environment and the process has no frame
-//! pointers, so an unwound backtrace past the innermost frame is guesswork.
-//! Cordial owns the symbol table, though, which means any import can be
-//! intercepted. That is a better instrument than a debugger here: it says what
-//! was called, with what, in order.
-//!
-//! Enabled with `CORDIAL_TRACE=1`. Off by default, and **not merely because it
-//! is loud**: `open64`, `openat`, `prctl` and `syscall` are variadic, and these
-//! wrappers declare them with fixed arity. That is not ABI-safe — the callee
-//! reads `al` for the vector-register count and walks the register save area
-//! differently — and turning this on has been observed to make Roblox abort
-//! where it otherwise runs. Treat any behaviour seen under it as suspect until
-//! reproduced without it.
-//!
-//! `CORDIAL_ANDROID_TRACE=1` is the safe counterpart: the Android API has no
-//! variadic entry points, so wrapping it changes nothing.
+//! **Off by default, and not only for the noise**: `open64`, `openat`, `prctl`
+//! and `syscall` are variadic and are declared here with fixed arity, which is
+//! not ABI-safe and has made Roblox abort. Reproduce anything seen under it
+//! without it. `CORDIAL_ANDROID_TRACE=1` is the safe counterpart, since the
+//! Android API has no variadic entry points.
 
 use super::{cstr as s, die_with};
 use std::ffi::{c_char, c_int, c_long, c_void};
@@ -35,24 +24,11 @@ fn log(args: std::fmt::Arguments<'_>) {
         // The thread id is not decoration. Roblox runs this work on twenty-odd
         // threads, and a single interleaved sequence invites reading two
         // unrelated calls as cause and effect.
-        eprintln!("[{n:>6}] tid={} {args}", current_tid());
+        eprintln!("[{n:>6}] tid={} {args}", crate::ffi_util::gettid());
     }
 }
 
-fn current_tid() -> c_int {
-    // SAFETY: takes no arguments and reads this thread's own id.
-    unsafe { libc_gettid() }
-}
-
-extern "C" {
-    #[link_name = "gettid"]
-    fn libc_gettid() -> c_int;
-}
-
-// `s` is `super::cstr`: two copies of the null-then-`CStr` conversion for
-// diagnostics, one here and one for `__assert`, are now one in `ffi_util`.
-
-extern "C" {
+unsafe extern "C" {
     fn open64(path: *const c_char, flags: c_int, ...) -> c_int;
     fn openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
     fn access(path: *const c_char, mode: c_int) -> c_int;
@@ -70,6 +46,7 @@ type c_ulong = u64;
 extern "C" fn t_open64(path: *const c_char, flags: c_int, mode: u32) -> c_int {
     // SAFETY: forwarding the caller's own arguments.
     let fd = unsafe { open64(path, flags, mode) };
+    // SAFETY: the caller's own path, null or a C string.
     log(format_args!("open64({:?}, {flags:#x}) = {fd}", unsafe { s(path) }));
     fd
 }
@@ -77,6 +54,7 @@ extern "C" fn t_open64(path: *const c_char, flags: c_int, mode: u32) -> c_int {
 extern "C" fn t_openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: u32) -> c_int {
     // SAFETY: forwarding the caller's own arguments.
     let fd = unsafe { openat(dirfd, path, flags, mode) };
+    // SAFETY: the caller's own path, null or a C string.
     log(format_args!("openat({dirfd}, {:?}, {flags:#x}) = {fd}", unsafe { s(path) }));
     fd
 }
@@ -84,6 +62,7 @@ extern "C" fn t_openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: u3
 extern "C" fn t_access(path: *const c_char, mode: c_int) -> c_int {
     // SAFETY: forwarding the caller's own arguments.
     let rc = unsafe { access(path, mode) };
+    // SAFETY: the caller's own path, null or a C string.
     log(format_args!("access({:?}, {mode}) = {rc}", unsafe { s(path) }));
     rc
 }
@@ -91,11 +70,8 @@ extern "C" fn t_access(path: *const c_char, mode: c_int) -> c_int {
 extern "C" fn t_getenv(name: *const c_char) -> *mut c_char {
     // SAFETY: forwarding the caller's own arguments.
     let v = unsafe { getenv(name) };
-    log(format_args!(
-        "getenv({:?}) = {:?}",
-        unsafe { s(name) },
-        unsafe { s(v) }
-    ));
+    // SAFETY: the caller's own name, and `getenv`'s answer, null or a C string.
+    log(format_args!("getenv({:?}) = {:?}", unsafe { s(name) }, unsafe { s(v) }));
     v
 }
 
@@ -136,15 +112,11 @@ const STACK_CHK_REPORT: &str = "\n*** stack protector tripped inside Roblox ***\
 
 /// What `__android_log_assert` prints, as one block.
 fn log_assert_report(tag: &str, cond: &str, msg: &str) -> String {
-    format!(
-        "\n*** Roblox log-assert ***\n    tag:       {tag}\n    condition: {cond}\n    message:   {msg}"
-    )
+    format!("\n*** Roblox log-assert ***\n    tag:       {tag}\n    condition: {cond}\n    message:   {msg}")
 }
 
-// All three end in `super::die_with`, which prints, lists the stubs hit so far
-// and calls the host's `abort` through `std::process::abort` -- the same
-// `abort(3)` the extern declaration above reached, without an `unsafe` block to
-// say so.
+// All three end in `super::die_with`, which prints, lists the stubs hit and
+// aborts.
 
 extern "C" fn t_abort() -> ! {
     die_with(ABORT_REPORT)
@@ -154,11 +126,7 @@ extern "C" fn t_stack_chk_fail() -> ! {
     die_with(STACK_CHK_REPORT)
 }
 
-extern "C" fn t_android_log_assert(
-    cond: *const c_char,
-    tag: *const c_char,
-    fmt: *const c_char,
-) -> ! {
+extern "C" fn t_android_log_assert(cond: *const c_char, tag: *const c_char, fmt: *const c_char) -> ! {
     // SAFETY: liblog's contract is NUL-terminated strings or null.
     let (tag, cond, msg) = unsafe { (s(tag), s(cond), s(fmt)) };
     die_with(&log_assert_report(&tag, &cond, &msg))
@@ -228,10 +196,7 @@ mod tests {
 
     #[test]
     fn the_verbose_set_still_holds_the_variadic_wrappers_it_is_off_by_default_for() {
-        // `CORDIAL_TRACE=1` is unsafe because these are declared with fixed
-        // arity; if one were dropped from the table the warning in the module
-        // doc would be about nothing, and if one were converted this test is
-        // the prompt to reread it.
+        // These are the reason `CORDIAL_TRACE=1` is unsafe (module doc).
         let names: Vec<_> = verbose().into_iter().map(|(n, _)| n).collect();
         for variadic in ["open64", "openat", "prctl", "syscall"] {
             assert!(names.contains(&variadic), "{variadic}");
@@ -240,7 +205,7 @@ mod tests {
 
     #[test]
     fn a_thread_id_is_positive() {
-        assert!(current_tid() > 0);
+        assert!(crate::ffi_util::gettid() > 0);
     }
 
     #[test]

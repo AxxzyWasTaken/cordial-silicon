@@ -1,23 +1,13 @@
-//! `url.open` — open a URL in the user's browser, through the portal.
+//! `url.open`: open a URL in the user's browser, through the portal.
 //!
-//! The narrowest useful form of "leave the application". Cordial validates
-//! the scheme before the URL ever reaches `org.freedesktop.portal.OpenURI`;
-//! without that check this capability would be indistinguishable from
-//! handing a plugin a way to trigger `file://` traversal or hijack whatever
-//! handler the desktop has registered for an arbitrary scheme (`mailto:`,
-//! a browser extension's own scheme, or worse — some desktops register
-//! schemes that map to local applications with their own command-line
-//! parsing). `http` and `https` only, per the doc comment on
-//! `Capability::UrlOpen`.
+//! `http` and `https` only, checked before the portal sees it: other schemes reach `file://`
+//! or handlers that run local programs with their own argument parsing.
 
-use zbus::blocking::Connection;
-use zbus::zvariant::Value;
 use std::collections::HashMap;
+use zbus::{OwnedObjectPath, Variant};
 
-/// Check the scheme without pulling in a full URL-parsing dependency for one
-/// prefix check. Deliberately case-insensitive and deliberately strict about
-/// the `://` — `http:example.com` or `javascript:...` styled to merely
-/// *contain* "http" must not slip past a looser check.
+/// Check the scheme without a URL-parsing dependency. Case-insensitive, and strict about `://` so
+/// that `javascript:` merely containing "http" cannot pass.
 fn validate_scheme(raw: &str) -> Result<(), String> {
     match raw.split_once("://") {
         Some((scheme, _)) if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") => Ok(()),
@@ -26,21 +16,20 @@ fn validate_scheme(raw: &str) -> Result<(), String> {
     }
 }
 
-/// Open `raw` in the user's browser via the portal. Refuses anything that is
-/// not `http://` or `https://` before Cordial's D-Bus connection is even
-/// touched, so a refusal never depends on whether a session bus happens to
-/// be reachable.
+/// Open `raw` in the user's browser via the portal. The scheme is refused before D-Bus is
+/// touched, so a refusal does not depend on there being a session bus.
 pub fn open(raw: &str) -> Result<(), String> {
     validate_scheme(raw)?;
-    let conn = Connection::session().map_err(|e| format!("could not reach the session bus: {e}"))?;
-    let options: HashMap<&str, Value> = HashMap::new();
+    let conn = cordial_bus::session().map_err(|e| format!("could not reach the session bus: {e}"))?;
+    let options: HashMap<&str, Variant> = HashMap::new();
     // The first argument is a portal "parent window" handle; Cordial has no
     // portal-aware window identifier to offer here, and the portal accepts
     // an empty one and opens without trying to be modal to a parent.
-    conn.call_method(
-        Some("org.freedesktop.portal.Desktop"),
+    cordial_bus::call::<OwnedObjectPath, _>(
+        &conn,
+        "org.freedesktop.portal.Desktop",
         "/org/freedesktop/portal/desktop",
-        Some("org.freedesktop.portal.OpenURI"),
+        "org.freedesktop.portal.OpenURI",
         "OpenURI",
         &("", raw, options),
     )
@@ -93,24 +82,12 @@ mod tests {
         assert!(err.contains("refused"), "{err}");
     }
 
-    /// `#[ignore]`, and it has to stay that way.
-    ///
-    /// This drives the real portal against the real session bus, which means it
-    /// really does open a browser on the machine running it. `cargo test
-    /// --workspace` is run constantly here — by every contributor, by every
-    /// agent, and by anything watching the tree — so a test with that side
-    /// effect spawned tens of browser tabs at a developer who was trying to use
-    /// their desktop. A test is allowed to be slow or to need a fixture; it is
-    /// not allowed to take over the machine it runs on.
-    ///
+    /// Ignored because it drives the real portal and opens a browser on the machine running it.
     /// Run it deliberately when changing the portal call:
     ///
     /// ```text
     /// cargo test -p cordial-plugins -- --ignored urlopen
     /// ```
-    ///
-    /// The scheme validation above is what actually guards the capability, and
-    /// that is covered by ordinary tests that open nothing.
     #[test]
     #[ignore = "opens a real browser window; run with --ignored"]
     fn an_http_url_round_trips_through_the_real_portal_when_one_is_reachable() {

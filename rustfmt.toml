@@ -1,0 +1,6 @@
+# The width and the compact layout this code was already written in: rustfmt's
+# defaults would have rewritten more than twice as many lines.
+max_width = 120
+use_small_heuristics = "Max"
+# rustfmt would take the style from the edition, and 2024 moves lines in most files.
+style_edition = "2021"

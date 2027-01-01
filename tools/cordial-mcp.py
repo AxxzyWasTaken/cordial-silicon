@@ -41,8 +41,10 @@ import base64
 import glob
 import json
 import os
+import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -97,16 +99,30 @@ class Cordial:
         finally:
             s.close()
         reply = buf.decode(errors="replace").strip()
+        if not reply:
+            raise RuntimeError("the client closed the connection without answering; it may have exited")
         if reply.startswith("err "):
             raise RuntimeError(reply[4:])
         return reply[3:].strip() if reply.startswith("ok") else reply
 
     def pid(self):
-        """The pid, from `info`, so the debugger tools need no separate search."""
-        for field in self.send("info").split():
-            if field.startswith("pid="):
-                return int(field.split("=", 1)[1])
-        raise RuntimeError("info did not report a pid")
+        """The client's pid as this process sees it, for the debugger tools.
+
+        Asked of the kernel rather than of `info`: a client in a PID namespace
+        reports its number in there, which out here is some other process, and
+        the debugger attached to that one instead.
+        """
+        path = self.find_socket()
+        if not path:
+            raise RuntimeError(f"no devctl socket found under {self.profile_root}")
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(10.0)
+            s.connect(path)
+            cred = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        pid = struct.unpack("3i", cred)[0]
+        if not pid:
+            raise RuntimeError("the client is in a PID namespace that cannot be seen from here")
+        return pid
 
 
 # ------------------------------------------------------------------- gdb
@@ -160,12 +176,8 @@ def run_debugger(pid, commands, timeout=60, kind_hint=None):
     `cordial_lldb` is the caller's to get right.
     """
     kind, path = debugger()
-    # `kind_hint` was accepted and ignored until 2026-08-22, when `tool_backtrace`
-    # needed to ask for gdb specifically after lldb returned a stack it could not
-    # unwind. Honoured now: name a debugger and you get that one, or a plain
-    # refusal saying it is absent -- never a silent substitution, because a
-    # caller asking for a particular debugger is doing so precisely because the
-    # other one just failed it.
+    # A named debugger is honoured or refused, never silently substituted: a caller naming one does
+    # so because the other just failed.
     if kind_hint and kind_hint != kind:
         wanted = dict(DEBUGGERS).get(kind_hint)
         found = resolve_debugger(wanted) if wanted else None
@@ -221,21 +233,14 @@ def shrink_png(path, max_width=900):
     magick = shutil.which("magick") or shutil.which("convert")
     if not magick:
         return None, None
-    tmp = tempfile.mktemp(suffix=".png")
     try:
-        subprocess.run(
-            [magick, path, "-resize", f"{max_width}x>", "-strip", tmp],
+        png = subprocess.run(
+            [magick, path, "-resize", f"{max_width}x>", "-strip", "png:-"],
             capture_output=True, timeout=30,
-        )
-        if not os.path.exists(tmp):
-            return None, None
-        with open(tmp, "rb") as f:
-            return base64.b64encode(f.read()).decode(), "image/png"
+        ).stdout
     except Exception:
         return None, None
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+    return (base64.b64encode(png).decode(), "image/png") if png else (None, None)
 
 
 TOOLS = [
@@ -254,45 +259,6 @@ TOOLS = [
                 "path": {"type": "string", "description": "Where to write the PNG. Defaults to a temporary file."},
                 "inline": {"type": "boolean", "description": "Return the image in the result as well as writing it. Default true."},
             },
-        },
-    },
-    {
-        "name": "cordial_tone",
-        "description": (
-            "Play a quiet sine of known frequency through Cordial's own audio path (the stream "
-            "AAudio uses, the recorder's tap and the host backend included), for checking what a "
-            "recording hears when the engine itself is silent, as it is on the landing page. "
-            "The level is capped at 0.05 by the client."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "hz": {"type": "number", "description": "Frequency, 20 to 20000."},
-                "seconds": {"type": "number", "description": "How long, at most 30."},
-                "level": {"type": "number", "description": "Amplitude, default 0.03, at most 0.05."},
-            },
-            "required": ["hz", "seconds"],
-        },
-    },
-    {
-        "name": "cordial_record",
-        "description": (
-            "Record the game's own frames to a video file (ADR-059). action=start begins; "
-            "path is a directory, or a file ending .mp4/.webm/.mkv, or empty for the default "
-            "folder. action=stop finishes the file and reports frames written, frames dropped "
-            "and the milliseconds each capture cost on the present thread. action=status says "
-            "what is running. Needs ffmpeg on the client's PATH. Sound is chosen by "
-            "CORDIAL_RECORD_AUDIO on the client, not here: game (what Cordial plays), "
-            "desktop (everything the default output plays) or off. F9 toggles recording "
-            "too: cordial_key with code 67."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["start", "stop", "status"]},
-                "path": {"type": "string", "description": "For start: directory or file. Default: Videos/Cordial."},
-            },
-            "required": ["action"],
         },
     },
     {
@@ -338,6 +304,18 @@ TOOLS = [
             "`fds=0` means nothing but a wake can ever make that poll return."
         ),
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "cordial_log_filter",
+        "description": (
+            "Say or change what the running client logs, without restarting it. `filter` is "
+            "CORDIAL_LOG syntax and replaces the current one: `input::mouse=trace` adds that "
+            "trace to the default, a bare level such as `debug` replaces the default, and "
+            "`default` goes back to it. Leave it out to read the current filter. The lines go "
+            "to the client's stderr, or the launcher's session file. `linker::*`, "
+            "`param_reads` and `audio` traces are set up at start and need CORDIAL_LOG."
+        ),
+        "inputSchema": {"type": "object", "properties": {"filter": {"type": "string"}}},
     },
     {
         "name": "cordial_click",
@@ -489,7 +467,10 @@ TOOLS = [
 
 
 def tool_screenshot(c, args):
-    path = args.get("path") or tempfile.mktemp(prefix="cordial-", suffix=".png")
+    path = args.get("path")
+    if not path:
+        fd, path = tempfile.mkstemp(prefix="cordial-", suffix=".png")
+        os.close(fd)
     desc = c.send(f"screenshot {path}", timeout=15)
     content = [{"type": "text", "text": f"captured {desc}"}]
     if args.get("inline", True):
@@ -501,28 +482,18 @@ def tool_screenshot(c, args):
     return content
 
 
-def tool_record(c, args):
-    action = args.get("action", "status")
-    line = f"record {action}"
-    if action == "start" and args.get("path"):
-        line += f" {args['path']}"
-    # Stopping waits for the encoder to flush, which is longer than a frame.
-    return [{"type": "text", "text": c.send(line, timeout=60 if action == "stop" else 15)}]
-
-
-def tool_tone(c, args):
-    line = f"tone {float(args['hz'])} {float(args['seconds'])}"
-    if "level" in args:
-        line += f" {float(args['level'])}"
-    return [{"type": "text", "text": c.send(line)}]
-
-
 def tool_info(c, args):
     return [{"type": "text", "text": c.send("info")}]
 
 
 def tool_loopers(c, args):
     return [{"type": "text", "text": c.send("loopers").replace(" | ", "\n")}]
+
+
+def tool_log_filter(c, args):
+    # One word, so that a space or a newline cannot turn into a second command.
+    wanted = "".join(str(args.get("filter", "")).split())
+    return [{"type": "text", "text": c.send(f"logfilter {wanted}".strip())}]
 
 
 def tool_textbox(c, args):
@@ -554,6 +525,9 @@ def tool_key(c, args):
 
 
 def tool_text(c, args):
+    # One command per line on the socket: what follows a newline would run as one.
+    if "\n" in args["text"]:
+        raise RuntimeError("cordial_text sends one line; use cordial_paste for text with newlines in it")
     c.send(f"text {args['text']}")
     return [{"type": "text", "text": f"sent {len(args['text'])} characters"}]
 
@@ -562,16 +536,10 @@ def _replace_focused_text(c, verb, text):
     # A file rather than the socket line itself: devctl's protocol is one
     # command per line, and a multi-line or many-kilobyte payload cannot be
     # sent as one line of it the way `cordial_text` sends a short string.
-    path = tempfile.mktemp(prefix="cordial-", suffix=".txt")
-    with open(path, "w") as f:
+    with tempfile.NamedTemporaryFile("w", prefix="cordial-", suffix=".txt") as f:
         f.write(text)
-    try:
-        reply = c.send(f"{verb} {path}", timeout=15)
-    finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+        f.flush()
+        reply = c.send(f"{verb} {f.name}", timeout=15)
     return [{"type": "text", "text": reply}]
 
 
@@ -666,8 +634,11 @@ def tool_fps(c, args):
     }]
 
 
-def unwound(out):
-    """Whether a backtrace actually walked past the innermost frame.
+def stuck_threads(out):
+    """How many threads of a backtrace stopped at the innermost frame.
+
+    Per thread: counted over all of them, three one-frame stacks read as a walk.
+    Output with no frame in it at all counts as worse than any backtrace.
 
     lldb terminates a stack silently rather than reporting that it could not
     unwind, and a one-frame answer looks like a real one to anybody skimming.
@@ -692,7 +663,9 @@ def unwound(out):
     debuginfod off, this host has no glibc debuginfo installed, and gdb still
     unwound from `.eh_frame` alone.
     """
-    return sum(1 for l in out.split("\n") if "frame #" in l or l.lstrip().startswith("#")) > 2
+    threads = re.split(r"(?m)^[* ]*thread #\d+|^Thread \d+ ", out)
+    frames = [len(re.findall(r"(?m)^[* ]*(?:frame )?#\d+", t)) for t in threads]
+    return sum(n == 1 for n in frames) if any(frames) else float("inf")
 
 
 def tool_backtrace(c, args):
@@ -707,11 +680,11 @@ def tool_backtrace(c, args):
     # an answer, and handing one back as though it were is exactly the broken
     # instrument this whole tool exists to stop. Retry rather than report it.
     fallback = ""
-    if kind == "lldb" and not unwound(out):
+    if kind == "lldb" and frames > 1 and stuck_threads(out):
         second = run_debugger(pid, [f"thread apply all bt {frames}"], kind_hint="gdb")
-        if unwound(second):
+        if stuck_threads(second) < stuck_threads(out):
             fallback = (
-                "\nlldb returned a stack it could not unwind (see `unwound`'s note: a return "
+                "\nlldb returned a stack it could not unwind (see `stuck_threads`'s note: a return "
                 "address landing on a zero-size label has no unwind plan). Retried with gdb, "
                 "which walked it. The lldb attempt follows the gdb one below.\n"
             )
@@ -740,11 +713,10 @@ def tool_gdb(c, args):
 
 HANDLERS = {
     "cordial_screenshot": tool_screenshot,
-    "cordial_record": tool_record,
-    "cordial_tone": tool_tone,
     "cordial_info": tool_info,
     "cordial_textbox": tool_textbox,
     "cordial_loopers": tool_loopers,
+    "cordial_log_filter": tool_log_filter,
     "cordial_click": tool_click,
     "cordial_move": tool_move,
     "cordial_key": tool_key,

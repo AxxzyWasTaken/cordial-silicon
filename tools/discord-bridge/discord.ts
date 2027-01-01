@@ -101,7 +101,12 @@ export class Discord {
     // they are in the first message rather than a second one below it -- a
     // forum post's starter message takes components when it is created with
     // the thread, and a text-channel thread's is posted here anyway.
-    const message = { components: opening, flags: IS_COMPONENTS_V2 };
+    // The title in it is anybody's text, so it may not ping, as in `postComponents`.
+    const message = {
+      components: opening,
+      flags: IS_COMPONENTS_V2,
+      allowed_mentions: { parse: [] },
+    };
     try {
       const forum = await this.#call("POST", `/channels/${channelId}/threads`, {
         name,
@@ -141,17 +146,18 @@ export class Discord {
    * an issue should tidy the thread away, not seal it.
    */
   /**
-   * The thread for issue or PR `number`, found by its name.
+   * The thread for issue `number`, found by its name.
    *
    * **Why by name and not by a marker.** Every thread the bridge opens is named
    * `#<number> <title>`, and for issues the pairing is also written into the
    * issue body as a hidden comment -- free to read, because GitHub's webhook
-   * payload already carries the body. A pull request the bridge did not create
-   * has no such marker, and putting one there would mean editing a
-   * contributor's description: visible in their edit history, for a machine's
-   * bookkeeping. Searching Discord costs a request and touches nobody's PR.
+   * payload already carries the body, though `isIssueThread` checks it before
+   * it is used. An issue opened on GitHub
+   * has no such marker, and putting one there would mean editing somebody's
+   * text: visible in their edit history, for a machine's bookkeeping.
+   * Searching Discord costs a request and touches nobody's issue.
    *
-   * Active threads first, then the archived page, because a closed PR's thread
+   * Active threads first, then the archived page, because a closed issue's thread
    * is archived and a later comment on it still has to land somewhere.
    */
   async findThreadByNumber(channelId: string, number: number): Promise<string | null> {
@@ -179,6 +185,28 @@ export class Discord {
       true,
     );
     return named(await archived.json());
+  }
+
+  /**
+   * Whether `threadId` really is the thread for issue `number`.
+   *
+   * The id comes from a comment in the issue body, and anybody can type one
+   * into an issue of their own, naming any channel the bot can reach. So it is
+   * a claim until Discord confirms it: a thread under the report channel, named
+   * for this issue. Trusting issues the App authored would not do, because the
+   * App writes a Discord reporter's answers above its own marker and the first
+   * match wins.
+   */
+  async isIssueThread(
+    threadId: string,
+    channelId: string,
+    number: number | undefined,
+  ): Promise<boolean> {
+    const response = await this.#call("GET", `/channels/${threadId}`, undefined, true);
+    const thread = (await response.json()) as { name?: string; parent_id?: string };
+    const ok = thread.parent_id === channelId && !!thread.name?.startsWith(`#${number} `);
+    if (!ok) console.error(`marker for #${number} names ${threadId}, which is not its thread`);
+    return ok;
   }
 
   /**

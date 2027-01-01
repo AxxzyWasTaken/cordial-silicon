@@ -14,8 +14,12 @@ if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     "AOSP bionic does not build with GCC.")
 endif()
 
+# ccache/sccache launchers for this tree and the linker submodule below it.
+# Neither tool is required; see the file for why it is set either way.
+include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/CompilerCache.cmake)
+
 # The AOSP bionic linker, via minecraft-linux's host wrapper. Target: `linker`.
-# crates/cordial-linker-sys/build.rs passes a patched overlay of the
+# crates/cordial-native/build.rs passes a patched overlay of the
 # submodule here (patches/apply.rs); the submodule itself is the default for
 # a configure run by hand.
 if(NOT CORDIAL_LINKER_DIR)
@@ -261,16 +265,6 @@ if(PIPEWIRE_FOUND)
   add_dependencies(cordial_liblog cordial_pipewire_backend_test)
 endif()
 
-# The recorder's copy of the engine's sound (record_tap.h, ADR-059). Pure ring
-# and mixing logic, so it runs at build time with no sound server, like the
-# checks around it.
-add_executable(cordial_record_tap_test EXCLUDE_FROM_ALL record_tap_test.cpp)
-target_compile_options(cordial_record_tap_test PRIVATE -UNDEBUG)
-add_custom_command(TARGET cordial_record_tap_test POST_BUILD
-  COMMAND cordial_record_tap_test
-  COMMENT "Running recorder audio tap checks")
-add_dependencies(cordial_liblog cordial_record_tap_test)
-
 add_executable(cordial_aaudio_input_callback_test EXCLUDE_FROM_ALL
   aaudio_input_callback.cpp aaudio_input_callback_test.cpp)
 target_compile_options(cordial_aaudio_input_callback_test PRIVATE -UNDEBUG)
@@ -313,7 +307,7 @@ install(TARGETS cordial_linker_shim cordial_liblog linker ARCHIVE DESTINATION li
 # and it also claims this is gated in the build; it was not, and the claim was
 # written against a Meson build this project does not use.
 #
-# Nothing links it today: `crates/cordial-linker-sys/build.rs` names six
+# Nothing links it today: `crates/cordial-native/build.rs` names six
 # archives and `badcpu` is not among them. So gating it costs exactly nothing
 # and removes the first obstacle on a port nobody has started.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
@@ -330,10 +324,14 @@ endif()
 
 # JNI virtual machine. Roblox's native code calls into Java through 518 statically
 # registered natives and expects a JavaVM to call back into; libjnivm supplies both
-# sides without a JVM. Debug mode is what makes VM::GenerateClassDump available —
-# it records the Java classes and methods Roblox actually reaches for, which is the
-# only reliable way to turn the framework-API inventory into a work queue.
-set(JNIVM_ENABLE_DEBUG ON CACHE BOOL "" FORCE)
+# sides without a JVM.
+#
+# JNIVM_ENABLE_DEBUG builds the namespace tree used by VM::GenerateClassDump
+# (`--dump-classes`), which splits every class path into heap-allocated strings
+# and linearly scans namespace vectors on every lookup. Off by default; opt in
+# with `CORDIAL_JNI_DEBUG=1 cargo build` when dumping classes.
+option(CORDIAL_JNI_DEBUG "Enable libjnivm class-dump metadata (slower FindClass)" OFF)
+set(JNIVM_ENABLE_DEBUG ${CORDIAL_JNI_DEBUG} CACHE BOOL "" FORCE)
 
 # JNIVM_ENABLE_TRACE printfs *every* JNI call libjnivm handles. That is
 # genuinely how most of the framework surface was discovered — `String.getBytes`
@@ -349,10 +347,9 @@ set(JNIVM_ENABLE_DEBUG ON CACHE BOOL "" FORCE)
 #
 #     cmake -DCORDIAL_JNI_TRACE=ON ...
 #
-# `--dump-classes` remains available without it (that is JNIVM_ENABLE_DEBUG,
-# above, which costs nothing per call) and answers "what did Roblox reach for"
-# for most purposes. Reach for the trace when the question is "and what happened
-# when it did".
+# `--dump-classes` requires `CORDIAL_JNI_DEBUG=1` (above) and answers "what did
+# Roblox reach for" for most purposes. Reach for the trace when the question is
+# "and what happened when it did".
 option(CORDIAL_JNI_TRACE "Log every JNI call libjnivm handles (very slow)" OFF)
 set(JNIVM_ENABLE_TRACE ${CORDIAL_JNI_TRACE} CACHE BOOL "" FORCE)
 set(JNIVM_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
@@ -366,18 +363,22 @@ set(JNIVM_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 #     endif()
 #
 # so defining a target with that name before the `add_subdirectory` below is the
-# entire integration. Nothing in `third_party/` changes, which matters because
-# the JNI surface is the part of this tree most likely to want a newer libjnivm
-# and a vendored dependency carrying local edits is one nobody updates.
+# integration for the lines libjnivm prints anyway.
 #
-# What it captures is `Constructed Unresolved symbol` — the only notice Cordial
+# What it is for is `Constructed Unresolved symbol` — the only notice Cordial
 # gets that the engine asked for a Java class, method or field nobody has
-# written. See `jnivm_logger/log.cpp`.
+# written. libjnivm prints that only with its trace on, so
+# `patches/0009` prints it whenever there is a logger. See
+# `jnivm_logger/log.cpp`.
 add_library(logger STATIC jnivm_logger/log.cpp)
 target_include_directories(logger PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/jnivm_logger)
 set_target_properties(logger PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libjnivm
+# build.rs passes a patched overlay here, as it does for the loader above.
+if(NOT CORDIAL_JNIVM_DIR)
+  set(CORDIAL_JNIVM_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libjnivm)
+endif()
+add_subdirectory(${CORDIAL_JNIVM_DIR}
                  ${CMAKE_CURRENT_BINARY_DIR}/libjnivm EXCLUDE_FROM_ALL)
 
 # audio_classes.cpp needs no PipeWire headers and so is compiled
@@ -385,7 +386,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libjnivm
 # (see its own header comment), so the Java audio surface builds identically
 # either way and reports an honestly empty device list on a tree that has no
 # backend behind it.
-add_library(cordial_jni_shim STATIC jni_shim.cpp android_classes.cpp game_activity.cpp init_params.cpp accessibility.cpp cookies.cpp audio_classes.cpp deeplink.cpp clipboard.cpp permissions_transport.cpp local_storage.cpp legacy_stdio.cpp platform_classes.cpp battery.cpp unanswered_classes.cpp)
+add_library(cordial_jni_shim STATIC jni_shim.cpp android_classes.cpp textbox_state.cpp engine_progress.cpp shared_preferences.cpp game_activity.cpp init_params.cpp settings_calls.cpp accessibility.cpp cookies.cpp audio_classes.cpp deeplink.cpp clipboard.cpp permissions_transport.cpp local_storage.cpp legacy_stdio.cpp platform_classes.cpp battery.cpp unanswered_classes.cpp quote_interface.cpp)
 target_link_libraries(cordial_jni_shim PUBLIC jnivm)
 
 add_executable(cordial_permissions_transport_test EXCLUDE_FROM_ALL
@@ -403,5 +404,38 @@ add_custom_command(TARGET cordial_permissions_transport_test POST_BUILD
   COMMAND cordial_permissions_transport_test
   COMMENT "Running PermissionsProtocol response transport checks")
 add_dependencies(cordial_jni_shim cordial_permissions_transport_test)
+
+add_executable(cordial_quote_interface_test EXCLUDE_FROM_ALL
+  quote_interface.cpp quote_interface_test.cpp)
+target_compile_options(cordial_quote_interface_test PRIVATE -UNDEBUG)
+target_link_libraries(cordial_quote_interface_test PRIVATE jnivm)
+add_custom_command(TARGET cordial_quote_interface_test POST_BUILD
+  COMMAND cordial_quote_interface_test
+  COMMENT "Running NativeQuoteInterface reply checks")
+add_dependencies(cordial_jni_shim cordial_quote_interface_test)
+
+add_executable(cordial_jnivm_env_test EXCLUDE_FROM_ALL jnivm_env_test.cpp)
+target_compile_options(cordial_jnivm_env_test PRIVATE -UNDEBUG)
+target_link_libraries(cordial_jnivm_env_test PRIVATE jnivm)
+add_custom_command(TARGET cordial_jnivm_env_test POST_BUILD
+  COMMAND cordial_jnivm_env_test
+  COMMENT "Running JNIEnv lifetime checks")
+add_dependencies(cordial_jni_shim cordial_jnivm_env_test)
+
+add_executable(cordial_jnivm_method_test EXCLUDE_FROM_ALL jnivm_method_test.cpp)
+target_compile_options(cordial_jnivm_method_test PRIVATE -UNDEBUG)
+target_link_libraries(cordial_jnivm_method_test PRIVATE jnivm)
+add_custom_command(TARGET cordial_jnivm_method_test POST_BUILD
+  COMMAND cordial_jnivm_method_test
+  COMMENT "Running libjnivm concurrent method lookup checks")
+add_dependencies(cordial_jni_shim cordial_jnivm_method_test)
+
+add_executable(cordial_jnivm_class_test EXCLUDE_FROM_ALL jnivm_class_test.cpp)
+target_compile_options(cordial_jnivm_class_test PRIVATE -UNDEBUG)
+target_link_libraries(cordial_jnivm_class_test PRIVATE jnivm)
+add_custom_command(TARGET cordial_jnivm_class_test POST_BUILD
+  COMMAND cordial_jnivm_class_test
+  COMMENT "Running libjnivm concurrent class lookup checks")
+add_dependencies(cordial_jni_shim cordial_jnivm_class_test)
 
 install(TARGETS cordial_jni_shim jnivm logger ARCHIVE DESTINATION lib)

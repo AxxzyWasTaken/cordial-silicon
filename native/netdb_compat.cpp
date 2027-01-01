@@ -1,10 +1,7 @@
-// `getaddrinfo` across the bionic/glibc boundary.
+// `getaddrinfo`, `getnameinfo` and `gai_strerror` across the bionic/glibc
+// boundary. The `NI_*` flags and `EAI_*` codes are numbered differently too.
 //
-// This is the same class of defect as `struct stat` and `pthread_mutex_t`, and
-// it belongs on that list: **bionic and glibc disagree about `struct addrinfo`,
-// and they disagree about the `AI_*` constants.**
-//
-// Layout, from the two headers in this tree:
+// **bionic and glibc disagree about `struct addrinfo` and the `AI_*` constants.**
 //
 //     bionic                          glibc
 //     int       ai_flags;             int       ai_flags;
@@ -16,26 +13,17 @@
 //     sockaddr* ai_addr;        <-->  char*     ai_canonname;
 //     addrinfo* ai_next;              addrinfo* ai_next;
 //
-// The two pointers are swapped. Roblox is compiled against the left column, so
-// reading `ai_addr` off a glibc result hands it the canonical *name* — a
-// NUL-terminated hostname — which it then reads as a `sockaddr`. `sa_family`
-// comes out as the first two ASCII bytes of the hostname, matches no address
-// family, and every address is discarded.
-//
-// The constants are worse, because they break the call before it runs:
+// The two pointers are swapped, so bionic code reads the canonical name as a
+// `sockaddr` and discards every address.
 //
 //     AI_NUMERICSERV   bionic 0x0008    glibc 0x0400
 //     AI_ALL           bionic 0x0100    glibc 0x0010
-//     AI_V4MAPPED_CFG  bionic 0x0200    glibc —
+//     AI_V4MAPPED_CFG  bionic 0x0200    glibc -
 //     AI_ADDRCONFIG    bionic 0x0400    glibc 0x0020
 //     AI_V4MAPPED      bionic 0x0800    glibc 0x0008
 //
-// bionic's `AI_DEFAULT` is `AI_V4MAPPED_CFG|AI_ADDRCONFIG` = 0x600. glibc
-// validates `ai_flags` against its own mask and answers `EAI_BADFLAGS` for the
-// unknown 0x200 bit, so the lookup fails outright — which is exactly what the
-// engine reported, on every request, for every host:
-//
-//     [DFLog::HttpTraceError] CURLOPT_ERRORBUFFER: Could not resolve host: apis.roblox.com
+// bionic's `AI_DEFAULT` includes 0x200, which glibc rejects with `EAI_BADFLAGS`,
+// so every lookup fails with `Could not resolve host`.
 //
 // `struct hostent` is identical in both and needs no translation.
 
@@ -106,6 +94,18 @@ int eai_to_bionic(int g) {
     }
 }
 
+// Passed through, bionic's NI_NUMERICHOST (2) is glibc's NI_NUMERICSERV, and an
+// address asked for as text became a reverse DNS lookup.
+int ni_to_host(int b) {
+    int g = 0;
+    if (b & 0x01) g |= NI_NOFQDN;
+    if (b & 0x02) g |= NI_NUMERICHOST;
+    if (b & 0x04) g |= NI_NAMEREQD;
+    if (b & 0x08) g |= NI_NUMERICSERV;
+    if (b & 0x10) g |= NI_DGRAM;
+    return g;
+}
+
 void free_bionic_list(BionicAddrinfo* p) {
     while (p) {
         BionicAddrinfo* next = p->ai_next;
@@ -120,12 +120,8 @@ void free_bionic_list(BionicAddrinfo* p) {
 
 extern "C" {
 
-/// bionic-layout `getaddrinfo`, forwarding to the host resolver.
-///
-/// The result list is copied rather than aliased: every node, its `sockaddr` and
-/// its canonical name are owned by this allocation, and the host's list is
-/// released before returning. That keeps `freeaddrinfo` below a plain free of
-/// our own memory instead of a lifetime shared with glibc's allocator.
+/// bionic-layout `getaddrinfo`. The result list is copied, so it is ours and
+/// `freeaddrinfo` below frees only our memory.
 int cordial_getaddrinfo(const char* node, const char* service,
                         const BionicAddrinfo* hints, BionicAddrinfo** res) {
     struct addrinfo host_hints;
@@ -189,6 +185,21 @@ void cordial_freeaddrinfo(BionicAddrinfo* p) {
     free_bionic_list(p);
 }
 
+/// bionic takes the two buffer lengths as `size_t`, glibc as `socklen_t`.
+int cordial_getnameinfo(const struct sockaddr* sa, socklen_t salen, char* host, size_t hostlen,
+                        char* serv, size_t servlen, int flags) {
+    return eai_to_bionic(::getnameinfo(sa, salen, host, static_cast<socklen_t>(hostlen), serv,
+                                       static_cast<socklen_t>(servlen), ni_to_host(flags)));
+}
+
+const char* cordial_gai_strerror(int b) {
+    // Indexed by bionic's code. 1 is no glibc code at all: "Unknown error".
+    static const int host[] = {0, EAI_ADDRFAMILY, EAI_AGAIN, EAI_BADFLAGS, EAI_FAIL, EAI_FAMILY,
+                               EAI_MEMORY, EAI_NODATA, EAI_NONAME, EAI_SERVICE, EAI_SOCKTYPE,
+                               EAI_SYSTEM, 1, 1, EAI_OVERFLOW};
+    return ::gai_strerror(b >= 0 && b < 15 ? host[b] : 1);
+}
+
 } // extern "C"
 
 extern "C" struct CordialNetdbSymbol {
@@ -200,6 +211,8 @@ extern "C" const CordialNetdbSymbol* cordial_netdb_symbols(size_t* count) {
     static const CordialNetdbSymbol table[] = {
         {"getaddrinfo", (void*)&cordial_getaddrinfo},
         {"freeaddrinfo", (void*)&cordial_freeaddrinfo},
+        {"getnameinfo", (void*)&cordial_getnameinfo},
+        {"gai_strerror", (void*)&cordial_gai_strerror},
     };
     *count = sizeof(table) / sizeof(table[0]);
     return table;

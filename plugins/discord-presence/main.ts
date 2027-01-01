@@ -1,7 +1,7 @@
 // Discord Presence — a first-party plugin, not a special case.
 //
 // It listens for client lifecycle events and keeps Discord Rich Presence in
-// step with them: presence.set on launch and ready, presence.clear on
+// step with them: presence.set on launch, presence.clear on
 // shutdown. It requests lifecycle.read and presence.set like any third-party
 // plugin would, and is granted them the same way — see ADR-006's "first-party
 // plugins are still plugins": nothing here is special-cased into core.
@@ -18,14 +18,9 @@
 // activity -- which is why it can live in a manifest and in a text field
 // rather than anywhere more careful.
 //
-// One honest limitation, stated rather than hidden: `push_lifecycle`'s payload
-// is currently empty (see host.rs), because Cordial does not yet thread which
-// game or place is running through to the lifecycle push -- that lives in
-// cordial-runtime and this plugin was built without touching it. The
-// `details`/`state` text below is therefore generic ("Using Cordial") rather
-// than naming the game. `cordial_runtime::bloxstrap_rpc` now parses the
-// protocol games use to say what they are, so the missing piece is the core
-// event carrying it, not the parsing.
+// On its own the presence is "Playing Cordial" and an elapsed timer: the
+// lifecycle pushes name no game or place. Anything about the game comes from
+// the game itself, through BloxstrapRPC (`GAME_PRESENCE` below).
 
 // What a running experience asked for, through BloxstrapRPC. Cordial parses
 // the game's `print` output, folds the partial updates, and pushes the merged
@@ -46,7 +41,74 @@ let fromGame: {
   large_text?: string;
   small_image_key?: string;
   small_text?: string;
-} = {};
+  // Cordial's own lookup of the experience, and which lines above it wrote
+  // itself. The templates replace only those.
+  experience?: string;
+  creator?: string;
+  filled: string[];
+} = { filled: [] };
+
+// The user's own wording, blank for Cordial's, and the switches for the game's
+// button and Cordial's. Read at the handshake and again before every send, so an
+// edit on the settings page shows without a relaunch.
+const templates = { details: "", state: "", small_text: "" };
+// Wording for one place, keyed by place id. A blank part keeps the line above.
+const games = new Map<number, Partial<typeof templates>>();
+let gameButton = true;
+let cordialButton = true;
+const labels = { join_label: "", page_label: "", cordial_label: "" };
+
+// A template naming a value that is not there is not used at all, which is what
+// keeps "by {creator}" from publishing "by ". Cut by code points, as
+// presence.rs counts, so an emoji is not split; under two, Discord takes none.
+function fill(template: string): string | undefined {
+  let missing = false;
+  const text = template.replace(/\{(\w+)\}/g, (_, name) => {
+    const value = name === "experience"
+      ? fromGame.experience
+      : name === "creator"
+      ? fromGame.creator
+      : name === "elapsed"
+      ? elapsed()
+      : undefined;
+    if (!value) missing = true;
+    return value ?? "";
+  });
+  const chars = [...text.trim()];
+  if (missing || chars.length < 2) return undefined;
+  return chars.slice(0, 128).join("");
+}
+
+// Time on the same clock as the status's own counter, as of this send.
+function elapsed(): string | undefined {
+  const start = fromGame.start ?? startedAt;
+  if (start === null) return undefined;
+  const minutes = Math.max(0, Math.floor((Date.now() / 1000 - start) / 60));
+  const hours = Math.floor(minutes / 60);
+  return (hours ? `${hours}h ` : "") + `${minutes % 60}m`;
+}
+
+// The user's button texts, blank for Cordial's. Discord takes 32 characters, which
+// `length` counts as the broker does, and an emoji is not split to get there.
+function buttonLabels() {
+  const filled = Object.entries(labels).map(([key, template]) => {
+    const chars = [...(fill(template) ?? "")];
+    while (chars.join("").length > 32) chars.pop();
+    return [key, chars.join("").trim()];
+  });
+  return Object.fromEntries(filled.filter(([, text]) => text));
+}
+
+// One line of the activity. A line the game set or cleared is the game's.
+function line(key: keyof typeof templates) {
+  const ours = fromGame[key] === undefined || fromGame.filled.includes(key);
+  // A tooltip with no picture to hover over would be published for nothing.
+  const usable = key !== "small_text" || !!fromGame.small_image_key;
+  const template = games.get(fromGame.place_id ?? -1)?.[key] || templates[key];
+  const value = (ours && usable ? fill(template) : undefined) ??
+    fromGame[key];
+  return value === undefined ? {} : { [key]: value };
+}
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -66,7 +128,26 @@ function usableClientId(value: unknown): value is string {
 
 let clientId = DEFAULT_CLIENT_ID;
 
-// Called once, from the handshake. A blank answer is the documented way to say
+// One line of the list is `place id | first line | second line | tooltip`. The
+// first line for a place wins.
+function adoptGames(lines: unknown) {
+  games.clear();
+  for (const entry of Array.isArray(lines) ? lines : []) {
+    const [id, details, state, small_text] = String(entry).split("|")
+      .map((part) => part.trim());
+    const place = /^[0-9]+$/.test(id) ? Number(id) : undefined;
+    if (place === undefined) {
+      log(`ignoring a game template that does not start with a place ID: ${JSON.stringify(entry)}`);
+    } else if (!games.has(place)) {
+      games.set(place, { details, state, small_text });
+    }
+  }
+}
+
+// What the last read said, so an unchanged page is not parsed or logged again.
+let adopted = "";
+
+// Called with the handshake's answers and every later read. A blank answer is the documented way to say
 // "use Cordial's", so it is not a complaint; anything non-blank that cannot
 // work is, because a user who typed an id and silently kept appearing as
 // Cordial would have no way to tell it had been ignored.
@@ -75,6 +156,19 @@ function adoptPreferences(preferences: Record<string, unknown> | null) {
   // Nothing to say about it: refusing the capability is a legitimate choice and
   // the default still works.
   if (preferences === null || preferences === undefined) return;
+  const read = JSON.stringify(preferences);
+  if (read === adopted) return;
+  adopted = read;
+  adoptGames(preferences["games"]);
+  for (const key of ["details", "state", "small_text"] as const) {
+    templates[key] = String(preferences[`${key}_template`] ?? "");
+  }
+  for (const key of ["join_label", "page_label", "cordial_label"] as const) {
+    labels[key] = String(preferences[key] ?? "");
+  }
+  gameButton = preferences["game_button"] !== false;
+  cordialButton = preferences["cordial_button"] !== false;
+  clientId = DEFAULT_CLIENT_ID;
   const chosen = preferences["client_id"];
   if (chosen === undefined || chosen === "") return;
   if (usableClientId(chosen)) {
@@ -82,7 +176,9 @@ function adoptPreferences(preferences: Record<string, unknown> | null) {
     log(`using the configured Discord application id ${chosen}`);
   } else {
     log(
-      `ignoring the configured Discord application id ${JSON.stringify(chosen)}: ` +
+      `ignoring the configured Discord application id ${
+        JSON.stringify(chosen)
+      }: ` +
         `it is not 17 to 20 digits, so Discord would refuse it. Appearing as Cordial instead.`,
     );
   }
@@ -94,7 +190,7 @@ const pending = new Map<number, (r: any) => void>();
 (async () => {
   let buf = "";
   for await (const chunk of Deno.stdin.readable) {
-    buf += dec.decode(chunk);
+    buf += dec.decode(chunk, { stream: true });
     let i: number;
     while ((i = buf.indexOf("\n")) >= 0) {
       const line = buf.slice(0, i);
@@ -189,8 +285,37 @@ let lastStatus: string | null = null;
 // `deno check`.
 let heartbeat: ReturnType<typeof setInterval> | null = null;
 
+// **`client.launch` goes out once, so a plugin switched on, granted or updated
+// while the client runs never hears it.** This process only exists while the
+// client does, so when no launch has arrived by now it was before our time. The
+// wait keeps an ordinary start to the one presence the launch event sends.
+const LATE_START_MS = 2_000;
+const lateStart = setTimeout(() => {
+  if (!running) startSession("already running").catch(() => {});
+}, LATE_START_MS);
+
+async function startSession(reason: string) {
+  startedAt ??= Math.floor(Date.now() / 1000);
+  running = true;
+  // Forced, so a reader sees the answer to this event rather than the answer
+  // to the last one up to twenty seconds ago.
+  lastStatus = null;
+  await pushPresence(reason);
+  heartbeat ??= setInterval(() => {
+    pushPresence("retry").catch(() => {});
+  }, RESEND_MS);
+}
+
 async function pushPresence(reason: string) {
   if (!running || startedAt === null) return;
+  // Only when the handshake carried answers: without `settings.read` every ask
+  // would be a refusal for the user's denial list.
+  if (adopted) {
+    const read = await call("preferences.get");
+    if (read.status === "ok") adoptPreferences(read.result);
+    // Shutdown may have arrived while waiting, and must not be followed by a send.
+    if (!running) return;
+  }
   // **No `details` and no `state`, deliberately.**
   //
   // These used to be "Using Cordial" and "Starting up"/"In session", and it
@@ -214,23 +339,36 @@ async function pushPresence(reason: string) {
   // round means that, and Cordial's session clock would be wrong for it.
   const res = await call("presence.set", {
     client_id: clientId,
-    ...(fromGame.details !== undefined ? { details: fromGame.details } : {}),
-    ...(fromGame.state !== undefined ? { state: fromGame.state } : {}),
+    ...line("details"),
+    ...line("state"),
     ...(fromGame.end !== undefined ? { end: fromGame.end } : {}),
     // The broker turns these into the buttons; this plugin never builds a URL.
     // A plugin that could would be publishing an arbitrary link under
     // Cordial's name and icon, which is not what `presence.set` grants.
-    ...(fromGame.place_id !== undefined ? { place_id: fromGame.place_id } : {}),
-    ...(fromGame.job_id !== undefined ? { job_id: fromGame.job_id } : {}),
+    // Without a place id the broker publishes only Cordial's own button.
+    ...(gameButton && fromGame.place_id !== undefined
+      ? { place_id: fromGame.place_id }
+      : {}),
+    ...(gameButton && fromGame.job_id !== undefined
+      ? { job_id: fromGame.job_id }
+      : {}),
+    ...(cordialButton ? {} : { cordial_button: false }),
+    ...buttonLabels(),
     // **The game's picture instead of Cordial's icon, when it set one.** With
     // no assets on the activity Discord falls back to the application's own
     // icon, so a game that asked for cover art got Cordial's logo -- which is
     // the same "the game wins where it said something" rule the text fields
     // already follow, applied to the one field that was not carrying it.
-    ...(fromGame.large_image_key !== undefined ? { large_image_key: fromGame.large_image_key } : {}),
-    ...(fromGame.large_text !== undefined ? { large_text: fromGame.large_text } : {}),
-    ...(fromGame.small_image_key !== undefined ? { small_image_key: fromGame.small_image_key } : {}),
-    ...(fromGame.small_text !== undefined ? { small_text: fromGame.small_text } : {}),
+    ...(fromGame.large_image_key !== undefined
+      ? { large_image_key: fromGame.large_image_key }
+      : {}),
+    ...(fromGame.large_text !== undefined
+      ? { large_text: fromGame.large_text }
+      : {}),
+    ...(fromGame.small_image_key !== undefined
+      ? { small_image_key: fromGame.small_image_key }
+      : {}),
+    ...line("small_text"),
     start: fromGame.start ?? startedAt,
   });
   // Logged only when the answer changes. At one send every twenty seconds an
@@ -243,7 +381,9 @@ async function pushPresence(reason: string) {
       `presence.set (${reason}) came back: ${res.status}` +
         (res.status === "ok"
           ? ""
-          : `. Retrying every ${RESEND_MS / 1000}s -- if Discord is not running yet, ` +
+          : `. Retrying every ${
+            RESEND_MS / 1000
+          }s -- if Discord is not running yet, ` +
             `it will be picked up when it is.`),
     );
   }
@@ -251,7 +391,11 @@ async function pushPresence(reason: string) {
 
 async function onGamePresence(payload: unknown) {
   const p = (payload ?? {}) as Record<string, unknown>;
+  const own = (p.cordial ?? {}) as Record<string, unknown>;
   fromGame = {
+    experience: typeof own.experience === "string" ? own.experience : undefined,
+    creator: typeof own.creator === "string" ? own.creator : undefined,
+    filled: Array.isArray(own.filled) ? own.filled : [],
     details: typeof p.details === "string" ? p.details : undefined,
     state: typeof p.state === "string" ? p.state : undefined,
     start: typeof p.start === "number" ? p.start : undefined,
@@ -262,9 +406,13 @@ async function onGamePresence(payload: unknown) {
     // picture itself and this only echoes the key back; a plugin that could
     // compose the string would be publishing an arbitrary link under Cordial's
     // name, which is the same reason the buttons are the broker's job.
-    large_image_key: typeof p.large_image_key === "string" ? p.large_image_key : undefined,
+    large_image_key: typeof p.large_image_key === "string"
+      ? p.large_image_key
+      : undefined,
     large_text: typeof p.large_text === "string" ? p.large_text : undefined,
-    small_image_key: typeof p.small_image_key === "string" ? p.small_image_key : undefined,
+    small_image_key: typeof p.small_image_key === "string"
+      ? p.small_image_key
+      : undefined,
     small_text: typeof p.small_text === "string" ? p.small_text : undefined,
   };
   // Forced rather than left to the heartbeat: a game setting its presence and
@@ -275,16 +423,9 @@ async function onGamePresence(payload: unknown) {
 
 async function onLifecycleEvent(event: string) {
   if (event === LAUNCH || event === READY) {
-    startedAt ??= Math.floor(Date.now() / 1000);
-    running = true;
-    // Forced, so a reader sees the answer to this event rather than the answer
-    // to the last one up to twenty seconds ago.
-    lastStatus = null;
-    await pushPresence(event);
-    heartbeat ??= setInterval(() => {
-      pushPresence("retry").catch(() => {});
-    }, RESEND_MS);
+    await startSession(event);
   } else if (event === SHUTDOWN) {
+    clearTimeout(lateStart);
     if (heartbeat !== null) {
       clearInterval(heartbeat);
       heartbeat = null;
@@ -292,7 +433,8 @@ async function onLifecycleEvent(event: string) {
     running = false;
     const res = await call("presence.clear");
     await log(`presence.clear on shutdown came back: ${res.status}`);
-  } else {
+  } else if (event !== "cordial/engine.version" && event !== "cordial/window.resized") {
+    // Those two are documented core events this plugin has no use for.
     await log(`ignoring unrecognised lifecycle event ${JSON.stringify(event)}`);
   }
 }

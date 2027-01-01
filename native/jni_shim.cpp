@@ -2,6 +2,8 @@
 //
 // As with shim.cpp: translation only, no policy.
 
+#include "cordial_log.h"
+
 #include <jnivm.h>
 
 extern "C" void cordial_register_android_classes(void* env);
@@ -10,11 +12,9 @@ void register_game_activity_classes(jnivm::ENV* env);
 void register_init_params_classes(jnivm::ENV* env);
 }
 
-/// The process VM, for translation units that need the real jnivm::ENV rather
-/// than a JNIEnv. Keeping this on the C++ side means Rust never has to hold a
-/// type it cannot name — passing a JNIEnv* and casting it to jnivm::ENV* is a
-/// silent type confusion that surfaces as a null function pointer several calls
-/// later.
+/// The process VM, for code that needs the real `jnivm::ENV`. Kept in C++ so
+/// Rust never casts a `JNIEnv*` to one, a type confusion that shows up as a null
+/// function pointer much later.
 namespace cordial { jnivm::ENV* process_env(); }
 
 #include <cstddef>
@@ -31,13 +31,6 @@ namespace {
 // anything derived from it. One per process.
 std::unique_ptr<jnivm::VM> g_vm;
 
-/// Report an uncaught C++ exception with its stack instead of dying mute.
-///
-/// Roblox spawns worker threads during `JNI_OnLoad` and they call straight back
-/// into JNI. libjnivm reports misuse by throwing, and an exception escaping a
-/// thread Cordial did not start cannot be caught anywhere — the default is
-/// `std::terminate` and a core dump carrying no information about which thread,
-/// which call, or why.
 /// Write the observed Java surface out, if a VM exists and a path was given.
 void dump_classes_now() {
 #ifdef JNI_DEBUG
@@ -50,9 +43,17 @@ void dump_classes_now() {
             fprintf(stderr, "    class dump failed\n");
         }
     }
+#else
+    const char* path = getenv("CORDIAL_JNI_DUMP");
+    if (path && *path) {
+        fprintf(stderr, "    CORDIAL_JNI_DUMP=%s ignored: built without CORDIAL_JNI_DEBUG=1\n", path);
+    }
 #endif
 }
 
+/// Report an uncaught C++ exception with its stack instead of dying mute. Roblox
+/// worker threads call into JNI, libjnivm throws on misuse, and nothing can catch
+/// that on a thread Cordial did not start.
 [[noreturn]] void report_terminate() {
     fprintf(stderr, "\n*** uncaught C++ exception on thread %ld ***\n", (long)gettid());
     if (auto e = std::current_exception()) {
@@ -70,7 +71,7 @@ void dump_classes_now() {
     backtrace_symbols_fd(frames, n, 2);
 
     // Dump before dying. Everything Roblox asked Java for up to this point is
-    // the most valuable thing in the process, and it is about to be lost — the
+    // the most valuable thing in the process, and it is about to be lost: the
     // failure happens on a thread nobody can catch, so there is no later.
     dump_classes_now();
     _exit(70);
@@ -79,19 +80,19 @@ void dump_classes_now() {
 
 namespace {
 
-// A JavaVM whose invocation table logs before delegating. Roblox died before
-// asking for a single Java class, so the failure is in the invocation interface
-// itself — which of DestroyJavaVM / AttachCurrentThread / DetachCurrentThread /
-// GetEnv, called with which JavaVM, was not visible any other way.
+// A JavaVM whose invocation table logs before delegating, to show which
+// invocation call Roblox makes, with which JavaVM.
 JNIInvokeInterface g_traced_iface;
 JavaVM g_traced_vm;
 const JNIInvokeInterface* g_real_iface = nullptr;
 JavaVM* g_real_vm = nullptr;
 bool g_trace_invoke = false;
+thread_local jnivm::VM* g_tls_vm = nullptr;
+thread_local jnivm::ENV* g_tls_env = nullptr;
 
 void note(const char* what, JavaVM* vm) {
     if (g_trace_invoke) {
-        fprintf(stderr, "[jni] %s(vm=%p)%s\n", what, (void*)vm,
+        cordial_logf(CORDIAL_LOG_INFO, "jni", "%s(vm=%p)%s", what, (void*)vm,
                 vm == &g_traced_vm ? " [ours]" : " [NOT ours]");
     }
 }
@@ -110,6 +111,8 @@ jint traced_attach_daemon(JavaVM* vm, JNIEnv** env, void* args) {
 }
 jint traced_detach(JavaVM* vm) {
     note("DetachCurrentThread", vm);
+    g_tls_vm = nullptr;
+    g_tls_env = nullptr;
     return g_real_iface->DetachCurrentThread(g_real_vm);
 }
 jint traced_get_env(JavaVM* vm, void** env, jint version) {
@@ -136,8 +139,8 @@ void* cordial_jni_create_vm() {
     g_real_vm = g_vm->GetJavaVM();
     g_real_iface = g_real_vm->functions;
 
-    // Copy the table wholesale — reserved0 has to survive, or libjnivm cannot
-    // recover its own VM — then replace only the entry points.
+    // Copy the table wholesale (reserved0 has to survive, or libjnivm cannot
+    // recover its own VM), then replace only the entry points.
     g_traced_iface = *g_real_iface;
     g_traced_iface.DestroyJavaVM = traced_destroy;
     g_traced_iface.AttachCurrentThread = traced_attach;
@@ -150,7 +153,7 @@ void* cordial_jni_create_vm() {
     JavaVM* vm = &g_traced_vm;
     // libjnivm recovers its VM from JavaVM::functions->reserved0. If that is not
     // set, every callback Roblox makes throws before it does anything.
-    fprintf(stderr, "[jni] JavaVM=%p functions=%p reserved0=%p (expect %p)\n",
+    cordial_logf(CORDIAL_LOG_DEBUG, "jni", "JavaVM=%p functions=%p reserved0=%p (expect %p)",
             (void*)vm, (void*)(vm ? vm->functions : nullptr),
             vm && vm->functions ? vm->functions->reserved0 : nullptr,
             (void*)g_vm.get());
@@ -160,6 +163,17 @@ void* cordial_jni_create_vm() {
 /// The current thread's `JNIEnv*`.
 void* cordial_jni_env() {
     return g_vm ? g_vm->GetJNIEnv() : nullptr;
+}
+
+/// Whether libjnivm was built with `JNI_DEBUG` (`CORDIAL_JNI_DEBUG=1`), which
+/// `cordial_jni_dump_classes` needs. Checked at startup so `--dump-classes`
+/// fails before running the client rather than at exit.
+int cordial_jni_debug_enabled() {
+#ifdef JNI_DEBUG
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 /// Write C++ stubs for every Java class and method the native code has reached
@@ -177,19 +191,12 @@ int cordial_jni_dump_classes(const char* path) {
 #endif
 }
 
-/// The calling thread's JNIEnv, attaching the thread if it has none -- the
-/// same route `cordial::process_env` takes, for the same reason. The arm64
-/// guest's JNI stubs (crates/cordial-runtime/src/guest_jni.rs) hand every
-/// call to libjnivm with this env in place of the guest's own.
+/// The calling thread's JNIEnv, attaching the thread if it has none. The arm64
+/// guest's JNI stubs (crates/cordial-runtime/src/guest/jni.rs) use this env in
+/// place of the guest's.
 void* cordial_jni_thread_env() {
-    if (!g_real_vm) {
-        return nullptr;
-    }
-    JNIEnv* env = nullptr;
-    if (g_real_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) {
-        return nullptr;
-    }
-    return env;
+    auto* env = cordial::process_env();
+    return env ? env->GetJNIEnv() : nullptr;
 }
 
 /// A jmethodID's JNI descriptor. libjnivm's method IDs are its `Method`
@@ -205,14 +212,11 @@ const char* cordial_jni_method_name(void* method) {
     return method ? static_cast<jnivm::Method*>(method)->name.c_str() : nullptr;
 }
 
-/// Call `JNI_OnLoad` with the process JavaVM, containing any C++ exception.
+/// Call `JNI_OnLoad` with the process JavaVM. libjnivm reports misuse by
+/// throwing, and an exception crossing into Rust is a bare core dump, so it is
+/// caught here.
 ///
-/// libjnivm reports misuse by throwing. Those exceptions originate inside
-/// Roblox's call stack and would otherwise cross the Rust FFI boundary, where
-/// the only outcome is `std::terminate` and a core dump — which says nothing
-/// about what went wrong. Catching here turns that into a message.
-///
-/// Returns the JNI version on success, or one of the negative codes below.
+/// Returns the JNI version, or one of the negative codes below.
 int cordial_jni_call_onload(void* fn, char* err, size_t err_len) {
     using OnLoad = jint (*)(JavaVM*, void*);
     if (!fn || !g_vm) {
@@ -233,24 +237,48 @@ int cordial_jni_call_onload(void* fn, char* err, size_t err_len) {
 
 namespace cordial {
 jnivm::ENV* process_env() {
-    if (!g_vm || !g_real_vm) {
+    auto* vm = g_vm.get();
+    if (!vm || !g_real_vm) {
         return nullptr;
     }
-    // NOT `g_vm->GetEnv()`. That is `jnienvs[pthread_self()]` — an
-    // unordered_map::operator[], which for a thread it has never seen
-    // default-constructs a null shared_ptr and returns a reference to it. Every
-    // JNI hook in this build calls process_env(), and the engine calls those
-    // hooks from threads it created itself, so on those threads the old version
-    // handed back a null ENV and the engine stored the null where it expected a
-    // JNIEnv.
-    //
-    // AttachCurrentThread is the entry point that does create an env for an
-    // unknown thread; on a thread that already has one it finds it and changes
-    // nothing. Going through it makes "which thread am I on" stop mattering.
+    if (g_tls_vm == vm && g_tls_env) {
+        return g_tls_env;
+    }
+    // NOT `g_vm->GetEnv()`: it default-constructs a null env for a thread it has
+    // not seen, and the engine calls hooks from threads it created.
+    // AttachCurrentThread creates one, and is harmless where one exists.
     JNIEnv* env = nullptr;
     if (g_real_vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
         return nullptr;
     }
-    return jnivm::ENV::FromJNIEnv(env);
+    auto* wrapped = jnivm::ENV::FromJNIEnv(env);
+    g_tls_vm = vm;
+    g_tls_env = wrapped;
+    return wrapped;
 }
 } // namespace cordial
+
+extern "C" {
+
+/// Open a local reference frame on this thread. False, and nothing to pop, while
+/// there is no VM. Cordial calls natives directly, so without a frame their
+/// local references live as long as the process.
+int cordial_jni_push_local_frame() {
+    auto* env = cordial::process_env();
+    return env && env->GetJNIEnv()->PushLocalFrame(16) == 0;
+}
+
+void cordial_jni_pop_local_frame() {
+    if (auto* env = cordial::process_env()) env->GetJNIEnv()->PopLocalFrame(nullptr);
+}
+
+/// How many local references this thread is holding, for the test.
+size_t cordial_jni_local_refs() {
+    size_t n = 0;
+    if (auto* env = cordial::process_env()) {
+        for (const auto& frame : env->localframe) n += frame.size();
+    }
+    return n;
+}
+
+} // extern "C"

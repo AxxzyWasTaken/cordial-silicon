@@ -164,10 +164,7 @@ flatpak remote-info --log cordial io.github.luohoa97.Cordial   # look for a Sign
 flatpak remote-list -d | grep cordial                          # the gpg-verify column
 ```
 
-Both are things to actually run once the secrets are in and a build has gone
-green — this document's own rule (AGENTS.md's "verify by running") applies to
-this change like any other, and nobody has run either of these yet because the
-key does not exist yet.
+Run both after the key changes and a build has gone green.
 
 ## What this does and does not fix
 
@@ -193,6 +190,6 @@ Moved out of the install page when it was cut down to what a reader acts on.
 
 **What a signature does not do** is make the GitHub Pages site trustworthy to host it: whoever holds the private key, which lives as a repository secret, can sign anything. That is a weaker arrangement than Flathub's. Signing is set up in `.github/workflows/flatpak.yml`. Building from source is the whole of the alternative for someone who would rather not extend that trust.
 
-**Why release-page files use cosign and the repositories use OpenPGP.** Every `.deb`, `.rpm`, `.AppImage` and Arch package on a release page is signed keyless with cosign, so there is no Cordial signing key to lose, and the signature proves the file came out of this repository's own release workflow at that tag and not from someone who obtained a key. The trade is that every signature is recorded permanently in Sigstore's public transparency log, which for public release artefacts is the point: it lets a reader check, a year later, that a file was signed by this workflow at that tag. The Flatpak remote and the apt, dnf and pacman repositories use OpenPGP keys because Sigstore cannot supply them.
+**Why release-page files use cosign and the repositories use OpenPGP.** Every `.deb`, `.rpm`, `.AppImage` and Arch package on a release page is listed in a `SHA256SUMS` signed keyless with cosign, so there is no Cordial signing key to lose, and the signature proves the file came out of this repository's own release workflow at that tag and not from someone who obtained a key. The trade is that every signature is recorded permanently in Sigstore's public transparency log, which for public release artefacts is the point: it lets a reader check, a year later, that a file was signed by this workflow at that tag. The Flatpak remote and the apt, dnf and pacman repositories use OpenPGP keys because Sigstore cannot supply them.
 
 **Cordial is not on Flathub, and the generative-AI policy is the whole of what stands in the way.** The argument, including Sober's own manifest as precedent for a client that downloads Roblox's build at runtime, is in [`docs/HANDOVER.md`](../HANDOVER.md#flathub-and-why-it-is-not-the-plan).

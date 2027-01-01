@@ -1,6 +1,7 @@
 # ADR-035: Match browser joins to saved accounts
 
-**Status:** Accepted, 2026-09-15
+**Status:** Accepted, 2026-09-15. One sentence superseded by
+[ADR-089](ADR-089-sign-in-with-your-browser.md), 2026-12-25, marked below.
 
 ## Context
 
@@ -32,7 +33,10 @@ a readable plaintext value waiting to be adopted, that file has precedence over
 the service value just as it does in the runtime.
 
 The redeemed session exists only for that identity lookup. It is never copied
-into a saved profile: the game uses that profile's existing session. Remove the
+into a saved profile: the game uses that profile's existing session. *(Superseded
+by [ADR-089](ADR-089-sign-in-with-your-browser.md) for an account that no profile is
+signed in as: there the user is asked, and a yes keeps it. A profile that matches
+still uses its own.)* Remove the
 ticket before starting redemption, including on errors, because a timeout does
 not tell us whether the server consumed it. Preserve recognised desktop launch
 fields; unknown field-like text within `gameinfo` is removed with the ticket
@@ -48,8 +52,9 @@ browser join. It does not collect passwords or replace an existing profile's
 authentication.
 
 It also changes the earlier default of dropping browser credentials unless
-`carry_launch_ticket` was enabled. That preference continues to govern forwarding
-the ticket to the engine on the manual path. Automatic matching instead sends
+`carry_launch_ticket` was enabled. `CORDIAL_DEEPLINK_CARRY_TICKET=1`, which has no
+setting since 2026-12-28, governs forwarding the ticket to the engine on the manual
+path. Automatic matching instead sends
 the ticket to Roblox's authentication endpoint and discards the resulting
 session. This distinction is deliberate, but it is still credential use: file
 storage is not evidence that a user previously opted into it. The accepted

@@ -19,7 +19,7 @@ Play in VR runs Roblox's Meta Quest build on your PC and shows it in your headse
 
 ## Get Roblox off your Quest
 
-**Settings → VR → Get It from Your Quest** walks through this and checks each step before the next. Nothing on the headset is changed: Cordial only lists packages and copies the installed APK.
+**Settings → VR → Get it from your Quest** walks through this and checks each step before the next. Nothing on the headset is changed: Cordial only lists packages and copies the installed APK.
 
 <!-- steps -->
 
@@ -60,7 +60,7 @@ Cordial shows the version on the headset and compares it with the one it already
 
 </details>
 
-If you already have a Quest build of Roblox copied off your own headset, **I Have the APK File** takes it. `cordial --import-quest-apk FILE` does the same from a terminal.
+If you already have a Quest build of Roblox copied off your own headset, **I have the APK file** takes it. `cordial --import-quest-apk FILE` does the same from a terminal.
 
 ## Play
 
@@ -78,20 +78,30 @@ flatpak run --command=wivrn-server io.github.wivrn.wivrn --no-manage-active-runt
 
 **Settings → VR → Runtime** lists your system's active runtime, WiVRn's Flatpak, SteamVR and anything in `share/openxr/1/`, or **Another runtime** for a manifest file. The choice is given to the game for that launch only. Cordial never changes your system's active runtime.
 
+### Or choose Android VR as the runtime
+
+**Settings → Version → Game runtime → Android VR** makes the ordinary Play button start the VR session, and **Settings → Version** lists the imported Quest builds under the same name, with the import steps as the last row. It is the same launch as Play in VR, so it needs the same Quest build and OpenXR runtime. Not tried on a headset yet: the row, the picker and the launch mapping have been compiled by CI and nothing more.
+
 ### Press Play in VR
 
-**Settings → VR → Play in VR**, at the top of the page. If it is greyed, the line under it says what is missing: no Quest build imported yet, no OpenXR runtime found, or WiVRn's server not running. The launcher itself only has the Roblox button. Why: [ADR-053](adr/ADR-053-vr-is-a-mode-of-the-android-runtime.md).
+**Settings → VR → Play in VR**, at the top of the page. If it is greyed, the line under it says what is missing: no Quest build imported yet, no OpenXR runtime found, or WiVRn's server not running. The launcher has no VR button of its own: its Play starts a VR session only with the runtime chosen as above. Why: [ADR-053](adr/ADR-053-vr-is-a-mode-of-the-android-runtime.md).
 
 <!-- /steps -->
 
 A profile is shared between the normal game and VR: you sign in once, and the same profile lock stops both running at once. Each keeps its own game settings and caches, because the two Roblox versions store different things there.
+
+## Typing
+
+Select a text box with a controller, and a keyboard appears in front of you, below eye level. Point either controller at a key and pull the trigger. It has letters, digits and, under **#+=**, symbols. **Shift** is for one letter, **Enter** sends a chat message or search, and **Close** puts the keyboard away until you select a box again. The strip along the top shows what the box holds; a password shows as dots.
+
+The keyboard is US QWERTY only and has not been tried on a headset or in Roblox. `CORDIAL_NO_XR_KEYBOARD=1` turns it off. Why it is Cordial's own: [ADR-092](adr/ADR-092-the-vr-keyboard-is-a-layer-cordial-draws.md).
 
 ## When Roblox updates
 
 Roblox stops accepting old versions after an update, and the Quest build goes stale with every one.
 
 1. Update Roblox on your Quest from the Meta Horizon Store.
-2. Open **Settings → VR → Get It from Your Quest** again. Once your computer is allowed, it goes straight to the Roblox step and copying is one click.
+2. Open **Settings → VR → Get it from your Quest** again. Once your computer is allowed, it goes straight to the Roblox step and copying is one click.
 
 If the headset still has the version Cordial already has, the page says so and asks you to update it on the headset first. The old build stays until the new one is in, so a failed copy loses nothing.
 
@@ -104,7 +114,7 @@ Cordial cannot tell you in advance that your build is too old, and no "too old" 
 
 VR in the Flatpak is meant for **WiVRn installed as a Flatpak** and needs nothing from you. Cordial's Flatpak can read WiVRn's install and reach its server, and brings its own OpenXR loader. Checked so far: it finds WiVRn, sees its server running and loads its runtime library. Nobody here has run a whole session from the Flatpak, but one user reports ([#111](https://github.com/luohoa97/cordial/issues/111)) playing Roblox in VR from it on Gentoo with a Pico 4 over WiVRn and an NVIDIA GTX 1650 on Cordial 0.27.0, with no stutter or audio trouble they noticed. They did not measure the frame rate.
 
-**Getting Roblox off your Quest.** The Flatpak has no `adb`. With the headset connected and allowed, run these in a terminal, then choose **I Have the APK File** with the file it copied:
+**Getting Roblox off your Quest.** The Flatpak has no `adb`. With the headset connected and allowed, run these in a terminal, then choose **I have the APK file** with the file it copied:
 
 ```bash
 adb shell pm path com.roblox.client
@@ -128,11 +138,12 @@ flatpak override --user io.github.luohoa97.Cordial \
 ## What is broken or untested
 
 - **Sound** goes to the same audio output as the normal game. It has been checked with Cordial's own counters, and one user reports it sounding fine in a game ([#111](https://github.com/luohoa97/cordial/issues/111)). The microphone in VR has not been tried.
-- **Typing** into a text box reaches it, checked through Cordial's own control socket. Typing on a real keyboard while in VR has not been checked.
-- **Controller vibration** can buzz on and on with WiVRn 26.9. That is a bug in WiVRn's headset app, fixed in WiVRn's pull request #1131, which no release carries yet.
+- **Typing** with the [on-screen keyboard](#typing) has not been tried on a headset or in Roblox. It has been checked against Monado's simulated headset with a stand-in for the game. Typing on a real keyboard while in VR has not been checked.
+- **Controller vibration** can buzz on and on with WiVRn 26.9. That is a bug in WiVRn's headset app, fixed in WiVRn 26.11 (pull request #1131). Update WiVRn on the computer and its app on the headset.
 - **Leaving a game** from the Roblox menu brings the menu back on Monado. The in-game Leave button has been exercised only partly.
 - **Joining a second game** after leaving one crashes when the runtime is Monado with its default in-process compositor, inside the graphics driver. It has not been tried on WiVRn, whose compositor runs in its own process.
-- **Frame rate in game** is below the headset's refresh rate: 44 to 65 frames a second on Monado's simulated headset. On a Quest 3 over WiVRn, in a game made for VR, it looked mostly above 60 with occasional slight stutters; that was watched, not measured.
+- **Headsets whose lenses are angled apart**, such as the Valve Index, have not been tried. If you see a double image, start Cordial with `CORDIAL_XR_PARALLEL_VIEWS=0` and [report](#reporting-a-problem) whether it changes.
+- **Frame rate in game** is below the headset's refresh rate: 44 to 65 frames a second on Monado's simulated headset. On a Steam Frame set to 90 Hz, with a Ryzen 5 7600 and an RX 9070 XT, one game averaged 59 and 75 in two runs. On a Quest 3 over WiVRn, in a game made for VR, it looked mostly above 60 with occasional slight stutters; that was watched, not measured.
 - **No warning when your Quest build is too old.** See [When Roblox updates](#when-roblox-updates).
 - A session that stopped with MangoHud's overlay loaded into Monado was seen once. If VR crashes with `MANGOHUD=1` set, try without it.
 

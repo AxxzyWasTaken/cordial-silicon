@@ -1,0 +1,181 @@
+# Security scanning. Three jobs, because no one tool answers all three questions:
+#
+#   codeql        is our own code, or a workflow, written unsafely?
+#   dependencies  does a lockfile name a package with a known hole, or one
+#                 published as malware?
+#   malware       does any file in the tree or a submodule match a known virus?
+#
+# Findings go to the repository's Security tab. An old finding does not turn a
+# pull request red: GitHub's own code scanning check fails on what the pull
+# request adds. Known malware always fails.
+#
+# **None of this proves the code is safe.** Malware that nobody has reported yet
+# passes all three, and so does a malicious change that reads as ordinary code.
+name: security
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md', 'docs/**']
+  pull_request:
+    paths-ignore: ['**/*.md', 'docs/**']
+  # New advisories arrive for code that has not changed.
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+# A newer push replaces the run before it, on main too: the newest commit holds
+# everything the older one did. Nothing here is published. Why: ADR-069.
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # A pull request scans the languages it changes, and main all five. `files` is
+  # what a language's scan reads, a submodule bump among the C and C++. For the
+  # others main's last result is handed in again: with one language missing,
+  # GitHub's check says it "cannot determine the alerts introduced by this pull
+  # request" and no longer fails on a new one. Asked in each job and not in one
+  # before them, which every scan would first queue behind.
+  codeql:
+    name: codeql (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust, c-cpp, javascript-typescript, python, actions]
+        include:
+          - language: rust
+            files: '\.rs$|(^|/)Cargo\.(toml|lock)$'
+          - language: c-cpp
+            files: '\.(c|cc|cpp|cxx|h|hh|hpp|hxx|inc|inl|S)$|(^|/)CMakeLists\.txt$|^(cmake|third_party)/'
+          - language: javascript-typescript
+            files: '\.([cm]?[jt]sx?|html)$|(^|/)(package|package-lock|tsconfig|deno)\.jsonc?$'
+          - language: python
+            files: '\.py$'
+          - language: actions
+            files: '^\.github/workflows/|(^|/)action\.ya?ml$'
+    steps:
+      - name: Does this pull request change any?
+        id: changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          LANGUAGE: ${{ matrix.language }}
+          FILES: ${{ matrix.files }}
+        run: |
+          set -euo pipefail
+          scan=true
+          if [ -n "$PR" ]; then
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)')
+            if ! grep -E "$FILES|^\.github/workflows/security\.yml$" <<<"$files"; then
+              analyses=repos/$GITHUB_REPOSITORY/code-scanning/analyses
+              id=$(gh api "$analyses?ref=refs/heads/main&tool_name=CodeQL&per_page=100" \
+                --jq "map(select(.category == \"/language:$LANGUAGE\" and .error == \"\"))[0].id // empty") || id=
+              if [ -n "$id" ] && gh api -H 'Accept: application/sarif+json' "$analyses/$id" >main.sarif; then
+                scan=false
+              fi
+            fi
+          fi
+          echo "scan: $scan"
+          echo "scan=$scan" >> "$GITHUB_OUTPUT"
+      - name: Hand in main's result
+        if: steps.changed.outputs.scan != 'true'
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: main.sarif
+          category: /language:${{ matrix.language }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.changed.outputs.scan == 'true'
+        with:
+          persist-credentials: false
+          # `native/` includes the submodules' headers.
+          submodules: recursive
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        if: steps.changed.outputs.scan == 'true'
+        with:
+          languages: ${{ matrix.language }}
+          # Reads the source without compiling it, so no GTK and no Clang here.
+          build-mode: none
+          # The default set found one of three bugs planted in native/, this one
+          # all three.
+          queries: security-extended
+          # Other projects' code: a hole there is theirs to fix.
+          config: |
+            paths-ignore:
+              - third_party
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        if: steps.changed.outputs.scan == 'true'
+        with:
+          category: /language:${{ matrix.language }}
+
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: google/osv-scanner-action/osv-scanner-action@b063649de1d90608953d3544d68935524358a428 # v2.8.1
+        # It exits 1 for any finding, old ones included. A scan that broke
+        # writes no file, and the next step fails on that.
+        continue-on-error: true
+        with:
+          scan-args: |-
+            scan
+            source
+            --recursive
+            --format=sarif
+            --output-file=osv.sarif
+            ./
+      # Before the upload, and not left to it: OSV gives a malicious package no
+      # severity, so it reaches GitHub as a warning that blocks nothing.
+      # Measured with flatmap-stream 0.1.1, which is MAL-2025-20690.
+      - name: No package published as malware
+        run: |
+          found=$(jq -r '.runs[].results[] | select(.ruleId | startswith("MAL-")) | .message.text' osv.sarif)
+          if [ -n "$found" ]; then
+            echo "::error::A lockfile names a package reported as malware. Do not install it."
+            echo "$found"
+            exit 1
+          fi
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        if: ${{ !cancelled() }}
+        with:
+          sarif_file: osv.sarif
+          category: osv
+
+  malware:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      # A moving tag on purpose: the image carries the signatures, up to a couple
+      # of weeks old. freshclam brings them up to date, and its mirror may refuse
+      # a shared runner's address, so a refusal falls back to the image's own.
+      # Four scans at once, because clamscan uses one core. Git's own folder is
+      # left out: its packs are compressed, and what they hold is in the tree.
+      # clamscan exits 1 on a match and 2 if it could not scan, xargs 123 on either.
+      - run: |
+          docker run --rm --entrypoint sh -v "$PWD:/scan:ro" clamav/clamav:stable -ec '
+            freshclam --stdout || echo "::warning::Scanning with the signatures the image came with."
+            find /scan -name .git -prune -o -type f -print >/tmp/files
+            test -s /tmp/files
+            awk "{ print > \"/tmp/list\" NR % 4 }" /tmp/files
+            printf "%s\n" /tmp/list? | xargs -P 4 -I LIST clamscan --infected --file-list=LIST'

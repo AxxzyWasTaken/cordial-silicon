@@ -2,14 +2,8 @@
 //! listening: `cargo run -p cordial-protocol --features conformance --example
 //! check_runtime -- <session_dir> [--stop] [--id <runtime id>]`.
 //!
-//! `<session_dir>` is the directory holding the runtime's `ctl.sock`. The cases
-//! connect more than once (a reattach, a second controller that supersedes the
-//! first), so whatever launcher was attached to that runtime is replaced and
-//! told so; point this at a runtime nothing else is controlling. `--stop` also
-//! sends `lifecycle.stop`, which ends the runtime, so it runs last.
-//!
-//! Exit status 0 when no case failed. A skipped case is not a failure and is
-//! printed as one.
+//! The cases replace whatever launcher is attached, so point it at a runtime nothing
+//! else controls. `--stop` sends `lifecycle.stop` last. A skipped case is not a failure.
 
 use cordial_protocol::conformance::{run_against_runtime, Link, RuntimeOpts};
 use std::process::ExitCode;
@@ -25,7 +19,13 @@ fn main() -> ExitCode {
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--stop" => opts.test_stop = true,
-            "--id" => opts.manifest_id = args.next(),
+            "--id" => {
+                opts.manifest_id = args.next();
+                if opts.manifest_id.is_none() {
+                    eprintln!("check_runtime: --id needs a runtime id");
+                    return ExitCode::from(2);
+                }
+            }
             other => {
                 eprintln!("check_runtime: unknown argument {other}");
                 return ExitCode::from(2);
@@ -34,9 +34,8 @@ fn main() -> ExitCode {
     }
     let dir = std::path::PathBuf::from(dir);
     // A real runtime answers in milliseconds; five seconds is "silent".
-    let mut connect = || -> std::io::Result<Link> {
-        Link::unix(cordial_protocol::socket::connect(&dir)?, Duration::from_secs(5))
-    };
+    let mut connect =
+        || -> std::io::Result<Link> { Link::unix(cordial_protocol::socket::connect(&dir)?, Duration::from_secs(5)) };
     let report = run_against_runtime(&mut connect, &opts);
     println!("{report}");
     if report.ok() {

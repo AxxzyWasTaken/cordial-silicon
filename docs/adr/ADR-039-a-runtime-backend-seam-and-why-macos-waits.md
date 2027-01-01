@@ -44,7 +44,7 @@ The *content* passed through it is. `spawn` always sends:
 `--lib-dir` names a directory of `lib/<abi>/*.so` objects extracted from an
 Android APK; `--host-libc` and `--game-activity` are meaningless outside the
 bionic-linker/AGDK world `cordial-run` implements (see
-`crates/cordial-runtime/src/bin/load.rs`'s own `USAGE`, which documents both
+`crates/cordial-runtime/src/bin/cordial-run/`'s own `USAGE`, which documents both
 in exactly those terms). The environment variables layered on top —
 `CORDIAL_GRAPHICS` (Vulkan/GLES loader selection for `libroblox.so`'s own
 `dlopen`), `CORDIAL_DEVICE_PROFILE`/`CORDIAL_PERFORMANCE`, `CORDIAL_GAMEPAD`,
@@ -91,7 +91,7 @@ In `cordial-shell`:
 | `src/install.rs` | `Build { apk: PathBuf, lib_dir: PathBuf }`; `sober_apk()` names Sober's `.../packages/<ABI>/com.roblox.client/base.apk`; resolution order handles split APKs where `libroblox.so` lives in `split_config.x86_64.apk` rather than `base.apk` |
 | `src/launch.rs` | The CLI contract quoted above; env vars keyed to `android::*` readers in `cordial-runtime` |
 | `src/roblox_versions.rs` | The Version page, built on `cordial_update::store`'s Android-build-keyed entries |
-| `src/settings.rs` | The Renderer row (`CORDIAL_GRAPHICS`, "what decides the backend is whether Cordial offers a Vulkan loader at all, since `libroblox.so` links none and `dlopen`s it") and the MangoHUD row (a Vulkan implicit layer) |
+| `src/settings/graphics.rs` | The Renderer row (`CORDIAL_GRAPHICS`, "what decides the backend is whether Cordial offers a Vulkan loader at all, since `libroblox.so` links none and `dlopen`s it") and the MangoHUD row (a Vulkan implicit layer) |
 | `src/updater.rs`, `src/download_progress.rs` | Driven by `cordial-update`'s APK-shaped provider |
 
 In `cordial-update`:
@@ -102,7 +102,7 @@ In `cordial-update`:
 | `src/apk_signature.rs` | Verifies an Android APK's v2/v3 signing block against Roblox's pinned certificates (ADR-025) — meaningless for a codesigned macOS bundle |
 | `src/store.rs` | ADR-033/037's keyed store: `~/.cache/cordial/builds/<version>/` holds one `libroblox.so` plus the archives it came from, addressed by a digits-and-dots version string scanned out of the engine and, since ADR-037, a SHA-256 of that same file |
 
-In `cordial-runtime`: essentially the whole crate. `src/bin/load.rs`'s own
+In `cordial-runtime`: essentially the whole crate. `src/bin/cordial-run/`'s own
 module doc says what it is — "Loads and (eventually) runs Roblox's Android
 x86-64 build on Linux" — and `native/` is not incidentally Android-shaped,
 it *is* the Android framework layer: `android_classes.cpp`,
@@ -112,7 +112,7 @@ backends they route to — ALSA, PulseAudio, PipeWire, OSS), `accessibility.cpp`
 answering an Android accessibility-service surface that ADR-019 records as
 unused by the engine but still implemented. `android/mod.rs` documents "the
 Android NDK APIs in `libandroid.so`" across `AAsset*`, `ANativeWindow_*`,
-`ALooper_*`, `AConfiguration_*`. `cordial-linker-sys`'s own
+`ALooper_*`, `AConfiguration_*`. `cordial-native`'s own
 `Cargo.toml` description is "Rust bindings to the AOSP bionic linker, built
 for the host" — an ELF loader, not a generic one.
 
@@ -195,7 +195,7 @@ order of how confident this analysis is:
    independent of whatever the backend's own engine-loading problem turns
    out to be.
 4. **Settings rows gated on backend capability, using the pattern already in
-   `settings.rs`.** `set_sensitive(false)` is already how this file disables
+   `settings/`.** `set_sensitive(false)` is already how that module disables
    a control that does not apply — the MangoHUD row, the clear-storage
    button, several plugin rows. A `Backend::supports(Capability)` table
    consulted when building each row is a small, idiomatically consistent
@@ -218,7 +218,7 @@ was downloaded or examined, per AGENTS.md's "no Roblox code, ever" and this
 task's own instruction not to fetch one. Everything in this section that is
 not measured against Cordial's own code is marked **INFERRED**.
 
-**Mach-O, not ELF — `cordial-linker-sys` does not carry over.** Cordial's
+**Mach-O, not ELF — `cordial-native` does not carry over.** Cordial's
 existing loader is a ported AOSP bionic linker: it mmaps and relocates an
 ELF shared object, understanding `PT_LOAD` segments, `.rela.plt` and ELF
 symbol versioning (see ADR-001's amendment on segment protection for how
@@ -227,7 +227,7 @@ different load commands, a different segment/section model, different
 relocation types, and dynamic linking normally performed by `dyld`, which
 Cordial has never had to reimplement because Android already ships glibc-
 adjacent ELF loading that a ported bionic linker resembles. **INFERRED:**
-none of `cordial-linker-sys`'s code is reusable for Mach-O; a macOS backend
+none of `cordial-native`'s code is reusable for Mach-O; a macOS backend
 needs its own loader from nothing.
 
 **No JNI-shaped framework layer to reuse.** `libjnivm` stands in for
@@ -264,7 +264,7 @@ in general public knowledge at the time of writing. This is the opposite of
 Cordial's own Android graphics story, where the trick was narrower and
 already existed on the *engine's* side: `libroblox.so` tries `dlopen`ing
 Vulkan and falls back to its own GLES2 path on failure, so Cordial only had
-to control which loader was visible (`settings.rs`'s Renderer row). Nothing
+to control which loader was visible (`settings/graphics.rs`'s Renderer row). Nothing
 in general knowledge suggests Roblox's macOS client carries an equivalent
 built-in fallback away from Metal that a Linux host could serve natively.
 If it does not, a macOS backend's graphics path is not "control which
@@ -393,7 +393,7 @@ backend somebody could be running. Both would mislead a reader into
 believing macOS support is real or imminent, which is precisely the failure
 AGENTS.md's documentation section spends most of its length warning against.
 
-`set_sensitive(false)` is already an established idiom in `settings.rs` (the
+`set_sensitive(false)` is already an established idiom in `settings/` (the
 MangoHUD row, the clear-storage button, several plugin rows), so *building*
 a disabled-when-unsupported row is not the hard part once there is a second
 backend to gate on — it is idiomatically free. The reason to wait is not

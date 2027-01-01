@@ -1,27 +1,21 @@
-//! Signal types, which bionic and glibc disagree about more violently than
-//! anything else in this shim.
+//! Signal types, where bionic and glibc disagree badly.
 //!
 //! | type              | bionic (LP64) | glibc | |
 //! |-------------------|--------------:|------:|-|
 //! | `sigset_t`        |    **8** bytes | **128** bytes | a plain `unsigned long` bitmask vs an opaque array |
 //! | `struct sigaction`|   **32** bytes | **152** bytes | and the fields are in a different *order* |
 //!
-//! Roblox imports `sigemptyset`, `sigfillset`, `sigaddset`, `sigaction`,
-//! `sigprocmask` and `pthread_sigmask`. Passed straight through, every one of
-//! them writes 120 bytes past the end of the caller's object — usually a stack
-//! local, since masks almost always are. `sigaction` is worse than an overrun:
-//! the field order differs, so glibc reads the handler out of what bionic put
-//! the flags in.
+//! Passed straight through, the engine's signal calls write 120 bytes past the
+//! caller's object, usually a stack local, and `sigaction` reads the handler out
+//! of bionic's flags.
 //!
-//! Nothing about this failure is localised. It corrupts whatever happened to be
-//! adjacent, and the damage surfaces later somewhere unrelated — which is the
-//! shape of every bug this shim has had to chase.
-//!
-//! bionic's mask is the kernel's: bit `n-1` means signal `n`. glibc's is opaque,
-//! so conversion goes through its own `sigaddset`/`sigismember` rather than
-//! assuming a layout.
+//! bionic's mask is the kernel's (bit `n-1` is signal `n`). glibc's is opaque, so
+//! convert through `sigaddset`/`sigismember`.
 
 use std::ffi::{c_int, c_void};
+use std::sync::{Mutex, PoisonError};
+
+use libc::SIGILL;
 
 /// bionic's `sigset_t` on LP64.
 type BionicSigset = u64;
@@ -44,7 +38,7 @@ struct BionicSigaction {
     sa_restorer: *mut c_void,
 }
 
-extern "C" {
+unsafe extern "C" {
     // glibc's, operating on its own 128-byte sets.
     fn sigemptyset(set: *mut c_void) -> c_int;
     fn sigaddset(set: *mut c_void, sig: c_int) -> c_int;
@@ -59,6 +53,9 @@ fn to_glibc(mask: BionicSigset, out: &mut [u8; GLIBC_SIGSET_BYTES]) {
     let p = out.as_mut_ptr() as *mut c_void;
     // SAFETY: `out` is at least as large as glibc's sigset_t.
     unsafe { sigemptyset(p) };
+    // Never block the signal `old_cpu` emulates instructions from: the kernel
+    // kills a thread that faults with it blocked.
+    let mask = if crate::old_cpu::emulating() { mask & !(1 << (SIGILL - 1)) } else { mask };
     for sig in 1..=MAX_SIGNAL {
         if mask & (1u64 << (sig - 1)) != 0 {
             // SAFETY: `p` is an initialised glibc set; `sig` is in range.
@@ -82,9 +79,14 @@ fn from_glibc(set: &[u8; GLIBC_SIGSET_BYTES]) -> BionicSigset {
 
 // ---------------------------------------------------------------- set builders
 
+fn invalid() -> c_int {
+    super::set_errno(libc::EINVAL);
+    -1
+}
+
 extern "C" fn b_sigemptyset(set: *mut BionicSigset) -> c_int {
     if set.is_null() {
-        return -1;
+        return invalid();
     }
     // SAFETY: bionic's contract is a pointer to its own 8-byte sigset_t. Writing
     // 8 bytes rather than glibc's 128 is the entire point of this wrapper.
@@ -94,7 +96,7 @@ extern "C" fn b_sigemptyset(set: *mut BionicSigset) -> c_int {
 
 extern "C" fn b_sigfillset(set: *mut BionicSigset) -> c_int {
     if set.is_null() {
-        return -1;
+        return invalid();
     }
     // SAFETY: as above.
     unsafe { *set = !0 };
@@ -102,8 +104,8 @@ extern "C" fn b_sigfillset(set: *mut BionicSigset) -> c_int {
 }
 
 extern "C" fn b_sigaddset(set: *mut BionicSigset, sig: c_int) -> c_int {
-    if set.is_null() || sig < 1 || sig > MAX_SIGNAL {
-        return -1;
+    if set.is_null() || !(1..=MAX_SIGNAL).contains(&sig) {
+        return invalid();
     }
     // SAFETY: as above.
     unsafe { *set |= 1u64 << (sig - 1) };
@@ -111,8 +113,8 @@ extern "C" fn b_sigaddset(set: *mut BionicSigset, sig: c_int) -> c_int {
 }
 
 extern "C" fn b_sigdelset(set: *mut BionicSigset, sig: c_int) -> c_int {
-    if set.is_null() || sig < 1 || sig > MAX_SIGNAL {
-        return -1;
+    if set.is_null() || !(1..=MAX_SIGNAL).contains(&sig) {
+        return invalid();
     }
     // SAFETY: as above.
     unsafe { *set &= !(1u64 << (sig - 1)) };
@@ -120,8 +122,8 @@ extern "C" fn b_sigdelset(set: *mut BionicSigset, sig: c_int) -> c_int {
 }
 
 extern "C" fn b_sigismember(set: *const BionicSigset, sig: c_int) -> c_int {
-    if set.is_null() || sig < 1 || sig > MAX_SIGNAL {
-        return -1;
+    if set.is_null() || !(1..=MAX_SIGNAL).contains(&sig) {
+        return invalid();
     }
     // SAFETY: as above.
     let mask = unsafe { *set };
@@ -146,11 +148,7 @@ fn mask_call(
         to_glibc(unsafe { *set }, &mut new_buf);
         new_buf.as_ptr() as *const c_void
     };
-    let old_ptr = if old.is_null() {
-        std::ptr::null_mut()
-    } else {
-        old_buf.as_mut_ptr() as *mut c_void
-    };
+    let old_ptr = if old.is_null() { std::ptr::null_mut() } else { old_buf.as_mut_ptr() as *mut c_void };
 
     // SAFETY: both buffers are large enough for glibc's sigset_t.
     let rc = unsafe { f(how, new_ptr, old_ptr) };
@@ -162,40 +160,25 @@ fn mask_call(
     rc
 }
 
-extern "C" fn b_sigprocmask(
-    how: c_int,
-    set: *const BionicSigset,
-    old: *mut BionicSigset,
-) -> c_int {
+extern "C" fn b_sigprocmask(how: c_int, set: *const BionicSigset, old: *mut BionicSigset) -> c_int {
     mask_call(how, set, old, sigprocmask)
 }
 
-extern "C" fn b_pthread_sigmask(
-    how: c_int,
-    set: *const BionicSigset,
-    old: *mut BionicSigset,
-) -> c_int {
+extern "C" fn b_pthread_sigmask(how: c_int, set: *const BionicSigset, old: *mut BionicSigset) -> c_int {
     mask_call(how, set, old, pthread_sigmask)
 }
 
 // ------------------------------------------------------------------ sigaction
 
-/// glibc's `struct sigaction`, by offset rather than by name.
-///
-/// Written through raw offsets on purpose: the layout is
-/// `{ handler; sigset_t mask; int flags; restorer }`, which is *not* bionic's
-/// order, and naming the fields in Rust would only invite someone to reorder
-/// them to match the bionic struct above.
+/// glibc's `struct sigaction`, by offset: `{ handler, mask, flags, restorer }` is
+/// *not* bionic's order, and named fields would invite someone to "fix" it.
 const GLIBC_SA_HANDLER: usize = 0;
 const GLIBC_SA_MASK: usize = 8;
 const GLIBC_SA_FLAGS: usize = 136;
 const GLIBC_SA_RESTORER: usize = 144;
 
-/// bionic's `struct sigaction` as glibc's, laid out at glibc's offsets.
-///
-/// No pointer in sight: the layout is plain bytes at named offsets, so the
-/// translation is ordinary Rust that a test can drive and compare against the
-/// real `libc::sigaction`.
+/// bionic's `struct sigaction` as glibc's, as plain bytes so a test can compare
+/// it with the real `libc::sigaction`.
 fn sigaction_to_glibc(a: &BionicSigaction) -> [u8; GLIBC_SIGACTION_BYTES] {
     let mut buf = [0u8; GLIBC_SIGACTION_BYTES];
     let mut mask = [0u8; GLIBC_SIGSET_BYTES];
@@ -233,21 +216,63 @@ fn sigaction_translated(sig: c_int, act: Option<&BionicSigaction>, want_old: boo
     (rc, (want_old && rc == 0).then(|| sigaction_from_glibc(&old_buf)))
 }
 
-extern "C" fn b_sigaction(
-    sig: c_int,
-    act: *const BionicSigaction,
-    old: *mut BionicSigaction,
-) -> c_int {
+/// Who gets a `SIGILL` that `old_cpu` holds and does not emulate, in glibc's
+/// layout: the crash report, until the engine asks for something else.
+static ENGINE_SIGILL: Mutex<[u8; GLIBC_SIGACTION_BYTES]> = Mutex::new([0; GLIBC_SIGACTION_BYTES]);
+
+/// What `SIGILL` did before `old_cpu` took it.
+pub fn hold_sigill(previous: &libc::sigaction) {
+    let mut held = ENGINE_SIGILL.lock().unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: `libc::sigaction` is glibc's layout, and the buffer exceeds it.
+    unsafe { std::ptr::write_unaligned(held.as_mut_ptr() as *mut libc::sigaction, *previous) };
+}
+
+/// Give `SIGILL` to whatever the engine last installed for it. Called from the
+/// signal handler, for an instruction `old_cpu` does not emulate.
+pub fn hand_back_sigill() {
+    let wanted = ENGINE_SIGILL.lock().unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: the buffer exceeds glibc's struct sigaction.
+    unsafe { sigaction(SIGILL, wanted.as_ptr() as *const c_void, std::ptr::null_mut()) };
+}
+
+extern "C" fn b_sigaction(sig: c_int, act: *const BionicSigaction, old: *mut BionicSigaction) -> c_int {
     // SAFETY: bionic's contract is null or a pointer to its 32-byte struct
     // sigaction, valid for the call.
     let act = unsafe { act.as_ref() };
-    let (rc, previous) = sigaction_translated(sig, act, !old.is_null());
+    let (rc, previous) = if sig == SIGILL && crate::old_cpu::emulating() {
+        let mut held = ENGINE_SIGILL.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = sigaction_from_glibc(&held);
+        if let Some(act) = act {
+            *held = sigaction_to_glibc(act);
+        }
+        (0, (!old.is_null()).then_some(previous))
+    } else {
+        sigaction_translated(sig, act, !old.is_null())
+    };
     if let Some(previous) = previous {
         // SAFETY: `old` is non-null (that is what `want_old` was) and is
         // bionic's 32-byte struct, which is where the previous action goes.
         unsafe { old.write(previous) };
     }
     rc
+}
+
+/// `signal(3)`, only so that it cannot take `SIGILL` around [`b_sigaction`].
+extern "C" fn b_signal(sig: c_int, handler: *mut c_void) -> *mut c_void {
+    if sig != SIGILL || !crate::old_cpu::emulating() {
+        // SAFETY: the same arguments, for a function both libcs agree on.
+        return unsafe { libc::signal(sig, handler as usize) as *mut c_void };
+    }
+    let act = BionicSigaction {
+        sa_flags: libc::SA_RESTART,
+        _pad: 0,
+        sa_handler: handler,
+        sa_mask: 0,
+        sa_restorer: std::ptr::null_mut(),
+    };
+    let mut old = BionicSigaction { sa_handler: std::ptr::null_mut(), ..act };
+    b_sigaction(sig, &act, &mut old);
+    old.sa_handler
 }
 
 pub fn overrides() -> Vec<(&'static str, *mut c_void)> {
@@ -265,6 +290,7 @@ pub fn overrides() -> Vec<(&'static str, *mut c_void)> {
         f!("sigprocmask", b_sigprocmask),
         f!("pthread_sigmask", b_pthread_sigmask),
         f!("sigaction", b_sigaction),
+        f!("signal", b_signal),
     ]
 }
 
@@ -301,6 +327,9 @@ mod tests {
         assert_eq!(b_sigaddset(&mut g.set, 9 /* SIGKILL */), 0);
         assert_eq!(b_sigismember(&g.set, 9), 1);
         assert_eq!(b_sigismember(&g.set, 10), 0);
+        crate::bionic::set_errno(0);
+        assert_eq!(b_sigaddset(&mut g.set, 0), -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINVAL));
         assert_eq!(g.guard, 0xDEAD_BEEF_DEAD_BEEF, "sigaddset wrote past the set");
     }
 
@@ -357,13 +386,16 @@ mod tests {
         assert_eq!(real.sa_restorer.map(|f| f as usize), Some(0x2000));
         // SAFETY: `real.sa_mask` is a glibc sigset this test just built.
         assert_eq!(unsafe { libc::sigismember(&real.sa_mask, 10) }, 1);
+        // SAFETY: as above.
         assert_eq!(unsafe { libc::sigismember(&real.sa_mask, 2) }, 0);
     }
 
     #[test]
     fn b_sigaction_reports_the_previous_action_and_installs_the_new_one() {
         extern "C" fn handler(_: c_int) {}
-        const SIG: c_int = 12; // SIGUSR2, which nothing else here installs.
+        // SIGUSR2, which nothing else here installs.
+        const SIG: c_int = 12;
+        // SAFETY: `libc::sigaction` is plain data, valid as zeros.
         let mut original: libc::sigaction = unsafe { std::mem::zeroed() };
         // SAFETY: querying the current action only.
         unsafe { libc::sigaction(SIG, std::ptr::null(), &mut original) };
@@ -378,15 +410,21 @@ mod tests {
         let mut old: BionicSigaction = BionicSigaction {
             sa_flags: -1,
             _pad: 0,
-            sa_handler: 1 as *mut c_void,
+            sa_handler: std::ptr::dangling_mut(),
             sa_mask: u64::MAX,
-            sa_restorer: 1 as *mut c_void,
+            sa_restorer: std::ptr::dangling_mut(),
         };
         assert_eq!(b_sigaction(SIG, &new, &mut old), 0);
         assert_eq!(old.sa_handler as usize, original.sa_sigaction, "the previous handler must come back");
 
         // And what was installed reads back as what was asked for.
-        let mut now = BionicSigaction { sa_flags: 0, _pad: 0, sa_handler: std::ptr::null_mut(), sa_mask: 0, sa_restorer: std::ptr::null_mut() };
+        let mut now = BionicSigaction {
+            sa_flags: 0,
+            _pad: 0,
+            sa_handler: std::ptr::null_mut(),
+            sa_mask: 0,
+            sa_restorer: std::ptr::null_mut(),
+        };
         assert_eq!(b_sigaction(SIG, std::ptr::null(), &mut now), 0);
         assert_eq!(now.sa_handler, new.sa_handler);
         assert_ne!(now.sa_flags & libc::SA_RESTART, 0);

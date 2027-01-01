@@ -1,11 +1,7 @@
-// Checks for foreign_alloc.cpp. Built with -UNDEBUG and run as a post-build
-// step, so a wrong refusal fails the build instead of shipping.
-//
-// What these establish is the *contract* of the two shims -- the return value,
-// the errno and the out-parameter each function is documented to give -- and
-// that the refusal leaves no glibc block behind. They do not establish that the
-// engine calls either function in the allocating form; that is the gdb
-// observation recorded in foreign_alloc.cpp, and it found no such call.
+// Checks for foreign_alloc.cpp, built with -UNDEBUG and run post-build. They
+// check the *contract* (return, errno, out-parameter) and that no glibc block is
+// left, not that the engine calls either function in the allocating form; none
+// has been seen.
 
 #include <cassert>
 #include <cerrno>
@@ -18,6 +14,9 @@
 #include <unistd.h>
 
 extern "C" {
+// The refusals are asserted on, not their log lines.
+void cordial_log(int, const char*, const char*) {}
+bool cordial_log_enabled(int, const char*) { return false; }
 int cordial_vasprintf(char** strp, const char* fmt, va_list ap);
 char* cordial_getcwd(char* buf, size_t size);
 struct CordialAllocSymbol {
@@ -47,7 +46,7 @@ static size_t in_use() {
 }
 
 int main() {
-    // vasprintf: -1, ENOMEM, *strp cleared -- never a glibc block.
+    // vasprintf: -1, ENOMEM, *strp cleared, never a glibc block.
     {
         char* s = reinterpret_cast<char*>(0xdead);
         errno = 0;

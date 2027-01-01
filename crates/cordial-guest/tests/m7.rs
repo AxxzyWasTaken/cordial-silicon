@@ -3,7 +3,9 @@
 //! Each case is checked against what bionic's `pthread_key.cpp` returns for
 //! it, entered the way the engine enters them: through the translator.
 #![cfg(all(feature = "dynarmic", target_arch = "x86_64"))]
+#![allow(unsafe_code)] // libc's own functions are declared below, to compare with.
 
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -36,7 +38,9 @@ fn m7_keys_match_bionic() {
         assert_eq!(get(&rt2, g, k), 0);
         assert_eq!(set(&rt2, s, k, 7), 0);
         assert_eq!(get(&rt2, g, k), 7);
-    }).join().unwrap();
+    })
+    .join()
+    .unwrap();
     assert_eq!(get(&rt, g, k), 0x1234);
 
     // Delete, then a new key in the same slot: the old value must not
@@ -75,8 +79,7 @@ fn m7_key_destructors_run_at_thread_exit() {
     let (g, s) = rt.key_functions();
     let addr = &DTOR_SEEN as *const AtomicU64 as u64;
     // ldr x9, #16; str x0, [x9]; ret; nop; .quad addr
-    let code: Vec<u32> = vec![0x5800_0089, 0xf900_0120, 0xd65f_03c0, 0xd503_201f,
-                              addr as u32, (addr >> 32) as u32];
+    let code: Vec<u32> = vec![0x5800_0089, 0xf900_0120, 0xd65f_03c0, 0xd503_201f, addr as u32, (addr >> 32) as u32];
     let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
     let dtor = cordial_guest::Mapping::with_contents(&bytes, 0);
     let k = rt.key_create(dtor.addr()).unwrap() as u64;
@@ -87,7 +90,9 @@ fn m7_key_destructors_run_at_thread_exit() {
         assert_eq!(set(&rt2, s, k_null, 0), 0);
         key_clean_all(&rt2).unwrap();
         assert_eq!(get(&rt2, g, k), 0, "cleared before the destructor ran");
-    }).join().unwrap();
+    })
+    .join()
+    .unwrap();
     assert_eq!(DTOR_SEEN.load(Ordering::SeqCst), 0xabc);
 }
 
@@ -104,15 +109,17 @@ fn m7_hints_complete_and_wfi_still_stops() {
     let hints = code(&[0xd503_20bf, 0xd503_205f, 0xd503_203f, 0xd503_209f, 0x9100_0400, 0xd65f_03c0]);
     assert_eq!(guest_call(&rt, hints.addr(), &[41], &[]).expect("hints returned").x0, 42);
     let wfi = code(&[0xd503_207f, 0xd65f_03c0]);
-    assert_eq!(guest_call(&rt, wfi.addr(), &[], &[]).unwrap_err(),
-               cordial_guest::Fault::Exception { pc: wfi.addr(), kind: cordial_guest::Exception::WaitForInterrupt });
+    assert_eq!(
+        guest_call(&rt, wfi.addr(), &[], &[]).unwrap_err(),
+        cordial_guest::Fault::Exception { pc: wfi.addr(), kind: cordial_guest::Exception::WaitForInterrupt }
+    );
 }
 
-extern "C" {
-    fn memcpy(d: *mut u8, s: *const u8, n: usize) -> *mut u8;
-    fn memmove(d: *mut u8, s: *const u8, n: usize) -> *mut u8;
-    fn memset(d: *mut u8, c: i32, n: usize) -> *mut u8;
-    fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
+unsafe extern "C" {
+    fn memcpy(d: *mut c_void, s: *const c_void, n: usize) -> *mut c_void;
+    fn memmove(d: *mut c_void, s: *const c_void, n: usize) -> *mut c_void;
+    fn memset(d: *mut c_void, c: i32, n: usize) -> *mut c_void;
+    fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32;
 }
 
 /// `memcpy`, `memmove`, `memset` and `memcmp` as guest code (`string.rs`),
@@ -124,7 +131,7 @@ extern "C" {
 fn m7_string_functions_match_libc() {
     use cordial_guest::{Ret, Ty};
     let rt = Runtime::new(Options::default());
-    let host = |name, f: *const std::ffi::c_void, args: &'static [Ty], ret| {
+    let host = |name, f: *const c_void, args: &'static [Ty], ret| {
         let stub = rt.register_host(name, f, args, ret);
         rt.string_function(name, stub).unwrap()
     };
@@ -150,7 +157,7 @@ fn m7_string_functions_match_libc() {
             let s = src.as_ptr() as u64 + off as u64;
             assert_eq!(call(cpy, &[d, s, n as u64]), (d, svcs(n)), "memcpy n={n} off={off}");
             // SAFETY: both ranges are inside their buffers.
-            unsafe { memcpy(want.as_mut_ptr().add(32 + off % 8), src.as_ptr().add(off), n) };
+            unsafe { memcpy(want.as_mut_ptr().add(32 + off % 8).cast(), src.as_ptr().add(off).cast(), n) };
             assert_eq!(got, want, "memcpy n={n} off={off}");
 
             // memmove, overlapping in both directions by `off`.
@@ -161,7 +168,7 @@ fn m7_string_functions_match_libc() {
                 let base = got.as_mut_ptr() as u64;
                 assert_eq!(call(mov, &[base + da as u64, base + sa as u64, n as u64]).1, svcs(n));
                 // SAFETY: both ranges are inside the buffer.
-                unsafe { memmove(want.as_mut_ptr().add(da), want.as_ptr().add(sa), n) };
+                unsafe { memmove(want.as_mut_ptr().add(da).cast(), want.as_ptr().add(sa).cast(), n) };
                 assert_eq!(got, want, "memmove n={n} off={off} fwd={fwd}");
             }
 
@@ -171,7 +178,7 @@ fn m7_string_functions_match_libc() {
             let d = got.as_mut_ptr() as u64 + 16 + off as u64;
             assert_eq!(call(set, &[d, 0xdead_be00 | 0xa5, n as u64]), (d, svcs(n)), "memset n={n}");
             // SAFETY: inside the buffer.
-            unsafe { memset(want.as_mut_ptr().add(16 + off), 0xa5, n) };
+            unsafe { memset(want.as_mut_ptr().add(16 + off).cast(), 0xa5, n) };
             assert_eq!(got, want, "memset n={n} off={off}");
         }
 
@@ -188,9 +195,10 @@ fn m7_string_functions_match_libc() {
                     let mut a2 = a.clone();
                     a2[off + at] = x;
                     b[off + at] = y;
-                    let (r, _) = call(cmp, &[a2.as_ptr() as u64 + off as u64, b.as_ptr() as u64 + off as u64, n as u64]);
+                    let (r, _) =
+                        call(cmp, &[a2.as_ptr() as u64 + off as u64, b.as_ptr() as u64 + off as u64, n as u64]);
                     // SAFETY: both ranges are inside their buffers.
-                    let w = unsafe { memcmp(a2.as_ptr().add(off), b.as_ptr().add(off), n) };
+                    let w = unsafe { memcmp(a2.as_ptr().add(off).cast(), b.as_ptr().add(off).cast(), n) };
                     assert_eq!((r as i32).signum(), w.signum(), "memcmp n={n} at={at} {x:#x} vs {y:#x}");
                     b[off + at] = a[off + at];
                 }
@@ -206,7 +214,7 @@ fn m7_string_functions_match_libc() {
 #[allow(unsafe_code)]
 fn m7_clock_gettime_monotonic_from_the_counter() {
     use cordial_guest::{Ret, Ty};
-    extern "C" {
+    unsafe extern "C" {
         fn clock_gettime(clk: i32, ts: *mut [i64; 2]) -> i32;
     }
     let rt = Runtime::new(Options::default());
@@ -239,4 +247,63 @@ fn m7_clock_gettime_monotonic_from_the_counter() {
     let r = guest_call(&rt, f, &[0, &mut t as *mut _ as u64], &[]).expect("returned").x0;
     assert_eq!((r as i32, rt.svc_calls() - svcs), (0, 1));
     assert!(t[0] > 1_700_000_000, "CLOCK_REALTIME is the epoch clock: {t:?}");
+}
+
+#[repr(align(16))]
+struct Aligned([u8; 256]);
+
+/// `strlen` as guest code (`string.rs`), at every length from 0 to 160 and
+/// every alignment mod 16, against glibc's, through the translator and without
+/// an SVC. Then at the end of a page followed by an inaccessible one, where
+/// reading one byte too far is a fault.
+#[test]
+#[allow(unsafe_code)]
+fn m7_strlen_matches_libc() {
+    use cordial_guest::{Mapping, Ret, Ty};
+    use std::ffi::c_char;
+    unsafe extern "C" {
+        fn strlen(s: *const c_char) -> usize;
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+    }
+    let rt = Runtime::new(Options::default());
+    let stub = rt.register_host("strlen", strlen as *const c_void, &[Ty::Ptr], Ret::Int(Ty::U64));
+    let f = rt.string_function("strlen", stub).unwrap();
+    let check = |s: u64, n: usize| {
+        let got = guest_call(&rt, f, &[s], &[]).expect("returned").x0;
+        // SAFETY: the string the guest code was just given.
+        let want = unsafe { strlen(s as *const c_char) };
+        assert_eq!((got, want), (n as u64, n), "strlen at {s:#x}, n={n}");
+    };
+    // Never zero, and half of them 0x80 and above.
+    let pattern = |i: usize| ((i * 37 + 11) % 255 + 1) as u8;
+
+    for n in 0..=160usize {
+        for off in 0..16usize {
+            // NULs before the string, which the first aligned block reads.
+            let mut b = Aligned([0x55; 256]);
+            b.0[..16 + off].fill(0);
+            for i in 0..n {
+                b.0[16 + off + i] = pattern(i);
+            }
+            b.0[16 + off + n] = 0;
+            check(b.0[16 + off..].as_ptr() as u64, n);
+        }
+    }
+
+    // Two pages, the second inaccessible, and a string whose NUL is the last
+    // byte of the first.
+    let m = Mapping::new(0x2000);
+    // SAFETY: the mapping's own second page.
+    assert_eq!(unsafe { mprotect((m.addr() + 0x1000) as *mut c_void, 0x1000, 0) }, 0);
+    for n in 0..=160usize {
+        let s = m.addr() + 0x1000 - 1 - n as u64;
+        for i in 0..n {
+            // SAFETY: inside the first page.
+            unsafe { ((s + i as u64) as *mut u8).write(pattern(i)) };
+        }
+        // SAFETY: the first page's last byte.
+        unsafe { ((s + n as u64) as *mut u8).write(0) };
+        check(s, n);
+    }
+    assert_eq!(rt.svc_calls(), 0, "strlen took an SVC");
 }

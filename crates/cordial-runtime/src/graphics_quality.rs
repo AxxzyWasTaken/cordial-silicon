@@ -230,8 +230,8 @@ mod tests {
     #[test]
     fn the_shells_words_are_the_runtimes_words() {
         for choice in cordial_protocol::GraphicsQuality::ALL {
-            let q = Quality::parse(choice.as_env()).expect("every row parses");
-            assert_eq!(q.label(), choice.as_env());
+            let q = Quality::parse(choice.as_str()).expect("every row parses");
+            assert_eq!(q.label(), choice.as_str());
         }
     }
 
@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn a_live_choice_beats_the_environment_and_reports_whether_it_changed_anything() {
         let _g = crate::flags::tests::ENV.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var(QUALITY_ENV, "medium");
+        unsafe { std::env::set_var(QUALITY_ENV, "medium") };
         assert!(!set_live_quality(None), "clearing nothing changes nothing");
         assert_eq!(quality(), Quality::Medium);
         assert!(set_live_quality(Some(Quality::Max)), "medium to max is a change");
@@ -328,8 +328,8 @@ mod tests {
         assert!(set_live_quality(Some(Quality::High)));
         assert!(layer().values.is_empty(), "high beats the environment's medium and sets nothing");
         set_live_quality(None);
-        std::env::set_var(QUALITY_ENV, "ultra");
+        unsafe { std::env::set_var(QUALITY_ENV, "ultra") };
         assert_eq!(quality(), Quality::High, "an unknown word is the engine's own choice");
-        std::env::remove_var(QUALITY_ENV);
+        unsafe { std::env::remove_var(QUALITY_ENV) };
     }
 }

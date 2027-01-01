@@ -1,22 +1,11 @@
-//! Telling the user that a log-channel override is in a shape that silences it
-//! (issue #13).
+//! Warning that a log-channel override is in a shape that silences it (#13).
 //!
-//! A `FLog`/`DFLog` channel's value is either a bare number (`"6"`) or a
-//! severity name (`"Verbose"`, `"Warning,6"`), and a bare number given to a
-//! channel that wanted a severity name does not error: the channel goes quiet.
-//! `FLogNativeDM` printed 30 lines with `"Verbose"` and none with `"100"`. A
-//! quiet log reads as a quiet channel, so the override has to be questioned at
-//! launch, where the user can still see it.
-//!
-//! **Only a number given to a channel that needs a name is warned about**, and
-//! that is all the evidence supports. The survey in
-//! `docs/analysis/flog-channel-shapes.tsv` (engine 2.738.0.1397, signed out,
-//! two repeats that agreed) found no channel that logged under a number and not
-//! under `"Verbose"`, so a severity name given to a channel Roblox's settings
-//! give a number is not a warning. The channels it names are those Roblox's own
-//! settings give a severity (`settings_names_a_severity`) and the 66 the survey
-//! saw go silent under a number, `flog-number-silences.txt`. That is not every
-//! such channel: one the landing page never reached has no evidence either way.
+//! A `FLog`/`DFLog` value is a number or a severity name, and a number given to a
+//! channel that wants a name silently quiets it. **Only that direction is warned
+//! about**: the survey (`docs/analysis/flog-channel-shapes.tsv`) found no channel
+//! silenced by the reverse. The channels known to want a name are those Roblox's
+//! settings give a severity and those in `flog-number-silences.txt`; there may be
+//! others.
 
 use serde_json::{Map, Value};
 
@@ -61,11 +50,7 @@ pub fn warnings(base: &Map<String, Value>, overrides: &Map<String, Value>) -> Ve
         if !is_bare_number(&given) {
             continue;
         }
-        let settings_names_a_severity = base
-            .get(key)
-            .and_then(Value::as_str)
-            .map(is_severity)
-            .unwrap_or(false);
+        let settings_names_a_severity = base.get(key).and_then(Value::as_str).map(is_severity).unwrap_or(false);
         if settings_names_a_severity || measured_to_need_a_name(key) {
             out.push(format!(
                 "{key}={given:?} is a bare number, and a channel like this one logs nothing for a number; \
@@ -84,7 +69,7 @@ pub fn report(base_document: &str, overrides: &Map<String, Value>) {
     let Ok(doc) = serde_json::from_str::<Value>(base_document) else { return };
     let Some(base) = doc.get("applicationSettings").and_then(Value::as_object) else { return };
     for line in warnings(base, overrides) {
-        println!("  flags: {line}");
+        tracing::warn!(target: "flags", "{line}");
     }
 }
 
@@ -108,7 +93,10 @@ mod tests {
     #[test]
     fn a_severity_name_is_never_warned_about() {
         let base = map(json!({"FLogNetwork": "7", "FLogAudio": "Info"}));
-        let w = warnings(&base, &map(json!({"FLogNetwork": "Verbose", "FLogNativeDM": "Verbose", "FLogAudio": "Warning,6"})));
+        let w = warnings(
+            &base,
+            &map(json!({"FLogNetwork": "Verbose", "FLogNativeDM": "Verbose", "FLogAudio": "Warning,6"})),
+        );
         assert!(w.is_empty(), "{w:?}");
     }
 

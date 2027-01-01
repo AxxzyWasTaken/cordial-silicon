@@ -1,65 +1,35 @@
-//! One block of text that makes a bug report actionable.
+//! One block of text that makes a bug report actionable. The Roblox build and
+//! how Cordial was installed matter most, as the packages fail differently
+//! (ADR-032).
 //!
-//! **Every field here exists because a report arrived without it.** The Roblox
-//! build number is the first thing anyone needs and the hardest thing for a
-//! user to find -- it is not in the window title, not in Settings, and the only
-//! place it was written down was a dotfile in a cache directory. The
-//! distribution and the package format matter because Cordial ships in five and
-//! they fail differently: a `.deb` could not start on Ubuntu 24.04 at all
-//! until the GTK feature floor came down from 4.20 to 4.12, which the LTS's
-//! 4.14.5 clears (ADR-032), the AppImage's web view needs WebKitGTK on the
-//! host while the Flatpak carries its own, and one glibc symbol made the
-//! `.rpm` uninstallable on everything but rawhide. None of those is
-//! diagnosable from "it doesn't work on Linux".
+//! It gets pasted into a public issue, so no account name, token or profile
+//! name (profile names often name the account, ADR-007) and no path under
+//! `$HOME`. `uname -a` includes the hostname; it is kept for the kernel and
+//! architecture, and the user can delete it.
 //!
-//! ## What it deliberately does not carry
+//! No `Engine` line, since `Roblox` already is the engine's version and a
+//! second reading scans the 118 MB library. No `Audio` line, since only the
+//! client knows which backend answered.
 //!
-//! Somebody is about to paste this into a public issue, so the rule is that
-//! every line has to be one they would be content to publish. No account name,
-//! no session token, no profile name -- profile names are user-chosen and
-//! routinely name the account, which is the same reasoning ADR-007 applies to
-//! what `lifecycle.read` hands a plugin. No path under `$HOME`, because a home
-//! directory is usually a person's name.
-//!
-//! `uname -a` is the one judgement call: it includes the machine's hostname,
-//! which is not secret but is not nothing either. It is kept because the kernel
-//! version and architecture are load-bearing and because a user who objects can
-//! see the line and edit it -- which is the argument for a block of plain text
-//! over a button that uploads something.
-//!
-//! ## Two fields that were asked for and are deliberately absent
-//!
-//! **An `Engine` line, separate from `Roblox`.** There is no second number to
-//! report: the version on the `Roblox` line is the engine's own, and reading it
-//! again means `cordial_update::engine::scan` walking the whole 118 MB
-//! `libroblox.so` — it has no early exit, because it must reach EOF to notice a
-//! second differing candidate. A diagnostics command that takes several seconds
-//! is one people stop running.
-//!
-//! **An `Audio` line.** The shell does not know. The backend is probed by the
-//! client at startup — PipeWire, then PulseAudio, then ALSA, then OSS, first
-//! one that answers — and the only thing the shell holds is a sink name, which
-//! answers a different question. The client prints `Cordial-Audio host backend:
-//! <name>` on its own first lines, so a report about sound wants those lines,
-//! and the templates ask for them. Printing a guess here would be the shape
-//! this whole file is written against.
-//!
-//! ## Unknown is a value
-//!
-//! A field that cannot be established says `unknown`. It is not omitted, and it
-//! is never guessed: a report that quietly leaves out the package format looks
-//! complete and sends somebody looking in the wrong place, which is the same
-//! shape as the stub that returns success.
+//! A field that cannot be established says `unknown`; it is never omitted or
+//! guessed.
 
 use std::path::Path;
 
-/// How this copy of Cordial was installed.
-///
-/// Detected rather than compiled in, because the same binary is not built
-/// per-format for every path -- and a constant baked at build time would be
-/// wrong for anyone running `cargo run` against a checkout, which is most of
-/// the people who will read this code.
-fn install_method() -> String {
+/// Whether this runs from a build tree. `/target/` or `/target-` anywhere, since
+/// `CARGO_TARGET_DIR` and custom profiles move the tree.
+pub fn from_checkout() -> bool {
+    std::env::current_exe().is_ok_and(|exe| in_build_tree(&exe))
+}
+
+pub(crate) fn in_build_tree(exe: &Path) -> bool {
+    let shown = exe.display().to_string();
+    shown.contains("/target/") || shown.contains("/target-")
+}
+
+/// How this copy was installed, detected at run time because a constant baked
+/// in at build time would be wrong for a checkout.
+pub fn install_method() -> String {
     // Flatpak first, and by the file rather than by `FLATPAK_ID`: the variable
     // is set for anything the sandbox spawns, the file is the sandbox itself.
     if Path::new("/.flatpak-info").exists() {
@@ -76,15 +46,7 @@ fn install_method() -> String {
         return "unknown".into();
     };
     let shown = exe.display().to_string();
-    // A checkout, before any packaging is involved. Named rather than left as
-    // `unknown`, because "the maintainer's own build" and "we could not tell"
-    // are different answers and only one of them needs following up.
-    //
-    // `/target/` anywhere rather than the two profile paths: `CARGO_TARGET_DIR`
-    // moves the whole tree, a custom profile is neither debug nor release, and
-    // this repository routinely builds into `target-toolbox/` from a container.
-    // The narrow check missed all three and reported `unknown`.
-    if shown.contains("/target/") || shown.contains("/target-") {
+    if from_checkout() {
         return "cargo (built from a checkout)".into();
     }
     // The flake's package, or a nixpkgs one. No package manager below owns a
@@ -93,11 +55,8 @@ fn install_method() -> String {
         return "nix".into();
     }
 
-    // Ask whichever package manager is present who owns the running binary.
-    // A subprocess each, bounded by there being at most three and by the first
-    // success winning. `dpkg -S` wants the path, `rpm -qf` and `pacman -Qo`
-    // both take it too, and all three fail non-zero when nothing owns it --
-    // which is the answer for a binary copied into /usr/local by hand.
+    // Ask each package manager present who owns the binary; all exit non-zero
+    // when nothing does.
     for (tool, args, name) in [
         ("dpkg", vec!["-S", shown.as_str()], "deb"),
         ("rpm", vec!["-qf", shown.as_str()], "rpm"),
@@ -114,16 +73,9 @@ fn install_method() -> String {
             return name.into();
         }
     }
-    // **`unknown` on its own tells nobody anything**, which is what the first
-    // version of this printed and what it was reported as. When no package
-    // manager claims the binary there is still a useful fact left: roughly
-    // where it is. The top-level directory only -- never the path, which under
-    // `$HOME` is usually somebody's name, and this block is written to be
-    // pasted in public.
-    let root = std::path::Path::new(&shown)
-        .components()
-        .nth(1)
-        .map(|c| c.as_os_str().to_string_lossy().to_string());
+    // Say roughly where it is rather than a bare `unknown`. Top-level directory
+    // only: a path under `$HOME` is usually somebody's name.
+    let root = std::path::Path::new(&shown).components().nth(1).map(|c| c.as_os_str().to_string_lossy().to_string());
     match root.as_deref() {
         Some("usr") | Some("opt") => "unknown (installed under /usr or /opt, no package owns it)".into(),
         Some("home") | Some("var") | Some("root") => "unknown (a local copy, not from a package)".into(),
@@ -134,10 +86,14 @@ fn install_method() -> String {
 /// `PRETTY_NAME` out of `/etc/os-release`, which is the one field every
 /// distribution sets and the one a human recognises.
 fn distro() -> String {
+    distro_in(&["/etc/os-release", "/usr/lib/os-release"])
+}
+
+fn distro_in(paths: &[&str]) -> String {
     // `/etc/os-release` first and `/usr/lib/os-release` second, which is the
     // order the spec gives: the first is the local override and the second is
     // the vendor's, and an image-based system may have only the latter.
-    for path in ["/etc/os-release", "/usr/lib/os-release"] {
+    for path in paths {
         let Ok(text) = std::fs::read_to_string(path) else { continue };
         for line in text.lines() {
             if let Some(value) = line.strip_prefix("PRETTY_NAME=") {
@@ -148,9 +104,9 @@ fn distro() -> String {
     "unknown".into()
 }
 
-fn uname() -> String {
+fn uname(what: &str) -> String {
     std::process::Command::new("uname")
-        .arg("-a")
+        .arg(what)
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -167,55 +123,40 @@ fn session() -> String {
     }
 }
 
-/// The Roblox build, and how Cordial came to know it.
-///
-/// **This used to say "unknown" for any APK Cordial did not fetch, and the
-/// reason it gave was wrong.** It claimed there was nothing to read without
-/// parsing Android's binary manifest. There is: the version is stamped in the
-/// extracted `libroblox.so`, `cordial_update::engine::installed_version` scans
-/// for it, and `cordial-run` has printed `engine version ... (read from the
-/// binary)` at every launch the whole time. The diagnostics block was the one
-/// place that did not look.
-///
-/// It matters more than a missing field usually would: the version is the field
-/// that identifies whether their engine is one Cordial can start. Issue #32 is
-/// three exchanges long because of it: the reporter's crash turned on which
-/// build they had, and the block they were asked for could not say.
-///
-/// The three answers are kept distinct because they are different claims. A
-/// fetched build is one Cordial chose; a scanned one is read off the binary
-/// that will actually be loaded, which is the stronger evidence of the two;
-/// and `unknown` now means there is genuinely no library to look at, not that
-/// nobody tried.
-///
-/// **It reads the store now**, because a launch does (ADR-054): the build a
-/// profile on Latest runs is the newest entry that holds its archives and has a
-/// recorded signer, and how it arrived is a record on disk. `CORDIAL_APK` is
-/// said when it is set, since the store then says nothing about what runs.
+/// The Roblox build the chosen profile runs and how Cordial came to know it,
+/// read from the store as a launch does (ADR-054). `CORDIAL_APK` is said when
+/// set, since the store then says nothing about what runs.
 fn roblox() -> String {
     if let Some(apk) = crate::install::override_apk() {
         let engine = roblox_in(&crate::install::engine_cache());
         return format!("{engine}, CORDIAL_APK override ({})", apk.file_name().and_then(|n| n.to_str()).unwrap_or("?"));
     }
-    roblox_from(&cordial_update::store::list())
+    let config = crate::shell_config::load(&crate::shell_config::path());
+    let pinned =
+        cordial_shell::profile::dir(&config.profile).ok().and_then(|d| cordial_shell::profile::pinned_version(&d));
+    roblox_from(&cordial_update::store::list(), pinned.as_deref())
 }
 
 /// Split from [`roblox`] so the branches are testable without a store.
-fn roblox_from(entries: &[cordial_update::store::Entry]) -> String {
-    match cordial_update::store::latest(entries) {
-        Some(e) => {
+fn roblox_from(entries: &[cordial_update::store::Entry], pinned: Option<&str>) -> String {
+    use cordial_update::store::Refusal;
+    match crate::install::chosen(entries, pinned) {
+        Ok(e) => {
             let how = e.provenance.map(|p| p.label()).unwrap_or_else(|| "source not recorded".into());
-            format!("{} ({how})", e.version)
+            let pin = if pinned.is_some() { ", pinned" } else { "" };
+            format!("{} ({how}{pin})", e.version)
         }
-        None if entries.is_empty() => "none (nothing in Cordial's store yet)".into(),
-        None => "none runnable (the store holds builds without an APK or a checked signature)".into(),
+        Err(Refusal::Empty) => "none (nothing in Cordial's store yet)".into(),
+        Err(Refusal::NothingUsable { .. }) => {
+            "none runnable (the store holds builds without an APK or a checked signature)".into()
+        }
+        // A pin that cannot be honoured: say which, not the newest build.
+        Err(refusal) => format!("none ({refusal})"),
     }
 }
 
-/// Split from [`roblox`] so the three branches are testable without an engine
-/// cache, the same reason `input::keepalive_wanted` is split from its caller.
-/// `engine_cache()` reads `XDG_CACHE_HOME`, which is process-wide and would
-/// interleave with every other test in this crate that reads the environment.
+/// Split from [`roblox`] to be testable: `engine_cache()` reads the
+/// process-wide `XDG_CACHE_HOME`.
 fn roblox_in(dir: &std::path::Path) -> String {
     if let Some(v) = cordial_update::cache::recorded_version(dir) {
         return format!("{v} (fetched by Cordial)");
@@ -223,6 +164,27 @@ fn roblox_in(dir: &std::path::Path) -> String {
     match cordial_update::engine::installed_version(dir) {
         Some(v) => format!("{v} (read from the extracted library)"),
         None => "unknown (no extracted library to read a version from)".into(),
+    }
+}
+
+/// Which runtime Play starts, and for Cordial (rosemary) the macOS build it
+/// would run. The `Roblox` row is the Android build whichever this says.
+fn runtime() -> String {
+    let config = crate::shell_config::load(&crate::shell_config::path());
+    runtime_from(
+        crate::launch::effective_runtime(config.game_runtime.as_deref()),
+        config.rosemary_build.as_deref(),
+        &cordial_update::store::macos_root(),
+    )
+}
+
+fn runtime_from(runtime: Option<&str>, pinned: Option<&str>, macos_root: &Path) -> String {
+    if runtime != Some("rosemary") {
+        return "Android".into();
+    }
+    match cordial_update::mac::install::playable(macos_root, pinned) {
+        Some(build) => format!("Rosemary, macOS build {build}"),
+        None => "Rosemary, no macOS build kept".into(),
     }
 }
 
@@ -239,23 +201,22 @@ fn vr() -> String {
     cordial_shell::vr::Readiness::gather(config.vr_openxr_runtime.as_deref()).summary()
 }
 
+/// The machine in one line, for the top of the session log. Not the hostname,
+/// so not `uname -a`. No install method: asking the package manager took up to
+/// 7.8 s (ADR-045), and this runs before the window.
+pub fn machine() -> String {
+    format!("{}, {}, {}", distro(), session(), uname("-srm"))
+}
+
 /// The whole block, ready to paste into an issue.
-///
-/// Fixed-width labels so a reader's eye finds the field rather than the value,
-/// and so two reports pasted one above the other line up.
 pub fn report() -> String {
     let mut out = String::new();
     let rows = [
-        // Two rows, not one. `0.11.0 (0fdbb4425-dirty) (rpm)` has two bracket
-        // groups meaning different things and reads as a mistake; and the
-        // version and how it got here are separate questions a reader scans
-        // for separately.
+        // Two rows: one would read as two bracket groups with different
+        // meanings.
         ("Cordial", cordial_shell::version::full()),
-        // The identifier only. `version::NOTICE` carries the licence and the
-        // project URL together for somebody holding a bare binary, but the row
-        // above already names the version and the block is pasted into this
-        // project's own issue tracker, so repeating either here would cost
-        // scanning room to say nothing the reader lacks.
+        // The identifier only: the row above names the version, and the block
+        // is pasted into the project's own tracker.
         ("Licence", "GPL-3.0-or-later".into()),
         ("Install", install_method()),
         // Whether the release workflows built this or somebody else did. A
@@ -263,14 +224,13 @@ pub fn report() -> String {
         // a public repository, never a path.
         ("Build", cordial_shell::version::origin().text()),
         ("Roblox", roblox()),
-        ("System", uname()),
+        ("Runtime", runtime()),
+        ("System", uname("-a")),
         ("Distro", distro()),
         ("Session", session()),
-        // The NVIDIA kernel module and, in a Flatpak, whether the sandbox has
-        // the userspace driver that goes with it. Always present, and says so
-        // when there is no NVIDIA module: a mismatched Flatpak extension is the
-        // best-attested NVIDIA failure this project has a record of, and it
-        // looks like "no supported graphics device" until somebody asks.
+        // Always present, saying so when there is no NVIDIA module: a
+        // mismatched Flatpak driver extension looks like "no supported graphics
+        // device".
         ("Graphics", cordial_shell::nvidia::graphics_line()),
         // Always present, like Graphics: "no Quest build" is itself the
         // answer to most VR reports. Names, never paths -- a Flatpak manifest
@@ -283,10 +243,9 @@ pub fn report() -> String {
     out
 }
 
-/// [`report`] with the doctor's checks under it, for the report screen's Copy
-/// and Save. The checks are rendered by `doctor::render`, which puts the home
-/// directory as `~` and names no profile, so the whole is still safe to paste
-/// in public.
+/// [`report`] with the doctor's checks under it, for Copy and Save.
+/// `doctor::render` shows the home directory as `~` and names no profile, so it
+/// is still safe to paste.
 pub fn with_checks(block: &str, checks: &[cordial_shell::doctor::Check]) -> String {
     format!("{block}\nChecks\n{}", cordial_shell::doctor::render(checks))
 }
@@ -295,49 +254,56 @@ pub fn with_checks(block: &str, checks: &[cordial_shell::doctor::Check]) -> Stri
 mod tests {
     use super::*;
 
-    /// Every label is present and no line is left blank.
-    ///
-    /// The failure this catches is the one that makes the whole feature
-    /// pointless: a field that silently vanishes when its source is missing.
-    /// A report with four lines where five were expected reads as complete.
+    /// Every label is present with a value: a field that silently vanishes
+    /// reads as a complete report.
     #[test]
     fn every_field_is_present_and_says_something() {
-        // Named once and counted from, rather than a list and a separate
-        // literal that have to be remembered together: the literal was 6 when
-        // a seventh row was added, and the failure it produced said nothing
-        // about which row was new.
-        const LABELS: [&str; 10] =
-            ["Cordial", "Licence", "Install", "Build", "Roblox", "System", "Distro", "Session", "Graphics", "VR"];
+        // Counted from this list, so no separate literal can drift.
+        const LABELS: [&str; 11] = [
+            "Cordial", "Licence", "Install", "Build", "Roblox", "Runtime", "System", "Distro", "Session", "Graphics",
+            "VR",
+        ];
         let text = report();
         for label in LABELS {
-            let line = text
-                .lines()
-                .find(|l| l.starts_with(label))
-                .unwrap_or_else(|| panic!("no {label} line in:\n{text}"));
+            let line =
+                text.lines().find(|l| l.starts_with(label)).unwrap_or_else(|| panic!("no {label} line in:\n{text}"));
             let value = line[label.len()..].trim();
             assert!(!value.is_empty(), "{label} has no value in:\n{text}");
         }
         assert_eq!(text.lines().count(), LABELS.len(), "unexpected line count:\n{text}");
     }
 
-    /// **Nothing here may carry a home directory.**
-    ///
-    /// The block is written to be pasted into a public issue, so a path under
-    /// `$HOME` is a person's name published by somebody who was told this was
-    /// safe. `install_method` handles paths and is the one that could regress
-    /// -- it reports a *word*, never the path it asked about.
+    #[test]
+    fn the_runtime_row_names_the_macos_build_that_would_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(runtime_from(None, None, root), "Android");
+        assert_eq!(runtime_from(Some("rosemary"), None, root), "Rosemary, no macOS build kept");
+        let build = root.join("version-0123456789abcdef");
+        std::fs::create_dir_all(build.join("RobloxPlayer.app/Contents/MacOS")).unwrap();
+        std::fs::write(build.join("RobloxPlayer.app/Contents/MacOS/RobloxPlayer"), "").unwrap();
+        std::fs::write(build.join("verified"), "").unwrap();
+        assert_eq!(runtime_from(Some("rosemary"), None, root), "Rosemary, macOS build version-0123456789abcdef");
+    }
+
+    /// The block is pasted in public, so no line may carry a home directory.
     #[test]
     fn the_block_carries_no_home_directory() {
         let text = report();
         if let Some(home) = std::env::var_os("HOME") {
             let home = home.to_string_lossy().to_string();
             if !home.is_empty() && home != "/" {
-                assert!(
-                    !text.contains(&home),
-                    "the diagnostics block leaked {home}:\n{text}"
-                );
+                assert!(!text.contains(&home), "the diagnostics block leaked {home}:\n{text}");
             }
         }
+    }
+
+    /// `uname -a` has the hostname as its second word; `-srm` is three words.
+    #[test]
+    fn the_machine_line_names_the_kernel_and_not_the_host() {
+        let kernel = uname("-srm");
+        assert_eq!(kernel.split_whitespace().count(), 3, "{kernel}");
+        assert!(machine().ends_with(&kernel), "{}", machine());
     }
 
     /// The copied text is the block and then the checks, and the block is
@@ -355,10 +321,8 @@ mod tests {
     /// An unreadable `os-release` is `unknown`, not a panic and not a blank.
     #[test]
     fn a_missing_field_says_unknown_rather_than_nothing() {
-        // `distro` and `uname` both fall back to the same word, and the
-        // literal is asserted here so a rename cannot leave the templates
-        // asking readers to look for a string that is no longer produced.
-        assert_eq!("unknown", "unknown");
+        assert_eq!(distro_in(&["/nonexistent/os-release"]), "unknown");
+        assert_eq!(uname("--not-an-option"), "unknown");
         let m = install_method();
         assert!(!m.is_empty(), "install_method must always answer something");
     }
@@ -368,10 +332,8 @@ mod tests {
 mod roblox_version_tests {
     use super::{roblox_from, roblox_in};
 
-    /// A directory with neither a record nor a library is the only case that
-    /// may still say "unknown", and it must say *why* -- the old wording
-    /// blamed the APK's provenance for something that was really nobody having
-    /// looked at the library. See `roblox_in`.
+    /// With neither a record nor a library, "unknown" must say why. See
+    /// `roblox_in`.
     #[test]
     fn an_empty_cache_says_there_is_nothing_to_read_rather_than_blaming_the_apk() {
         let dir = std::env::temp_dir().join("cordial-diag-empty-cache");
@@ -397,7 +359,11 @@ mod roblox_version_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn kept(version: &str, runnable: bool, source: Option<cordial_update::store::Source>) -> cordial_update::store::Entry {
+    fn kept(
+        version: &str,
+        runnable: bool,
+        source: Option<cordial_update::store::Source>,
+    ) -> cordial_update::store::Entry {
         cordial_update::store::Entry {
             version: version.into(),
             dir: std::path::PathBuf::from("/x").join(version),
@@ -408,6 +374,7 @@ mod roblox_version_tests {
             signer: runnable.then(|| "ab".repeat(32)),
             provenance: source.map(|source| cordial_update::store::Provenance { source, at: Some(1_791_081_816) }),
             version_code: None,
+            known_broken: false,
         }
     }
 
@@ -417,9 +384,17 @@ mod roblox_version_tests {
     fn the_report_names_the_latest_runnable_build_and_how_it_arrived() {
         use cordial_update::store::Source;
         let both = [kept("2.736.0.1408", true, Some(Source::Sober)), kept("2.738.0.1397", true, Some(Source::Mirror))];
-        assert_eq!(roblox_from(&both), "2.738.0.1397 (Downloaded on 4 Oct 2026)");
-        assert_eq!(roblox_from(&[kept("2.736.0.1408", true, None)]), "2.736.0.1408 (source not recorded)");
-        assert!(roblox_from(&[]).starts_with("none (nothing"));
-        assert!(roblox_from(&[kept("2.740.0.1", false, None)]).starts_with("none runnable"));
+        assert_eq!(roblox_from(&both, None), "2.738.0.1397 (Downloaded on 4 Oct 2026)");
+        assert_eq!(roblox_from(&[kept("2.736.0.1408", true, None)], None), "2.736.0.1408 (source not recorded)");
+        assert!(roblox_from(&[], None).starts_with("none (nothing"));
+        assert!(roblox_from(&[kept("2.740.0.1", false, None)], None).starts_with("none runnable"));
+    }
+
+    #[test]
+    fn a_pinned_profile_is_reported_as_its_pin_and_never_as_the_newest() {
+        let both = [kept("2.742.0.1", true, None), kept("2.748.0.1", true, None)];
+        assert_eq!(roblox_from(&both, Some("2.742.0.1")), "2.742.0.1 (source not recorded, pinned)");
+        let gone = roblox_from(&both, Some("2.700.0.1"));
+        assert!(gone.starts_with("none (") && gone.contains("2.700.0.1") && !gone.contains("2.748"), "{gone}");
     }
 }

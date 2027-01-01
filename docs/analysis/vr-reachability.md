@@ -13,11 +13,14 @@ simulated HMD with no engine memory written
 ([ADR-053](../adr/ADR-053-vr-is-a-mode-of-the-android-runtime.md),
 [`vr/dynarmic-design.md`](../vr/dynarmic-design.md) §9.5). That first happened with
 `InitParams.isVrDevice` still false; setting it true is what makes the engine load
-its VR app-shell place, `Maquettes.rbxl`.
+its VR app-shell place, `Maquettes.rbxl`. With it false the app shell loads
+`places/Mobile.rbxl`, whose sky is six faces of a 16x16 white image, so the VR
+menu floats in white (measured on Monado, 2026-09-30, with and without
+`initMaquettesSDK`; `CORDIAL_VR_DEVICE=0` is the control).
 
 **No, not through anything this experiment could exercise, and the flags
 produce no observable effect at all rather than hitting a nameable wall.**
-`TASKS.md`'s "Closed, not deferred" verdict (dex class-count of `Oculus`,
+`docs/analysis/mocktail-backlog.md`'s "Closed, not deferred" verdict (dex class-count of `Oculus`,
 `OpenXR`, `Cardboard`, `GvrLayout` = 0) survives, but for a different and
 stronger reason than the one it gave. That reason does not apply here — Cordial
 supplies the Java surface itself, so Roblox's dex having no VR classes was never
@@ -109,7 +112,7 @@ logged calls for `openxr`, `oculus`, `libopenxr` or any `.so` name containing
 `vr` returned nothing, **the engine never attempted to open a VR runtime
 library**.
 
-`dlopen` is not traced. `native/system_paths.cpp` wraps nine calls and `dlopen`
+`dlopen` is not traced. `native/system_paths.cpp` wraps ten calls and `dlopen`
 is not among them: `stat`, `lstat`, `access`, `opendir`, `realpath`,
 `readlink`, `fopen`, `open`, `statvfs`. Every `dlopen` in the tree belongs to
 upstream bionic under `third_party/`. A grep of that log for a library name
@@ -216,6 +219,8 @@ verdict, and both are recorded because an unchecked number repeated twice
 becomes a fact.
 
 ## Reproducing
+
+(Build with `CORDIAL_JNI_DEBUG=1` for `--dump-classes`.)
 
 ```
 mkdir -p <root>/data/cordial/profiles/default

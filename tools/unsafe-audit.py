@@ -3,12 +3,11 @@
 
 [ADR-036](../docs/adr/ADR-036-unsafe-is-a-boundary-not-a-convention.md) makes
 the two-crate boundary a lint rather than a convention: `cordial-runtime` and
-`cordial-linker-sys` are where Roblox's ABI calls into Cordial with raw
+`cordial-native` are where Roblox's ABI calls into Cordial with raw
 pointers, and `unsafe_code` is denied everywhere else. This script is how to
 watch the two counts that matter without waiting for a full release build --
-whether the two allowed crates are growing relative to the rest of the
-workspace, and whether the SAFETY-comment gap inside them is closing or
-widening.
+whether the crates allowed to use it are growing relative to the rest of the
+workspace, and how many blocks have no SAFETY comment.
 
 **Default mode is a grep, not a build**, so it costs nothing and CI could run
 it on every push. It counts lines that use the `unsafe` keyword as code
@@ -23,12 +22,10 @@ in an ordinary comment is excluded (comment-only lines are skipped for the
 unsafe count, though not for the SAFETY count, since a SAFETY comment is
 itself a comment).
 
-Pass --clippy for the accurate number -- nothing gates on it, because this
-repository runs no clippy job in CI at all, so it is a number to watch rather
-than one that will fail a build. It runs
+Pass --clippy for the accurate number. The workspace denies that lint, so it is
+zero unless a change has just added a block without a comment. It runs
 `cargo clippy -W clippy::undocumented_unsafe_blocks` in the given
-`CARGO_TARGET_DIR` and counts the real warnings, per crate. That needs a full
-build, so it is not the default and is not fast.
+`CARGO_TARGET_DIR` and counts the warnings per crate, which needs a full build.
 
 Usage:
     tools/unsafe-audit.py                  # grep counts, all crates
@@ -41,19 +38,13 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# Kept in workspace-member order (root Cargo.toml), not alphabetical, so the
-# table reads in the same order as the ADR's boundary list: the two allowed
-# crates first, then the three that forbid unsafe outright.
-CRATES = [
-    "cordial-runtime",
-    "cordial-linker-sys",
-    "cordial-shell",
-    "cordial-plugins",
-    "cordial-update",
-]
+# Read and not listed: a list kept here missed cordial-guest and its 83 sites.
+with open(os.path.join(ROOT, "Cargo.toml"), "rb") as f:
+    CRATES = [os.path.basename(m) for m in tomllib.load(f)["workspace"]["members"]]
 
 # A code line that actually opens unsafe, as opposed to a doc comment that
 # merely says the word. `unsafe {` and `unsafe fn`/`impl`/`trait`/`extern`
@@ -151,7 +142,7 @@ def clippy_report(names: list[str], target_dir: str) -> int:
     print()
     print("Source: clippy::undocumented_unsafe_blocks, cargo clippy exit code",
           proc.returncode)
-    if proc.returncode not in (0, 101):
+    if proc.returncode != 0:
         print("clippy did not run cleanly; the count above may be incomplete.",
               file=sys.stderr)
         print(proc.stderr[-4000:], file=sys.stderr)
@@ -162,7 +153,7 @@ def clippy_report(names: list[str], target_dir: str) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--crate", action="append", dest="crates",
-                     help="limit to this crate (repeatable); default is all five")
+                     help="limit to this crate (repeatable); default is every workspace member")
     ap.add_argument("--clippy", action="store_true",
                      help="run cargo clippy for the exact undocumented-unsafe-blocks count "
                           "instead of the grep heuristic (slow, needs a full build)")

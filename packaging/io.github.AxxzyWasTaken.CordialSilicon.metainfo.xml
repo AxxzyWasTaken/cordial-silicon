@@ -37,10 +37,9 @@
     </p>
     <p>
       It is experimental. Signing in, loading an experience and playing it with keyboard
-      and mouse all work, text fields draw what you type, and sound plays. Voice
-      chat does not, and on roughly one launch in three a signed-in client
-      reaches the home screen and freezes; reopening usually works. Install it
-      expecting rough edges.
+      and mouse all work, text fields draw what you type, and sound and voice
+      chat work. Roblox can still crash while starting or when joining a game.
+      Install it expecting rough edges.
     </p>
   </description>
   <launchable type="desktop-id">io.github.AxxzyWasTaken.CordialSilicon.desktop</launchable>
@@ -78,6 +77,142 @@
       and is not this change. AppStream shows the newest entry as "what's new",
       so the important one is the top.
     -->
+    <release version="0.37.8" date="2026-12-30">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.37.8</url>
+      <description>
+        <p>
+          Roblox's web pages open on X11, no longer freeze in the AppImage, and open inside the game window on KDE and sway. Settings you change in Roblox's menu are saved when you close the window in a game. Roblox's "press and hold" check may still not let you through.
+        </p>
+      </description>
+    </release>
+    <release version="0.37.7" date="2026-12-29">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.37.7</url>
+      <description>
+        <p>
+          Links that name a server take you to that server, one click of the mouse wheel counts once on KDE, and Settings is sorted again, with a custom frame rate up to 1000. In the Flatpak, your sign-in moves to an encrypted file that older versions cannot read, so going back signs you out. Roblox's "press and hold" check may still not let you through.
+        </p>
+      </description>
+    </release>
+    <release version="0.37.6" date="2026-12-28">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.37.6</url>
+      <description>
+        <p>
+          Recommended for everyone: the signature on Roblox downloads is checked more strictly. Keyboard and mouse no longer wait while Cordial saves your sign-in, the frame rate can go up to 480, and the Settings button in the update window works. Roblox's "press and hold" check may still not let you through.
+        </p>
+      </description>
+    </release>
+    <release version="0.37.5" date="2026-12-27">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.37.5</url>
+      <description>
+        <p>
+          Fixes a crash on ARM computers when joining a game. The screen stays on while you play, you can choose the graphics card on a PC with more than one, MangoHud now shows up, FastFlags can be switched off and kept, and a web window that stops working offers to reload. Roblox's "press and hold" check may still not let you through.
+        </p>
+      </description>
+    </release>
+    <release version="0.37.4" date="2026-12-26">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.37.4</url>
+      <description>
+        <p>
+          Two security fixes, for plugins that could read files without permission and for web pages that could send commands to Roblox. You can sign in with your browser, web windows remember you, slow downloads can finish, and plugins no longer restart every second. Roblox's "press and hold" check may still not let you through.
+        </p>
+      </description>
+    </release>
+    <release version="0.37.3" date="2026-12-25">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.37.3</url>
+      <description>
+        <p>
+          Clicks land where you point again on Wayland screens not set to 100% scale, and the camera no longer turns too fast there. Three more launcher layouts, Frame rate and Render scale settings, snow on Frostbite days, a game window that follows the desktop's scale on X11, a fix for Cordial (rosemary) closing after every Play, and many fixes to sign-in, VR, Settings and downloads.
+        </p>
+      </description>
+    </release>
+    <release version="0.37.2" date="2026-12-23">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.37.2</url>
+      <description>
+        <p>
+          Downloads are safer, the launcher no longer disappears when a game ends, and Roblox's web windows really close. If you use plugins, you may need to download Deno again in Settings, Plugins.
+        </p>
+      </description>
+    </release>
+    <release version="0.37.1" date="2026-12-23">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.37.1</url>
+      <description>
+        <p>
+          The launcher has a new layout with the games you played in a row along the bottom, and a calmer, matte look. On Frostbite days your character rides in the sleigh in 3D. One cause of crashes while Roblox starts is gone.
+        </p>
+      </description>
+    </release>
+    <release version="0.37.0" date="2026-12-23">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.37.0</url>
+      <description>
+        <p>
+          The launcher has a new front page: search for games, join by link, and go back to the last eight games you played, with your own character on the logo. Roblox draws at full resolution on high-resolution Wayland displays, games stop showing phone controls when you have a touchscreen and also a keyboard and mouse, VR starts and joins games again with newer Quest builds, a keyboard or mouse plugged in late works, and the game window has its close button on Hyprland again.
+        </p>
+      </description>
+    </release>
+    <release version="0.36.2" date="2026-12-21">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.36.2</url>
+      <description>
+        <p>
+          Join a game by pasting its link, start the game through a launch wrapper with your own environment variables, PlayStation and Switch face buttons are fixed, pointer lock works on Hyprland 0.57, and the desktop draws the game window's title bar on KDE, sway and Hyprland.
+        </p>
+      </description>
+    </release>
+    <release version="0.36.1" date="2026-12-20">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.36.1</url>
+      <description>
+        <p>
+          Shrinking the window no longer leaves a black block beside the header or lets the game overshoot it while you drag.
+        </p>
+      </description>
+    </release>
+    <release version="0.36.0" date="2026-12-20">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.36.0</url>
+      <description>
+        <p>
+          Cordial (rosemary) translates shaders before your first game and takes your pointer acceleration and background slowdown settings, web windows follow Roblox's theme, and the Android audio picker and recorder are removed.
+        </p>
+      </description>
+    </release>
+    <release version="0.35.4" date="2026-12-19">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.35.4</url>
+      <description>
+        <p>
+          Gamepad buttons are released when they should be, Escape works while the pointer is locked on X11, the engine's numbers stay in the C locale, and the AppImage uses the host's Wayland client library.
+        </p>
+      </description>
+    </release>
+    <release version="0.35.3" date="2026-12-19">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.35.3</url>
+      <description>
+        <p>
+          The session wrapper ends as soon as the game does, instead of waiting a minute for a link that will never come.
+        </p>
+      </description>
+    </release>
+    <release version="0.35.2" date="2026-12-19">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.35.2</url>
+      <description>
+        <p>
+          Packages include the session wrapper, so Cordial (rosemary) can host plugins and keep running when the launcher quits. Cordial (android VR) is a runtime. Settings greys out what Cordial (rosemary) cannot use.
+        </p>
+      </description>
+    </release>
+    <release version="0.35.1" date="2026-12-18">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.35.1</url>
+      <description>
+        <p>
+          Cordial (rosemary) draws Roblox inside a libadwaita window.
+        </p>
+      </description>
+    </release>
+    <release version="0.35.0" date="2026-12-18">
+      <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.35.0</url>
+      <description>
+        <p>
+          Adds Cordial (rosemary), an experimental runtime for Roblox's macOS client, a per-runtime Version page and Roblox text-box fixes.
+        </p>
+      </description>
+    </release>
     <release version="0.34.2" date="2026-11-20">
       <url type="details">https://github.com/luohoa97/cordial/releases/tag/v0.34.2</url>
       <description>

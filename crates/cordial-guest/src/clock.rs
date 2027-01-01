@@ -1,19 +1,12 @@
 //! `clock_gettime(CLOCK_MONOTONIC)` as guest code.
 //!
-//! The engine calls `clock_gettime` about 0.26 M times a second in game
-//! (M7 second pass, docs/vr/dynarmic-design.md §9.9), and as a stub each is
-//! a translator exit and a host dispatch around a vDSO read that costs a
-//! fraction of either. `mrs cntpct_el0` is the cheap way to the same clock:
-//! dynarmic emits it as a direct call to `GetCNTPCT` (`native/shim.cpp`)
-//! without leaving translated code, and that reads the host's
-//! CLOCK_MONOTONIC at the 600 MHz dynarmic reports as CNTFRQ_EL0. This
-//! scales it back to nanoseconds. Going through 600 MHz and back loses under
-//! 2 ns, and both conversions round down, so the result never runs ahead of
-//! the host clock and never goes backwards.
-//!
-//! Every other clock -- CLOCK_REALTIME above all, which has no counter
-//! behind it -- branches to the host function's ordinary stub, as
-//! `string.rs` does past 128 bytes. Nothing the engine executes is changed.
+//! The engine calls it about 0.26 M times a second in game, and as a stub each
+//! call costs a translator exit around a much cheaper vDSO read
+//! (`docs/vr/dynarmic-design.md` §9.9). For `mrs cntpct_el0` dynarmic calls
+//! `GetCNTPCT` (`native/shim.cpp`) without leaving translated code: the host's
+//! CLOCK_MONOTONIC at 600 MHz. Scaling back to nanoseconds loses under 2 ns and
+//! rounds down, so it never runs ahead of the host or goes backwards. Other
+//! clocks branch to the host function's ordinary stub.
 //!
 //! ```text
 //!     cmp  w0, #1                  // CLOCK_MONOTONIC
@@ -38,8 +31,8 @@
 use crate::jit::Runtime;
 
 const CLOCK_GETTIME: [u32; 18] = [
-    0x7100041f, 0x54000181, 0xd53be022, 0x8b020842, 0xd2800063, 0x9ac30842, 0xd2994003, 0xf2a77343,
-    0x9ac30844, 0x9b038885, 0xa9001424, 0x52800000, 0xd65f03c0, 0x58000070, 0xd61f0200, 0xd503201f, 0, 0,
+    0x7100041f, 0x54000181, 0xd53be022, 0x8b020842, 0xd2800063, 0x9ac30842, 0xd2994003, 0xf2a77343, 0x9ac30844,
+    0x9b038885, 0xa9001424, 0x52800000, 0xd65f03c0, 0x58000070, 0xd61f0200, 0xd503201f, 0, 0,
 ];
 const CLOCK_GETTIME_LITERAL: usize = 16;
 

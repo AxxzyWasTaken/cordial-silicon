@@ -1,67 +1,21 @@
 //! Which URLs Cordial will connect to, and how a redirect is followed.
 //!
-//! [ADR-025](../../../docs/adr/ADR-025-fetching-from-a-third-party-mirror.md)
-//! permits fetching the Roblox build from a distributor that is not Roblox, on
-//! one condition: the bytes are worthless until
-//! [`crate::apk_signature`] says Roblox signed them. That condition is what
-//! makes the mirror acceptable, and it is also what makes *this* file
-//! necessary, because a signature check answers "are these the right bytes"
-//! and answers nothing at all about where Cordial's process just made a
-//! connection to, what it sent, or how long it waited.
-//!
-//! So the URLs a provider hands back are treated as what they are: strings
-//! chosen by somebody else.
-//!
-//! ## Redirects are followed by hand, and that is the point
-//!
-//! An HTTP client that follows redirects for you validates the first URL and
-//! then goes wherever that URL's owner sends it. Every check in [`check`] would
-//! apply to exactly one hop and none of the others, which is the same as not
-//! having them: the mirror would only need to serve one `302` to have Cordial
-//! fetch from anywhere it liked.
-//!
-//! [`walk`] therefore turns redirect following off in the client and does it in
-//! this file, re-checking every target in full against the same rules as the
-//! first. It is more code than `.call()` and it is the difference between an
-//! allow-list and a decoration.
-//!
-//! ## Why the host list has three names on it
-//!
-//! `winudf.com` looks out of place beside the two APKPure names and it is
-//! where the bytes actually come from -- APKPure's CDN serves from it, so a
-//! list without it refuses every real download. It is a third organisation to
-//! trust with the transport, and naming it here rather than quietly widening
-//! the rule is the honest version of that.
+//! [`crate::apk_signature`] says nothing about where Cordial connected or what it sent, and a
+//! provider's URL is a string somebody else chose
+//! ([ADR-025](../../../docs/adr/ADR-025-fetching-from-a-third-party-mirror.md)). Automatic
+//! redirects would go anywhere, so [`walk`] follows them itself and re-checks each.
 
 use crate::Unreachable;
 use http::Uri;
 use std::time::Duration;
 
-/// Which hosts a URL may name, and whether subdomains of them count.
-///
-/// **This used to be a fixed pair of lists compiled into this file**, and it
-/// stopped being one when the mirror became configurable. The lists are now
-/// built by whoever is about to make the request -- see
-/// [`crate::provider::mirror::Mirror`] -- because a user who points Cordial at
-/// a different endpoint has to be able to point it at that endpoint's hosts
-/// too, and a check that consulted a hardcoded list would refuse the very
-/// thing they configured.
-///
-/// That does not weaken the check. It moves who writes the list from this file
-/// to the user, and it is still never the mirror: a `302` from an allowed host
-/// to an unlisted one is refused exactly as before, which is the property the
-/// allow-list exists for.
+/// Which hosts a URL may name. The user writes the list, never the mirror
+/// ([`crate::provider::mirror::Mirror`]): a `302` to an unlisted host is refused.
 #[derive(Debug, Clone)]
 pub struct Allowed {
     pub hosts: Vec<String>,
-    /// Whether a subdomain of an allowed name is also allowed.
-    ///
-    /// True for downloads, because the bytes come off a CDN whose hostnames are
-    /// not enumerable in advance. False for metadata: that is one endpoint, and
-    /// the version list is the one answer in this whole path with no
-    /// cryptographic check behind it -- an archive's signature says Roblox made
-    /// it, and nothing says the version list was honest -- so the host that
-    /// gives it is kept exact.
+    /// Whether subdomains count. True for downloads, whose CDN hostnames cannot be listed; false
+    /// for metadata, since nothing signs the version list.
     pub subdomains: bool,
 }
 
@@ -80,12 +34,8 @@ impl Allowed {
 /// blind, and both want the same answer.
 const MAX_REDIRECTS: usize = 5;
 
-/// Why a URL was not connected to.
-///
-/// Each variant is a separate sentence to a user because they mean genuinely
-/// different things: a plain-HTTP URL is a provider doing something wrong, an
-/// unknown host is a provider doing something Cordial deliberately will not
-/// follow, and a redirect loop is usually an outage.
+/// Why a URL was not connected to. Each variant is its own sentence, because plain HTTP, an
+/// unknown host and a redirect loop mean different things to a user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rejected {
     Unparseable { url: String },
@@ -103,19 +53,17 @@ impl std::fmt::Display for Rejected {
             Rejected::Unparseable { url } => {
                 write!(f, "the provider offered something that is not a URL: {url}")
             }
-            Rejected::NotHttps { url, scheme } => write!(
-                f,
-                "the provider offered a {scheme} URL and Cordial only fetches over https: {url}"
-            ),
+            Rejected::NotHttps { url, scheme } => {
+                write!(f, "the provider offered a {scheme} URL and Cordial only fetches over https: {url}")
+            }
             Rejected::HostNotAllowed { url, host } => write!(
                 f,
                 "the provider tried to send Cordial to {host}, which is not a host it downloads \
                  from: {url}"
             ),
-            Rejected::UnexpectedPort { url, port } => write!(
-                f,
-                "the provider named port {port} rather than 443, so Cordial did not connect: {url}"
-            ),
+            Rejected::UnexpectedPort { url, port } => {
+                write!(f, "the provider named port {port} rather than 443, so Cordial did not connect: {url}")
+            }
             Rejected::CarriesCredentials { url } => write!(
                 f,
                 "the provider offered a URL carrying credentials in it, which Cordial refuses \
@@ -155,27 +103,16 @@ impl Rejected {
     }
 }
 
-/// Does `candidate` name the same host as `allowed`, or one under it?
-///
-/// **This is the check a substring match gets wrong**, and getting it wrong is
-/// not subtle: `evilapkpure.com` contains `apkpure.com`, and a rule written
-/// with `contains` hands an attacker the whole allow-list for the price of a
-/// domain registration. A label boundary is required, so only `apkpure.com`
-/// itself and things ending `.apkpure.com` match.
+/// Does `candidate` name `allowed` or a host under it? On a label boundary, or
+/// `evilapkpure.com` would pass for `apkpure.com`.
 fn host_matches(candidate: &str, allowed: &str, subdomains: bool) -> bool {
     let c = candidate.trim_end_matches('.').to_ascii_lowercase();
     let a = allowed.to_ascii_lowercase();
     c == a || (subdomains && c.ends_with(&format!(".{a}")))
 }
 
-/// Check one URL against the rules for `purpose`, and return its host.
-///
-/// The parse is done by [`http::Uri`] rather than by looking for the allowed
-/// name in the string, because the two disagree on exactly the input that
-/// matters. `https://api.pureapk.com@evil.example/` reads to a human as the
-/// allowed host and its actual host is `evil.example`; the userinfo before the
-/// `@` is a username. A real parser says so, and this refuses userinfo outright
-/// as well, since no URL this project fetches has any business carrying it.
+/// Check one URL against `allowed`, and return its host. Parsed, not string-searched:
+/// `https://api.pureapk.com@evil.example/` has host `evil.example`. Userinfo is refused.
 pub fn check(url: &str, allowed: &Allowed) -> Result<String, Rejected> {
     let uri: Uri = url.parse().map_err(|_| Rejected::Unparseable { url: url.to_string() })?;
 
@@ -187,16 +124,15 @@ pub fn check(url: &str, allowed: &Allowed) -> Result<String, Rejected> {
         });
     }
 
-    let authority =
-        uri.authority().ok_or_else(|| Rejected::Unparseable { url: url.to_string() })?;
+    let authority = uri.authority().ok_or_else(|| Rejected::Unparseable { url: url.to_string() })?;
     if authority.as_str().contains('@') {
         return Err(Rejected::CarriesCredentials { url: url.to_string() });
     }
 
-    if let Some(port) = uri.port_u16() {
-        if port != 443 {
-            return Err(Rejected::UnexpectedPort { url: url.to_string(), port });
-        }
+    if let Some(port) = uri.port_u16()
+        && port != 443
+    {
+        return Err(Rejected::UnexpectedPort { url: url.to_string(), port });
     }
 
     let host = uri.host().ok_or_else(|| Rejected::Unparseable { url: url.to_string() })?;
@@ -207,30 +143,15 @@ pub fn check(url: &str, allowed: &Allowed) -> Result<String, Rejected> {
     Ok(host.to_ascii_lowercase())
 }
 
-/// The host of a URL, or a refusal naming the URL rather than a parse error.
-///
-/// Shared rather than copied: `mirror` had its own private version of this
-/// exact function, one file over, and a fix made to one of the two would have
-/// left the other silently different the next time somebody needed a host
-/// pulled out of a URL.
+/// The host of a URL, or a refusal naming the URL. Shared so there is one copy of the rule.
 pub fn host_of(url: &str) -> Result<String, Unreachable> {
-    url.parse::<Uri>()
-        .ok()
-        .and_then(|u| u.host().map(|h| h.to_ascii_lowercase()))
-        .ok_or_else(|| Unreachable::Malformed {
-            url: url.to_string(),
-            why: "this is not a URL with a host in it".into(),
-        })
+    url.parse::<Uri>().ok().and_then(|u| u.host().map(|h| h.to_ascii_lowercase())).ok_or_else(|| {
+        Unreachable::Malformed { url: url.to_string(), why: "this is not a URL with a host in it".into() }
+    })
 }
 
-/// The client used for everything in this module.
-///
-/// Three settings do the work. Redirects are off, because [`walk`] follows them
-/// itself and a client that also followed them would defeat the checks. The
-/// protocol is restricted to https at the transport as well as in [`check`], so
-/// a bug in one is not the only thing standing between Cordial and a
-/// plain-text fetch. And status codes are not errors, because a `302` is not a
-/// failure here and a `503` needs its body read to say what the host said.
+/// The client for this module. Redirects are off, or they would bypass [`walk`]'s checks.
+/// https is required at the transport too, and status codes are not errors.
 pub fn agent(connect: Duration, transfer: Duration) -> ureq::Agent {
     let config = ureq::config::Config::builder()
         .http_status_as_error(false)
@@ -243,31 +164,38 @@ pub fn agent(connect: Duration, transfer: Duration) -> ureq::Agent {
     ureq::Agent::new_with_config(config)
 }
 
-/// GET `url`, following redirects by hand and re-checking every one.
-///
-/// Returns the response at the end of the chain, whatever its status: a 4xx or
-/// 5xx comes back as a response and not an error, so the caller can name the
-/// host that refused. That name is the single most useful thing in a first-run
-/// failure message, because "the mirror is down" and "your network is broken"
-/// look identical from inside the process and only one of them is the user's
-/// problem.
+/// GET `url`, re-checking every redirect. A final 4xx or 5xx is a response, not an error, so
+/// the caller can name the host that refused.
 pub fn walk(
     agent: &ureq::Agent,
     url: &str,
     allowed: &Allowed,
     headers: &[(&str, &str)],
 ) -> Result<(String, ureq::http::Response<ureq::Body>), Unreachable> {
+    walk_within(agent, url, allowed, headers, None)
+}
+
+/// [`walk`], with `limit` in place of the agent's own for each request.
+pub(crate) fn walk_within(
+    agent: &ureq::Agent,
+    url: &str,
+    allowed: &Allowed,
+    headers: &[(&str, &str)],
+    limit: Option<Duration>,
+) -> Result<(String, ureq::http::Response<ureq::Body>), Unreachable> {
     let mut current = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         check(&current, allowed)?;
 
         let mut request = agent.get(&current);
+        if limit.is_some() {
+            request = request.config().timeout_global(limit).build();
+        }
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        let response = request
-            .call()
-            .map_err(|e| Unreachable::Transport { url: current.clone(), why: e.to_string() })?;
+        let response =
+            request.call().map_err(|e| Unreachable::Transport { url: current.clone(), why: e.to_string() })?;
 
         let status = response.status().as_u16();
         if !matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -289,38 +217,18 @@ pub fn walk(
     Err(Rejected::TooManyRedirects { url: url.to_string() }.into())
 }
 
-/// Resolve one redirect's `Location` target against the hop it came from.
-///
-/// Split out of [`walk`] so the classification below — an origin-relative
-/// path, an absolute `https://` target, an absolute target naming some other
-/// scheme, or a bare relative one — is one function a test can call directly,
-/// with no server needed to drive a real redirect through it. Returns
-/// [`Rejected`] rather than [`Unreachable`] for the same reason: a test can
-/// match the specific variant instead of parsing a rendered sentence back
-/// apart to ask what kind of refusal it was.
-///
-/// An origin-relative target is resolved against the hop it came from, which
-/// is the only form worth supporting: CDNs use it and it cannot move Cordial
-/// to another host by construction. Anything else is refused rather than
-/// guessed at.
+/// Resolve one redirect's `Location`: `https://` as is (then checked by [`walk`]), origin-relative
+/// joined to the hop (it cannot change host), anything else refused. Separate for testing.
 fn resolve_redirect(current: &str, target: String) -> Result<String, Rejected> {
     if target.starts_with("https://") {
         Ok(target)
     } else if let Some(rest) = target.strip_prefix('/') {
-        // `current` was already parsed successfully by `check` a few lines
-        // above this call in `walk`, so this can only fail if a URL stops
-        // being one between those two parses -- not reachable in practice,
-        // and `Unparseable` is the honest name for it if it ever is.
-        let base: Uri =
-            current.parse().map_err(|_| Rejected::Unparseable { url: current.to_string() })?;
+        // `check` already parsed `current`, so this failure is not reachable in practice.
+        let base: Uri = current.parse().map_err(|_| Rejected::Unparseable { url: current.to_string() })?;
         Ok(format!("https://{}/{rest}", base.authority().map(|a| a.as_str()).unwrap_or_default()))
     } else if let Some((scheme, _)) = target.split_once("://") {
-        // An absolute URL naming some other scheme -- `http://`, most often a
-        // downgrade -- which is refused for being that scheme and not for
-        // being relative. The two used to share a branch and a message, and
-        // "relative" is not what an absolute `http://` target is; saying so
-        // cost nothing here and would have cost whoever read the refusal a
-        // wrong mental model of the redirect.
+        // Another scheme, usually an `http://` downgrade: refused for the scheme, not for being
+        // relative.
         Err(Rejected::NotHttps { url: current.to_string(), scheme: scheme.to_ascii_lowercase() })
     } else {
         Err(Rejected::RelativeRedirect { url: current.to_string(), target })
@@ -336,15 +244,11 @@ mod tests {
     }
 
     fn downloads() -> Allowed {
-        Allowed::any_of(
-            ["pureapk.com", "apkpure.com", "winudf.com"].map(String::from),
-        )
+        Allowed::any_of(["pureapk.com", "apkpure.com", "winudf.com"].map(String::from))
     }
 
-    /// The two lists are not the same list, and the metadata one is much
-    /// narrower: one host, no subdomains. A CDN is trusted to serve an archive
-    /// whose signature is then checked, and is not trusted to say what versions
-    /// exist -- that answer is not verifiable against anything.
+    /// The metadata list is narrower, one host and no subdomains: a CDN may serve a
+    /// signature-checked archive, not say which versions exist.
     #[test]
     fn the_download_cdn_is_not_trusted_to_answer_the_metadata_question() {
         assert!(check("https://api.pureapk.com/m/v3/cms/app_version", &metadata()).is_ok());
@@ -354,10 +258,7 @@ mod tests {
         ));
         // The list is exact, so even a subdomain of the metadata host is not a
         // second metadata host.
-        assert!(matches!(
-            check("https://cdn.api.pureapk.com/x", &metadata()),
-            Err(Rejected::HostNotAllowed { .. })
-        ));
+        assert!(matches!(check("https://cdn.api.pureapk.com/x", &metadata()), Err(Rejected::HostNotAllowed { .. })));
     }
 
     #[test]
@@ -398,10 +299,7 @@ mod tests {
 
     #[test]
     fn plain_http_and_odd_ports_are_refused_separately() {
-        assert!(matches!(
-            check("http://api.pureapk.com/x", &metadata()),
-            Err(Rejected::NotHttps { .. })
-        ));
+        assert!(matches!(check("http://api.pureapk.com/x", &metadata()), Err(Rejected::NotHttps { .. })));
         assert!(matches!(
             check("https://api.pureapk.com:8443/x", &metadata()),
             Err(Rejected::UnexpectedPort { port: 8443, .. })
@@ -424,10 +322,7 @@ mod tests {
         let mine = Allowed::any_of(["mirror.example".to_string()]);
         assert!(check("https://mirror.example/x.apk", &mine).is_ok());
         assert!(check("https://cdn.mirror.example/x.apk", &mine).is_ok());
-        assert!(matches!(
-            check("https://apkpure.com/x.apk", &mine),
-            Err(Rejected::HostNotAllowed { .. })
-        ));
+        assert!(matches!(check("https://apkpure.com/x.apk", &mine), Err(Rejected::HostNotAllowed { .. })));
     }
 
     #[test]
@@ -437,15 +332,10 @@ mod tests {
         assert!(host_of("not a url").is_err());
     }
 
-    /// **The bug this guards.** An absolute `http://` redirect target used to
-    /// fall into the same `else` as a bare relative path and come back
-    /// labelled `RelativeRedirect`, which it is not — it is a URL with a
-    /// scheme, refused for the scheme, and the message somebody reads should
-    /// say that rather than call an absolute URL relative.
+    /// An absolute `http://` target is refused for its scheme, not labelled `RelativeRedirect`.
     #[test]
     fn an_absolute_non_https_redirect_target_is_refused_for_its_scheme_not_as_relative() {
-        let e = resolve_redirect("https://good.example/start", "http://evil.example/x.apk".into())
-            .unwrap_err();
+        let e = resolve_redirect("https://good.example/start", "http://evil.example/x.apk".into()).unwrap_err();
         assert!(
             matches!(e, Rejected::NotHttps { ref scheme, .. } if scheme == "http"),
             "an absolute http:// target must be refused for its scheme, not called relative: {e:?}"
@@ -458,8 +348,7 @@ mod tests {
     #[test]
     fn an_absolute_https_target_is_followed_as_is() {
         assert_eq!(
-            resolve_redirect("https://good.example/start", "https://good.example/next".into())
-                .unwrap(),
+            resolve_redirect("https://good.example/start", "https://good.example/next".into()).unwrap(),
             "https://good.example/next"
         );
     }
@@ -469,20 +358,13 @@ mod tests {
     /// scheme is classified.
     #[test]
     fn an_origin_relative_target_resolves_against_its_hop() {
-        assert_eq!(
-            resolve_redirect("https://good.example/a/b", "/c/d".into()).unwrap(),
-            "https://good.example/c/d"
-        );
+        assert_eq!(resolve_redirect("https://good.example/a/b", "/c/d".into()).unwrap(), "https://good.example/c/d");
     }
 
-    /// The residual bucket is still reachable: a target with no scheme and no
-    /// leading slash — the shape a same-page fragment or a bare filename
-    /// takes — is genuinely relative, and this is what `RelativeRedirect`
-    /// exists for once the absolute-but-wrong-scheme case has its own name.
+    /// No scheme and no leading slash is what `RelativeRedirect` is left for.
     #[test]
     fn a_target_with_no_scheme_and_no_leading_slash_is_still_relative() {
-        let e = resolve_redirect("https://good.example/start", "updates/latest.json".into())
-            .unwrap_err();
+        let e = resolve_redirect("https://good.example/start", "updates/latest.json".into()).unwrap_err();
         assert!(matches!(e, Rejected::RelativeRedirect { .. }), "{e:?}");
     }
 }

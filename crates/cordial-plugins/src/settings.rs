@@ -1,24 +1,10 @@
 //! A plugin's own configuration, held by Cordial and never handed over.
 //!
-//! A plugin had nowhere to keep anything. It runs as a Deno process with no
-//! file access at all (ADR-003), so nothing it learned survived being
-//! restarted, and the obvious fix — give it a path — is the one ADR-007 rules
-//! out: a plugin never receives a socket, a descriptor or a filename. So
-//! Cordial owns the file and the plugin exchanges a document. The effect, not
-//! the channel, the same shape `presence.set` already has.
+//! A plugin has no file access (ADR-003) and is given no path (ADR-007), so Cordial owns the
+//! file, per profile at `<profile>/plugins/<id>/settings.json`, and they exchange a document.
 //!
-//! Settings live inside the profile, at `<profile>/plugins/<id>/settings.json`,
-//! and deliberately not beside the plugin's installed code. Installing a plugin
-//! once is right; carrying what it remembered about one account into the
-//! account someone else plays on is not, and a settings document is exactly
-//! where a plugin would record a username, a server, or a webhook.
-//!
-//! **The plugin id is never read out of a request.** Every function here takes
-//! the id Cordial already holds for the process on the other end of the pipe,
-//! and [`serve`] ignores any `plugin` field a request carries rather than
-//! honouring it. This is `events.rs`'s defence applied to a directory instead
-//! of a namespace, and for the same reason: a field a plugin can set is a field
-//! it can set to somebody else's name.
+//! **The plugin id is never read out of a request**, which a plugin could set to somebody
+//! else's name: it is the id Cordial holds for the process on the pipe.
 
 use crate::capability::Capability;
 use crate::manifest;
@@ -26,28 +12,16 @@ use crate::protocol::{Push, Request, Response};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// The one message a plugin receives before it has asked for anything.
-///
-/// Namespaced under `cordial/` because `events.rs` reserves that prefix for
-/// Cordial's own types and refuses to let any plugin declare inside it, so a
-/// line naming it cannot have been minted by another plugin.
+/// The one message a plugin receives before asking for anything. `events.rs` reserves the
+/// `cordial/` prefix, so no other plugin can have minted it.
 pub const INIT_EVENT: &str = "cordial/init";
 
-/// How large a settings document may be.
-///
-/// `settings.write` is the only capability that lets a plugin consume the
-/// user's disk, and it does so inside a directory the user did not choose and
-/// does not watch. A plugin appending on every launch — an ordinary bug, not an
-/// attack — would otherwise fill it silently, and the first symptom would be
-/// somewhere else entirely. A megabyte is far more than configuration needs;
-/// a plugin wanting more than this wants a data store, and that is a design
-/// conversation rather than a constant to raise quietly.
+/// How large a settings document may be, so that a plugin appending on every launch cannot
+/// silently fill the user's disk. More than this wants a data store, which is a design question.
 const MAX_BYTES: usize = 1024 * 1024;
 
-/// Cordial's hold on every plugin's settings within one profile.
-///
-/// Cheap to clone because the runtime hands one to each plugin's serving
-/// thread; there is no shared state to keep in step, only a directory name.
+/// Cordial's hold on every plugin's settings within one profile. Cheap to clone: only a directory
+/// name.
 #[derive(Debug, Clone)]
 pub struct Store {
     profile_dir: PathBuf,
@@ -62,21 +36,11 @@ impl Store {
         &self.profile_dir
     }
 
-    /// Where `plugin_id`'s settings live, refusing an id that could name
-    /// anything else.
-    ///
-    /// The id only ever arrives from a manifest on disk or from Cordial's own
-    /// record of which process is talking, and both are already restricted —
-    /// but it is checked again here, because this is the function that turns a
-    /// string into a path, and a check kept somewhere upstream is a check a
-    /// later caller can skip without noticing. `..`, `a/b` and `/etc` all fail
-    /// `manifest::is_valid_id`, so there is nothing to sanitise and nothing is
-    /// quietly rewritten.
+    /// Where `plugin_id`'s settings live, refusing an id that could name anything else. Checked
+    /// again here, in the function that turns the string into a path, so no caller can skip it.
     pub fn path_for(&self, plugin_id: &str) -> Result<PathBuf, String> {
         if !manifest::is_valid_id(plugin_id) {
-            return Err(format!(
-                "{plugin_id:?} is not a usable plugin id, so it has no settings"
-            ));
+            return Err(format!("{plugin_id:?} is not a usable plugin id, so it has no settings"));
         }
         Ok(self.profile_dir.join("plugins").join(plugin_id).join("settings.json"))
     }
@@ -89,68 +53,43 @@ impl Store {
             // Nothing saved yet is the ordinary state of a first launch rather
             // than a failure, and an empty object says so in the same shape as
             // having settings, so a plugin needs no second code path for it.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(serde_json::json!({}))
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(serde_json::json!({})),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         match serde_json::from_str::<serde_json::Value>(&text) {
             Ok(v) if v.is_object() => Ok(v),
-            // Reported rather than answered as "you have nothing saved".
-            // Telling a plugin its settings are empty when the file is merely
-            // unreadable invites it to write a fresh document straight over
-            // whatever the user actually had.
+            // An error, not "nothing saved", which would invite the plugin to write over it.
             Ok(_) => Err(format!("{} is not a JSON object", path.display())),
             Err(e) => Err(format!("{} is not usable ({e})", path.display())),
         }
     }
 
-    /// Replace this plugin's document with `document`.
-    ///
-    /// A whole-document replace rather than a merge: the plugin is the only
-    /// writer of its own settings, so it always knows the state it means to
-    /// leave behind, and a merge would give it no way to remove a key it had
-    /// stopped using.
+    /// Replace this plugin's document with `document`. Whole, not merged: the plugin is the only
+    /// writer, and a merge could not remove a key.
     pub fn write(&self, plugin_id: &str, document: &serde_json::Value) -> Result<(), String> {
-        // An object, not any JSON value, because a settings page has to render
-        // this. A bare array or number leaves a UI nothing to show, and finding
-        // that out when the page is drawn is much later than finding it out
-        // here.
+        // An object only, because a settings page has to render it.
         if !document.is_object() {
             return Err("settings must be a JSON object".into());
         }
         let text = serde_json::to_string_pretty(document).map_err(|e| e.to_string())?;
         if text.len() > MAX_BYTES {
-            return Err(format!(
-                "settings are {} bytes; the limit is {MAX_BYTES}",
-                text.len()
-            ));
+            return Err(format!("settings are {} bytes; the limit is {MAX_BYTES}", text.len()));
         }
 
         let path = self.path_for(plugin_id)?;
         let dir = path.parent().expect("path_for always joins at least one component");
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
 
-        // Written alongside and renamed rather than truncated in place. A
-        // plugin killed mid-write would otherwise leave a half-document that
-        // reads back as malformed, costing the user every setting they had
-        // rather than the one they were changing. `rename` is atomic within a
-        // directory, which is why the temporary file sits in the same one.
+        // Written aside and renamed: a plugin killed mid-write must not cost every setting.
         let tmp = path.with_extension("json.new");
         std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 
-/// Answer one already-authorised `settings.*` call.
-///
-/// `plugin_id` is Cordial's own record of which process is on the other end of
-/// the pipe. There is deliberately no id parameter on these methods: a request
-/// naming another plugin reads and writes the caller's own document, because
-/// the namespace is not something this call takes an argument for. That is the
-/// whole of the isolation between one plugin's settings and another's, and it
-/// is why it is expressed as an absent parameter rather than as a check that
-/// could be reordered away.
+/// Answer one authorised `settings.*` call. `plugin_id` is Cordial's record of the process
+/// on the pipe. The methods take no id: that absent parameter is the whole isolation between
+/// plugins' settings.
 pub fn serve(store: Option<&Store>, plugin_id: &str, req: &Request) -> Response {
     let Some(store) = store else {
         // No profile means no file, and saying so beats answering `Ok` with
@@ -158,10 +97,7 @@ pub fn serve(store: Option<&Store>, plugin_id: &str, req: &Request) -> Response 
         // list of afternoons lost to a stub that reported success.
         return Response::Error {
             id: req.id,
-            message: format!(
-                "{} needs an open profile; this Cordial has no settings store",
-                req.method
-            ),
+            message: format!("{} needs an open profile; this Cordial has no settings store", req.method),
         };
     };
     match req.method.as_str() {
@@ -174,29 +110,15 @@ pub fn serve(store: Option<&Store>, plugin_id: &str, req: &Request) -> Response 
                 Ok(()) => Response::Ok { id: req.id, result: serde_json::Value::Null },
                 Err(message) => Response::Error { id: req.id, message },
             },
-            None => Response::Error {
-                id: req.id,
-                message: "settings.set needs a settings object".into(),
-            },
+            None => Response::Error { id: req.id, message: "settings.set needs a settings object".into() },
         },
-        other => Response::Error {
-            id: req.id,
-            message: format!("{other:?} is not a settings method"),
-        },
+        other => Response::Error { id: req.id, message: format!("{other:?} is not a settings method") },
     }
 }
 
-/// The handshake line, carrying this plugin's settings so the common case
-/// costs no round trip.
-///
-/// `settings` is `null` when the plugin does not hold `settings.read` or when
-/// there is no profile, and `{}` when it holds the capability and has saved
-/// nothing yet. The two are worth telling apart: the first means "ask the user
-/// for the capability", the second means "you are new here".
-///
-/// Delivering the document to a plugin that was never granted `settings.read`
-/// would be routing around the broker on the one path where the plugin made no
-/// request to check.
+/// The handshake line, carrying this plugin's settings to save a round trip. `settings` is
+/// `null` without `settings.read` or a profile, `{}` when nothing is saved. **Never deliver
+/// it without the capability:** the broker sees no request here.
 pub fn init_push(
     store: Option<&Store>,
     fields: &[crate::preferences::Declaration],
@@ -206,34 +128,24 @@ pub fn init_push(
     let settings = match (granted.contains(&Capability::SettingsRead), store) {
         (true, Some(store)) => match store.read(plugin_id) {
             Ok(document) => Some(document),
-            // Said out loud here, because a handshake carrying `null` is
-            // otherwise indistinguishable from a plugin that was never granted
-            // the capability, and the author would go looking for the wrong
-            // problem.
+            // Logged, or the `null` looks like a missing capability.
             Err(e) => {
-                println!("  plugin {plugin_id}: settings not delivered ({e})");
+                tracing::warn!(target: "plugins", "plugin {plugin_id}: settings not delivered ({e})");
                 None
             }
         },
         _ => None,
     };
-    // The user's answers to the questions this plugin's own manifest asked,
-    // complete and already validated (ADR-020). Rooted at the same profile
-    // directory, so it is derived from the settings store rather than passed
-    // separately -- two parameters that must name the same profile is a pair
-    // that can be handed different ones.
-    //
-    // `null` and `{}` are told apart here exactly as they are for `settings`
-    // above, and there is a third case: a plugin that declares no preferences
-    // has no page and gets `{}`, which is the truthful answer -- it has no
-    // answers because it asked nothing, not because it was refused.
+    // The validated answers to the manifest's preferences (ADR-096), from the same profile as the
+    // settings store so the two cannot be handed different ones. `null` and `{}` mean what they do
+    // above; a plugin declaring no preferences gets `{}`.
     let preferences = match (granted.contains(&Capability::SettingsRead), store) {
         (true, Some(store)) => {
             let prefs = crate::preferences::Store::new(store.profile_dir());
             match prefs.effective_for(plugin_id, fields) {
                 Ok(values) => Some(serde_json::to_value(values).unwrap_or_default()),
                 Err(e) => {
-                    println!("  plugin {plugin_id}: preferences not delivered ({e})");
+                    tracing::warn!(target: "plugins", "plugin {plugin_id}: preferences not delivered ({e})");
                     None
                 }
             }
@@ -251,10 +163,7 @@ mod tests {
     use super::*;
 
     fn scratch(tag: &str) -> Store {
-        let dir = std::env::temp_dir().join(format!("cordial-settings-test-{tag}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Store::new(dir)
+        Store::new(crate::scratch(tag))
     }
 
     fn call(method: &str, params: serde_json::Value) -> Request {
@@ -283,9 +192,7 @@ mod tests {
     #[test]
     fn a_document_survives_being_written_and_read_back() {
         let store = scratch("roundtrip");
-        store
-            .write("themer", &serde_json::json!({"accent": "teal", "panels": [1, 2]}))
-            .unwrap();
+        store.write("themer", &serde_json::json!({"accent": "teal", "panels": [1, 2]})).unwrap();
         let back = store.read("themer").unwrap();
         assert_eq!(back["accent"], "teal");
         assert_eq!(back["panels"], serde_json::json!([1, 2]));
@@ -340,11 +247,8 @@ mod tests {
 
     #[test]
     fn naming_another_plugin_in_the_request_reads_your_own_settings() {
-        // The proof that a plugin cannot read another plugin's settings. The
-        // request below asks for `victim` by every field name a settings API
-        // might plausibly have used; the answer must be the caller's own
-        // document, because the id is not a parameter. If `serve` ever grew
-        // one, `secret` would appear here.
+        // `victim` is named by every field a settings API might use, and the answer must still be
+        // the caller's own document.
         let store = scratch("namespace");
         store.write("victim", &serde_json::json!({"secret": "cookie"})).unwrap();
         store.write("thief", &serde_json::json!({"mine": true})).unwrap();
@@ -352,10 +256,7 @@ mod tests {
         let res = serve(
             Some(&store),
             "thief",
-            &call(
-                "settings.get",
-                serde_json::json!({"plugin": "victim", "id": "victim", "plugin_id": "victim"}),
-            ),
+            &call("settings.get", serde_json::json!({"plugin": "victim", "id": "victim", "plugin_id": "victim"})),
         );
         match res {
             Response::Ok { result, .. } => {
@@ -377,17 +278,10 @@ mod tests {
         let res = serve(
             Some(&store),
             "thief",
-            &call(
-                "settings.set",
-                serde_json::json!({"plugin": "victim", "settings": {"secret": "stolen"}}),
-            ),
+            &call("settings.set", serde_json::json!({"plugin": "victim", "settings": {"secret": "stolen"}})),
         );
         assert!(matches!(res, Response::Ok { .. }), "{res:?}");
-        assert_eq!(
-            store.read("victim").unwrap()["secret"],
-            "cookie",
-            "the victim's document must be untouched"
-        );
+        assert_eq!(store.read("victim").unwrap()["secret"], "cookie", "the victim's document must be untouched");
         assert_eq!(store.read("thief").unwrap()["secret"], "stolen");
     }
 

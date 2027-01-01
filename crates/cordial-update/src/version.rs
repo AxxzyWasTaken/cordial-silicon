@@ -1,56 +1,11 @@
-//! Asking Roblox what the current build is.
+//! Asking Roblox what the current build is, never synchronously: a slow network must delay the
+//! answer and not the window.
 //!
-//! One GET against `clientsettingscdn.roblox.com/v2/client-version/<binaryType>`.
-//! It costs nothing and Sober doing it every launch is not the waste it looks
-//! like; the mistake would be doing it *synchronously*, where a slow or absent
-//! network delays the window rather than the answer.
-//!
-//! ## What this endpoint actually answers, measured 2026-08-02
-//!
-//! | binaryType | answer |
-//! |---|---|
-//! | `WindowsPlayer` | 200 `{"version":"0.732.23.7321040","clientVersionUpload":"version-145f189a6a974303","bootstrapperVersion":""}` |
-//! | `MacPlayer` | 200, same shape |
-//! | `WindowsStudio64` | 200, same shape |
-//! | `AndroidApp` | **500** `{"errors":[{"code":3,"message":"Error while fetching version information."}]}` |
-//! | `iOSApp` | 500, the same error |
-//! | `UWPApp` | 500, the same error |
-//! | `AndroidPlayer`, `AndroidStudio` | 400 `{"errors":[{"code":2,"message":"Invalid binaryType."}]}` |
-//!
-//! Two things follow, and the first one contradicts what
-//! `docs/design/updating-roblox.md` assumed when it was written.
-//!
-//! **`AndroidApp` is the right name and Roblox serves no version for it.** The
-//! 400/500 split is the discriminator: an unrecognised name is refused as a bad
-//! name, and `AndroidApp` is not refused — it is accepted and then fails to
-//! produce a version, exactly as the other two store-distributed platforms do.
-//! So this is not a name to go hunting for; it is an endpoint that does not
-//! cover the platforms Roblox ships through an app store. `AndroidApp` is also
-//! the name `client_settings` already established for the settings document on
-//! the same host, by the same 400-versus-200 experiment.
-//!
-//! **The version check for the Android build therefore fails today**, and it
-//! fails saying so. That is the required behaviour rather than a gap: ADR-015
-//! accepts that version endpoints are Roblox's to change without notice and
-//! requires a message naming what could not be reached instead of something that
-//! appears to work. A check that quietly reported "up to date" would be the
-//! stub-that-lies AGENTS.md is about — the user would be told they were current
-//! while Roblox refused their build server-side.
-//!
-//! [`changelog`](crate::changelog) is the half that does work for Android:
-//! Roblox's release notes name the engine major, and the engine major is the
-//! number the client reports about itself.
-//!
-//! **Re-measured 2026-08-20.** `AndroidApp` still answers 500 with the same
-//! body; `WindowsPlayer` now answers `0.735.0.7351131`, so the endpoint is live
-//! and this is not an outage that happened to be caught twice.
-//!
-//! What has changed is the *other* operand. [`engine`](crate::engine) reads the
-//! installed engine's version out of `libroblox.so`, so "which build is here"
-//! no longer depends on this endpoint answering — on the build in this cache it
-//! reads 2.734.0.917 against release notes for 734. This endpoint would still be
-//! the better answer if it worked, because it names what Roblox is serving
-//! rather than what is installed, and it is left wired for the day it does.
+//! **Roblox serves no version for the Android build** (`AndroidApp` answers 500, an unknown
+//! name 400; see [`docs/design/updating-roblox.md`](../../../docs/design/updating-roblox.md)), so
+//! the check fails and says so, naming the URL (ADR-015), rather than reporting "up to date".
+//! Meanwhile [`changelog`](crate::changelog) gives the newest engine major and
+//! [`engine`](crate::engine) the installed version.
 
 use crate::http;
 use crate::Unreachable;
@@ -75,41 +30,21 @@ pub struct ClientVersion {
 }
 
 impl ClientVersion {
-    /// The engine major — `732` out of `0.732.23.7321040`.
-    ///
-    /// This is the number worth carrying around: it is what Roblox's release
-    /// notes are titled by, and it is what the engine reports about itself
-    /// (`Version=732` in `docs/traces/waydroid-roblox-startup.log.gz`). The
-    /// fourth component is a build number and the first has been `0` for the
-    /// whole life of this project.
+    /// The engine major, `732` out of `0.732.23.7321040`: what release notes are titled by and
+    /// what the engine reports about itself.
     pub fn major(&self) -> Option<u32> {
         major_of(&self.version)
     }
 }
 
-/// `0.732.23.7321040` -> `732`.
-/// A version as comparable numbers.
-///
-/// **String comparison is wrong here and quietly so**: lexically `"2.734.9"`
-/// beats `"2.734.10"`, and the sources disagree on shape anyway -- the engine
-/// records `2.734.0.917` while a mirror says `2.734.917`. Anything numeric is
-/// compared and anything else ignored, rather than guessed at.
+/// A version as comparable numbers, ignoring anything that is not a number. String comparison is
+/// wrong: lexically `"2.734.9"` beats `"2.734.10"`.
 pub fn numeric(version: &str) -> Vec<u64> {
     version.split(|c: char| !c.is_ascii_digit()).filter_map(|p| p.parse().ok()).collect()
 }
 
-/// The two numbers that identify a Roblox build: its major, and its build.
-///
-/// **Comparing the components element-wise is wrong**, and quietly so, because
-/// the two sources that have to be compared do not agree on how many there
-/// are. The engine records `2.734.0.917` and the mirror says `2.734.917` for
-/// the same build; element-wise that reads 0 against 917 at the third position
-/// and calls the identical build an update. Measured against those exact two
-/// strings, which is how it was found.
-///
-/// The major is the second component in both shapes and the build is the last
-/// in both, so those are the two that carry meaning. Everything between them
-/// is padding that differs by source.
+/// A build's major (second component) and build (last). Do not compare element-wise: the engine
+/// says `2.734.0.917` and the mirror `2.734.917` for one build.
 pub(crate) fn major_and_build(version: &str) -> Option<(u64, u64)> {
     let parts = numeric(version);
     match parts.len() {
@@ -118,11 +53,8 @@ pub(crate) fn major_and_build(version: &str) -> Option<(u64, u64)> {
     }
 }
 
-/// Whether two version strings name one build, whichever source wrote each.
-///
-/// For the Version page, which lists the mirror's `2.738.1397` beside the
-/// store's `2.738.0.1397` and must not offer to download a build it already
-/// keeps. Unreadable on either side is not a match.
+/// Whether two version strings name one build, so the Version page does not offer the mirror's
+/// `2.738.1397` when the store keeps `2.738.0.1397`. Unreadable is not a match.
 pub fn same_build(a: &str, b: &str) -> bool {
     match (major_and_build(a), major_and_build(b)) {
         (Some(x), Some(y)) => x == y,
@@ -130,10 +62,7 @@ pub fn same_build(a: &str, b: &str) -> bool {
     }
 }
 
-/// Is `candidate` a newer build than `installed`?
-///
-/// Both or nothing: an unknown installed version is not an old one, and a
-/// version neither shape can be read from is not a comparison.
+/// Is `candidate` a newer build than `installed`? Unreadable on either side is not newer.
 pub fn is_newer(candidate: &str, installed: &str) -> bool {
     match (major_and_build(candidate), major_and_build(installed)) {
         (Some(there), Some(here)) => there > here,
@@ -141,17 +70,13 @@ pub fn is_newer(candidate: &str, installed: &str) -> bool {
     }
 }
 
+/// `0.732.23.7321040` -> `732`.
 pub fn major_of(version: &str) -> Option<u32> {
     version.split('.').nth(1)?.parse().ok()
 }
 
-/// Ask about the Android build.
-///
-/// Expected to fail at the time of writing — see the module documentation. It
-/// is written and wired anyway rather than left out, because the endpoint is
-/// the one Roblox would serve an Android version from if it served one, and a
-/// fetcher that has to be built the day it starts working is a fetcher nobody
-/// has ever run.
+/// Ask about the Android build. Expected to fail today (see the module documentation), and wired
+/// anyway so it is exercised when Roblox starts serving one.
 pub fn check() -> Result<ClientVersion, Unreachable> {
     check_binary_type(ANDROID)
 }
@@ -162,21 +87,14 @@ pub fn check_binary_type(binary_type: &str) -> Result<ClientVersion, Unreachable
     parse(&body).map_err(|why| Unreachable::Malformed { url, why })
 }
 
-/// Read the endpoint's success body.
-///
-/// Separate from the request so the shape can be tested against the bodies in
-/// the table above without a network, which is the only way this parser stays
-/// pinned to something observed rather than to something remembered.
+/// Read the endpoint's success body. Separate from the request so it can be tested against
+/// observed bodies.
 pub fn parse(body: &str) -> Result<ClientVersion, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("not JSON: {e}"))?;
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("not JSON: {e}"))?;
     // Roblox's error bodies are also valid JSON with a 200-shaped content type,
     // so an absent `version` is named as such rather than reported as a parse
     // failure.
-    let version = value
-        .get("version")
-        .and_then(|v| v.as_str())
-        .ok_or("no \"version\" string in the reply")?;
+    let version = value.get("version").and_then(|v| v.as_str()).ok_or("no \"version\" string in the reply")?;
     let upload = value
         .get("clientVersionUpload")
         .and_then(|v| v.as_str())
@@ -208,9 +126,9 @@ mod tests {
     use super::*;
 
     /// Copied from the wire on 2026-08-02, byte for byte.
-    const WINDOWS_PLAYER: &str = r#"{"version":"0.732.23.7321040","clientVersionUpload":"version-145f189a6a974303","bootstrapperVersion":""}"#;
-    const ANDROID_APP_500: &str =
-        r#"{"errors":[{"code":3,"message":"Error while fetching version information."}]}"#;
+    const WINDOWS_PLAYER: &str =
+        r#"{"version":"0.732.23.7321040","clientVersionUpload":"version-145f189a6a974303","bootstrapperVersion":""}"#;
+    const ANDROID_APP_500: &str = r#"{"errors":[{"code":3,"message":"Error while fetching version information."}]}"#;
 
     #[test]
     fn the_success_shape_is_the_one_that_was_observed() {
@@ -240,11 +158,7 @@ mod tests {
         // ADR-015 requires this in as many words. The assertion is on the
         // rendered message rather than the variant, because the message is what
         // reaches whoever has to fix the endpoint.
-        let e = Unreachable::Status {
-            url: format!("{ENDPOINT}{ANDROID}"),
-            status: 500,
-            body: ANDROID_APP_500.into(),
-        };
+        let e = Unreachable::Status { url: format!("{ENDPOINT}{ANDROID}"), status: 500, body: ANDROID_APP_500.into() };
         let shown = e.to_string();
         assert!(shown.contains("clientsettingscdn.roblox.com"), "{shown}");
         assert!(shown.contains("AndroidApp"), "{shown}");

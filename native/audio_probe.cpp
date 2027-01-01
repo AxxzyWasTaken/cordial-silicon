@@ -1,25 +1,6 @@
-// Drives Cordial's audio backend the way Roblox drives it, so that "audio
-// works" can be a measurement rather than a reading of the code.
-//
-// Everything about this backend that had been established before this file
-// existed was established by reading it. `pipewire_backend_test.cpp` checks the
-// one piece that can be checked with no session at all (the underrun fill), and
-// that is deliberately all it checks. The remaining questions — does an OpenSL
-// buffer enqueued by the caller reach the host's default sink, does the drain
-// callback fire, does the device list match what the session actually has, and
-// above all does the microphone close when recording stops — cannot be answered
-// without a live PipeWire session, and were therefore not answered at all.
-//
-// `record-interlock` (added 2026-08-28) answers a fifth: does a second capture
-// owner get refused while a first is already recording, now that
-// `CaptureStream::open()` enforces that process-wide. See its own comment.
-//
-// This binary answers them. It links `opensles.cpp` and `pipewire_backend.cpp`
-// and calls `slCreateEngine` through the same C entry point the engine links
-// against, using the same Khronos vtable layouts, so what it exercises is the
-// real path and not a friendlier one alongside it.
-//
-// Built out of tree on purpose, and never by `cargo build`:
+// Drives Cordial's audio backend the way Roblox does, through `slCreateEngine`
+// and the Khronos vtables, so "audio works" is a measurement. It needs a live
+// PipeWire session and makes a real stream, so `cargo build` never builds it:
 //
 //     clang++ -std=c++17 -DCORDIAL_HAVE_PIPEWIRE=1 \
 //         -I/usr/include/pipewire-0.3 -I/usr/include/spa-0.2 \
@@ -27,29 +8,11 @@
 //         native/alsa_backend.cpp native/pulse_backend.cpp native/oss_backend.cpp \
 //         native/aaudio_input_callback.cpp native/audio_probe.cpp -ldl -lpthread -o /tmp/audio_probe
 //
-// The three backend files on the second line are not optional even though
-// this probe only ever exercises PipeWire: `pipewire_backend.cpp`'s own
-// `effective_backend_name`/`host_backend_available`/`make_output_stream` call
-// straight through to `pulse_available`/`alsa_available`/`oss_available` and
-// their `make_*_stream` counterparts (ADR-023's fallback chain), so without
-// them the link fails on those symbols rather than on anything PipeWire-shaped
-// — caught by actually running this command on 2026-08-28, not by reading it.
+// All the backend files are needed to link (ADR-023's fallback chain).
 //
-// It needs a running PipeWire session and it makes a real stream appear in it,
-// which is exactly why it must not run as part of an ordinary build.
-//
-// ------------------------------------------------------------------------
-// On making a noise
-// ------------------------------------------------------------------------
-//
-// A verification harness for this backend once put a tone through a
-// developer's speakers, which is why `pipewire_backend_test.cpp` refuses to
-// touch a session at all. This one has to, so `play` defaults to an amplitude
-// of 1/512 of full scale — about -54 dBFS, inaudible at any sane desktop
-// volume. That is still hundreds of times the noise floor of a sink monitor,
-// which is digitally exact zero when nothing is playing, so the measurement
-// does not need the loudness the ear would. `--amplitude` can raise it; there
-// is no reason to.
+// `play` defaults to 1/512 of full scale, about -54 dBFS: inaudible, and still
+// far above a sink monitor's exact zero. Do not raise it: a louder tone is
+// audible on real speakers.
 
 #include <algorithm>
 #include <atomic>
@@ -64,16 +27,14 @@
 #include <thread>
 #include <vector>
 
+#include "cordial_log_probe.h"
 #include "pipewire_backend.h"
 
 // ---------------------------------------------------------------- SL surface
 //
-// The subset of OpenSL ES 1.0.1 and its Android extension this probe calls,
-// declared here rather than shared with `opensles.cpp`: that file keeps its
-// object model in an anonymous namespace, and the point of this probe is to
-// reach it only through the linkage Roblox has — the exported `slCreateEngine`
-// and the exported `SL_IID_*` data symbols. A layout mistake here would show up
-// as a crash or a rejected call, not as a silently different code path.
+// Declared here rather than shared with `opensles.cpp`, so the probe reaches it
+// only through the linkage Roblox has: the exported `slCreateEngine` and
+// `SL_IID_*` symbols.
 
 using SLuint8 = uint8_t;
 using SLint16 = int16_t;
@@ -272,10 +233,8 @@ namespace {
 
 void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
-/// Prints and flushes: every line this probe writes is a marker something
-/// outside the process (a `pw-dump` sampler, a `pw-record` capture) is being
-/// lined up against, so a line sitting in a buffer is a line that lies about
-/// when the thing it describes happened.
+/// Prints and flushes: outside observers line captures up against these markers,
+/// so a buffered line would lie about when.
 void mark(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void mark(const char* fmt, ...) {
     va_list ap;
@@ -286,13 +245,24 @@ void mark(const char* fmt, ...) {
     std::fflush(stdout);
 }
 
-/// Runs `$AUDIO_PROBE_SNAPSHOT <label>` through `sh -c` when that variable is
-/// set, and does nothing when it is not. The probe prints markers for an outside
-/// observer to line up against, but a `pw-dump` taken from another process a
-/// moment after a marker is a guess about timing; this makes the observer run at
-/// the marker, with the stream known to be open, so what it reads is the state
-/// the line above describes. It is how the microphone picker's "the stream
-/// landed on the source that was chosen" claim is read out of PipeWire's links.
+/// Set by `--ticks`, for `tools/audio-restart-e2e.py`.
+bool g_ticks = false;
+
+/// Plays for `seconds`, and with `--ticks` prints how far the stream has been
+/// consumed twice a second, so an observer can see it stop and start again.
+void play_for(double seconds, const std::atomic<uint64_t>& consumed) {
+    if (!g_ticks) {
+        sleep_ms(static_cast<int>(seconds * 1000));
+        return;
+    }
+    for (int i = 0; i < static_cast<int>(seconds * 2); ++i) {
+        sleep_ms(500);
+        mark("TICK %llu", static_cast<unsigned long long>(consumed.load()));
+    }
+}
+
+/// Runs `$AUDIO_PROBE_SNAPSHOT <label>` through `sh -c` if set, so an observer
+/// such as `pw-dump` runs at the marker, with the stream known to be open.
 void snapshot(const char* label) {
     const char* cmd = std::getenv("AUDIO_PROBE_SNAPSHOT");
     if (!cmd || !*cmd) return;
@@ -327,19 +297,13 @@ bool create_engine() {
 
 // ------------------------------------------------------------------ devices
 
-/// Drives `set_output_device` the way the live-settings socket does, one sink
-/// after another while a stream is playing, and says when each change has had
-/// time to settle so that an outside observer (`tools/audio-switch-e2e.py`, which
-/// reads the links out of `pw-dump`) knows when to look.
+/// Drives `set_output_device` across sinks while a stream plays, marking when
+/// each change has settled so an observer (`tools/audio-switch-e2e.py`, reading
+/// `pw-dump` links) knows when to look. The probe cannot check it itself: the
+/// stream's own view can say "moved" when nothing has.
 ///
-/// The probe cannot check the result itself: what matters is where PipeWire has
-/// linked the stream, and the stream's own view of that is exactly the reading
-/// that said "moved" while nothing had -- `pw_stream_update_properties` returned
-/// success and the link stayed put.
-///
-/// An empty step is the system default and is played at zero amplitude, so a
-/// check of "back to default" never makes a sound on whatever the desktop's
-/// default output happens to be.
+/// An empty step is the system default, played at zero amplitude so it makes no
+/// sound on the desktop's output.
 template <typename SetAmplitude>
 bool run_switch_steps(const std::vector<std::string>& steps, double hold_seconds,
                       double amplitude, SetAmplitude set_amplitude) {
@@ -372,11 +336,8 @@ int cmd_devices() {
              d.is_source ? "source" : "sink  ", d.is_default ? " DEFAULT" : "        ",
              d.node_name.c_str(), d.description.c_str(), d.nick.c_str(), d.object_path.c_str());
     }
-    // The invariant the whole privacy rule rests on, checked on the live
-    // session rather than by construction: listing microphones must not open
-    // one. `pipewire_backend_test.cpp` pins the same property with no session
-    // at all; this is the version that could actually catch a regression in
-    // `enumerate_devices` itself.
+    // Listing microphones must not open one; checked here on a live session,
+    // and with none in `pipewire_backend_test.cpp`.
     mark("active_capture_streams after enumeration = %u", cordial::audio::active_capture_streams());
     return devices.empty() ? 1 : 0;
 }
@@ -489,7 +450,7 @@ int cmd_play(double seconds, double amplitude, double hz, bool silent,
 
     bool switched_ok = true;
     if (switch_steps.empty()) {
-        sleep_ms(static_cast<int>(seconds * 1000));
+        play_for(seconds, g_feeder.drains);
     } else {
         switched_ok = run_switch_steps(switch_steps, seconds, amplitude,
                                        [](double a) { g_feeder.amplitude = a; });
@@ -507,10 +468,8 @@ int cmd_play(double seconds, double amplitude, double hz, bool silent,
 
 // ----------------------------------------------------------------- recording
 
-/// Counts the buffers the recorder hands back and how loud they were. Peak
-/// rather than a sample dump: the question this answers is "did real samples
-/// arrive from a real microphone", and a room's noise floor answers it without
-/// anything being recorded that anyone would want to keep.
+/// Counts returned buffers and their peak: enough to show real samples arrived,
+/// without recording anything worth keeping.
 struct RecordSink {
     SLAndroidSimpleBufferQueueItf queue = nullptr;
     std::vector<std::vector<int16_t>> buffers;
@@ -573,10 +532,8 @@ int cmd_record(double seconds) {
     mark("recorder GetInterface(SL_IID_ANDROIDSIMPLEBUFFERQUEUE) -> %u", r);
     if (!record || !queue) return 1;
 
-    // Realized but not started. This is the state a "muted but open" backend
-    // would be indistinguishable from and the one an outside observer must see
-    // nothing in: the pause here is long enough for a `pw-dump` sampler to
-    // catch it.
+    // Realized but not started, where an outside observer must see no capture
+    // node; the pause lets a `pw-dump` sampler catch it.
     mark("IDLE-BEGIN realized, not recording (capture streams open: %u)",
          cordial::audio::active_capture_streams());
     sleep_ms(3000);
@@ -596,7 +553,13 @@ int cmd_record(double seconds) {
     // Long enough for the session manager to have linked the new node.
     sleep_ms(700);
     snapshot("opensl-open");
-    sleep_ms(static_cast<int>(seconds * 1000));
+    play_for(seconds, g_sink.filled);
+    if (g_ticks) {
+        // The restart test wants one long recording, not the pause below.
+        (*recorder)->Destroy(recorder);
+        (*g_engine_obj)->Destroy(g_engine_obj);
+        return cordial::audio::active_capture_streams() == 0 ? 0 : 1;
+    }
 
     if (g_switch_source_set) {
         // The live path the Settings row uses: re-aim the stream that is open.
@@ -645,18 +608,9 @@ int cmd_record(double seconds) {
 
 // ------------------------------------------------------ the interlock, live
 //
-// Review found that `opensles.cpp`'s `AudioRecorderObject` and
-// `audio_classes.cpp`'s `WebRtcAudioRecord` each open their own
-// `CaptureStream` with no shared state between them, so nothing stopped two
-// concurrent microphone captures. The fix lives in `CaptureStream::open()`
-// itself — refuse a second stream while `g_open_capture_streams` is already
-// nonzero — because that is the one place every capture owner in this file
-// funnels through, OpenSL's recorder and WebRTC's alike. This exercises that
-// primitive directly: real Android's own `AudioRecorderObject` for the first
-// stream (the same object `cmd_record` above drives), and a bare
-// `cordial::audio::CaptureStream` standing in for `WebRtcAudioRecord`'s own
-// member for the second, since `audio_classes.cpp`'s jnivm hooks are not
-// reachable from this probe without a JVM.
+// `CaptureStream::open()` refuses a second stream. This exercises that with the
+// OpenSL recorder for the first and a bare `CaptureStream` for the second,
+// standing in for `WebRtcAudioRecord`, whose jnivm hooks need a JVM.
 int cmd_record_interlock() {
     if (!create_engine()) return 1;
 
@@ -724,12 +678,8 @@ int cmd_record_interlock() {
 
 // ------------------------------------------------ stopping from the callback
 //
-// The one recorder path that cannot be reached by driving the API politely
-// from the outside, and the one that used to end the process. An OpenSL caller
-// that wants N buffers stops the recorder from inside the buffer callback,
-// which arrives on the pump thread — where a naive `stop` joins that thread to
-// itself and `std::terminate` follows. Exercised here because "it does not
-// crash" is not a property worth asserting from a reading of the code.
+// An OpenSL caller that wants N buffers stops from inside the buffer callback,
+// on the pump thread, where a naive join is `std::terminate`.
 
 struct SelfStop {
     SLRecordItf record = nullptr;
@@ -813,26 +763,13 @@ int cmd_record_selfstop() {
 
 // ----------------------------------------------------- the AAudio capture path
 //
-// Reached the way the guest reaches it: `aaudio.cpp` exports nothing as an ELF
-// symbol, only a name/address table that `symtab.rs` turns into a virtual
-// `libaaudio.so`, so this looks its entry points up in that same table. What
-// runs below is therefore the real bridge and not a friendlier copy of it.
+// Reached through the symbol table `symtab.rs` turns into `libaaudio.so`, as the
+// guest does. It checks that there is no capture node between `openStream` and
+// `requestStart`, that it goes on stop and on pause, and whether the frames
+// contain anything.
 //
-// The questions this answers, none of which can be answered by reading the
-// code, and two of which no Roblox run can answer either — voice chat has
-// never worked on this client, so waiting for FMOD to open an input stream is
-// waiting for a thing that may never happen:
-//
-//   1. Does a PipeWire capture node exist between `openStream` and
-//      `requestStart`? It must not.
-//   2. Does it go away on `requestStop`, and on `requestPause`? It must.
-//   3. Do the frames that come back contain anything? A capture stream linked
-//      to the wrong node, or to a muted source, delivers zeroes forever and
-//      every other reading in this list is perfectly happy about it.
-//
-// Run it with `pw-cli ls Node` or `wpctl status` in another terminal; the
-// IDLE/RECORDING/STOPPED marks are spaced so a once-a-second sampler catches
-// each state.
+// Watch with `pw-cli ls Node` or `wpctl status`; the state marks are spaced for
+// a once-a-second sampler.
 
 extern "C" {
 struct CordialAAudioSymbol {
@@ -1012,13 +949,8 @@ int cmd_aaudio_record(double seconds) {
         mark("FAIL far fewer frames than the reported rate implies");
         ok = false;
     }
-    // Reported separately from the pass/fail below, and deliberately not
-    // folded into it. The lifetime invariants are the thing this command can
-    // decide on its own; whether anything was making a noise is a fact about
-    // the room, and a quiet room is not a bug. Say the number and let the
-    // reader judge it — with the caveat that a *connected* stream reads
-    // exactly 0.00000 when its source is silent, so a zero here answers
-    // nothing about whether samples are being carried.
+    // Not part of pass/fail: a quiet room is not a bug, and a connected stream
+    // reads exactly 0.00000 when its source is silent.
     mark("SIGNAL peak %.5f of full scale (0.00000 means the source was silent, which is not "
          "the same as the path working)", peak);
 
@@ -1073,14 +1005,8 @@ int cmd_aaudio_record(double seconds) {
     return ok ? 0 : 1;
 }
 
-/// The output half, so that a change to the capture side cannot quietly break
-/// playback without anything noticing.
-///
-/// Roblox's own AAudio playback needs a signed-in client in a place, which is
-/// a slow and occasionally unavailable way to find out that a getter started
-/// returning the wrong number. This installs a data callback that generates a
-/// tone at the amplitude the header argues for and lets `CallbackStream` pull
-/// it, which is the same path FMOD's callback takes.
+/// The output half: a generated tone pulled by `CallbackStream`, the path FMOD's
+/// callback takes, without needing a signed-in client in a place.
 struct AAudioTone {
     double phase = 0.0;
     double step = 0.0;
@@ -1133,10 +1059,8 @@ int cmd_aaudio_play(double seconds, double amplitude, double hz,
     r = aa::requestStart(stream);
     mark("requestStart -> %d", r);
     if (!switch_steps.empty()) {
-        // A sequence of sink changes instead of a fixed-length play. The frame
-        // count below still has to come out at the negotiated rate across all of
-        // them: a stream that was torn down and rebuilt to change sink would
-        // show a gap, and this one is not meant to.
+        // Sink changes instead of a fixed play. The frame count must still match
+        // the negotiated rate: a rebuilt stream would show a gap.
         const auto began = std::chrono::steady_clock::now();
         const bool moved = run_switch_steps(switch_steps, seconds, amplitude,
                                             [](double a) { g_aaudio_tone.amplitude = a; });
@@ -1152,7 +1076,7 @@ int cmd_aaudio_play(double seconds, double amplitude, double hz,
         mark(ok ? "AAUDIO-SWITCH PASS" : "AAUDIO-SWITCH FAIL");
         return ok ? 0 : 1;
     }
-    sleep_ms(static_cast<int>(seconds * 1000));
+    play_for(seconds, g_aaudio_tone.frames);
     const uint64_t frames = g_aaudio_tone.frames.load();
     mark("PLAYED %llu frame(s) in %.1f s (%.0f a second; the negotiated rate is %d), xruns %d",
          static_cast<unsigned long long>(frames), seconds, frames / seconds, rate,
@@ -1207,6 +1131,7 @@ int main(int argc, char** argv) {
         if (a == "--seconds" && i + 1 < argc) seconds = std::atof(argv[++i]);
         else if (a == "--amplitude" && i + 1 < argc) amplitude = std::atof(argv[++i]);
         else if (a == "--hz" && i + 1 < argc) hz = std::atof(argv[++i]);
+        else if (a == "--ticks") g_ticks = true;
         // Repeatable; an empty value is the system default.
         else if (a == "--switch" && i + 1 < argc) steps.push_back(argv[++i]);
         else if (a == "--switch-source" && i + 1 < argc) {
@@ -1227,7 +1152,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                   "usage: audio_probe devices|play|silence|record|record-interlock|"
                   "record-selfstop|aaudio-play|aaudio-record|aaudio-record-never "
-                  "[--seconds N] [--amplitude A] [--hz F] [--switch SINK]... "
+                  "[--seconds N] [--amplitude A] [--hz F] [--ticks] [--switch SINK]... "
                   "[--switch-source SOURCE]\n");
     return 2;
 }

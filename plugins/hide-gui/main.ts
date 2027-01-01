@@ -37,7 +37,7 @@ let onPush: (p: { event: string; payload: any }) => void = () => {};
 (async () => {
   let buf = "";
   for await (const chunk of Deno.stdin.readable) {
-    buf += dec.decode(chunk);
+    buf += dec.decode(chunk, { stream: true });
     let i: number;
     while ((i = buf.indexOf("\n")) >= 0) {
       const line = buf.slice(0, i);
@@ -117,7 +117,7 @@ if (raw === "") {
   );
 }
 
-// `{values: {...}}` is what `plugin_host.rs`'s `flags.set` requires; it refuses
+// `{values: {...}}` is what `cordial-plugin-host`'s `flags.set` requires; it refuses
 // anything else with "flags.set needs a values object".
 const set = await call("flags.set", {
   values: group === null ? {} : { DFIntCanHideGuiGroupId: group },
@@ -132,7 +132,9 @@ if (set.status !== "ok") {
       (set.message ? ` (${set.message})` : ""),
   );
 } else if (group === null) {
-  await log("interface hiding turned off; the flag is cleared at the next launch.");
+  await log(
+    "interface hiding turned off; the flag is cleared at the next launch.",
+  );
 } else {
   await log(
     `interface hiding will use group ${group} from the next launch. The shortcuts ` +

@@ -68,21 +68,24 @@ fn main() {
     println!("cargo:rustc-link-lib=dylib=rt");
 
     // Watched recursively by directory, for the reason
-    // cordial-linker-sys/build.rs gives: an unwatched source compiles
+    // cordial-native/build.rs gives: an unwatched source compiles
     // nothing and links the previous archive.
     println!("cargo:rerun-if-changed={}", manifest.join("native").display());
     println!("cargo:rerun-if-changed={}", dynarmic.join("src").display());
+    // The compiler-cache selection, as cordial-native/build.rs explains.
+    println!("cargo:rerun-if-changed={}", root.join("cmake").display());
+    println!("cargo:rerun-if-env-changed=CORDIAL_COMPILER_CACHE");
+    println!("cargo:rerun-if-env-changed=CMAKE_C_COMPILER_LAUNCHER");
+    println!("cargo:rerun-if-env-changed=CMAKE_CXX_COMPILER_LAUNCHER");
 
     build_test_guest(&manifest);
 }
 
 /// Compiles `tests/guest/*.c` into one flat arm64 image the tests map and run.
 ///
-/// Compiled rather than hand-assembled so that the variadic calls, the
-/// callback and the LL/SC loops the tests exercise are the ones a real AAPCS64
-/// compiler emits -- the point of M1 is to find where the design's reading of
-/// the ABI is wrong, and hand-written guest code would only encode the same
-/// reading twice.
+/// Compiled rather than hand-assembled: the point of the tests is to find where
+/// the design misreads AAPCS64, and hand-written guest code would encode the
+/// same reading.
 fn build_test_guest(manifest: &Path) {
     let src = manifest.join("tests/guest");
     println!("cargo:rerun-if-changed={}", src.display());
@@ -94,23 +97,21 @@ fn build_test_guest(manifest: &Path) {
         // Ubuntu installs the LLVM tools unsuffixed only beside clang itself.
         let clang = which("clang")?;
         let beside = std::fs::canonicalize(&clang).ok()?.with_file_name(name);
-        if beside.exists() { Some(beside) } else { which(name) }
+        if beside.exists() {
+            Some(beside)
+        } else {
+            which(name)
+        }
     };
-    // The image is only for this crate's tests, and a packaging build that
-    // never runs them should not need an arm64-capable clang, lld and the
-    // LLVM binutils for it. The Flatpak SDK's clang is the case that found
-    // this: it is built for x86 only, and rejects `--target=aarch64-linux-gnu`
-    // with "No available targets are compatible". So anything missing leaves
-    // the library alone and the tests that run the image ignored, with this
-    // warning saying why. They used to fail to compile instead, which made
-    // `cargo test --workspace` from a checkout fail for want of a tool only
-    // these tests use. CI's test job has all of it.
-    //
-    // The ignored tests still compile, so they need every `GUEST_*` name: the
-    // sources' `guest_*` identifiers, a superset of the image's symbols that
-    // includes the ones defined in inline assembly, each as 0.
+    // The image is only for this crate's tests, and a packaging build should not
+    // need an arm64-capable clang, lld and llvm for it (the Flatpak SDK's clang
+    // is x86 only). So anything missing leaves the library alone, warns, and
+    // ignores the tests that run the image. Ignored tests still compile, so
+    // every `guest_*` name in the sources is defined, as 0.
     let skip = |why: String| {
-        println!("cargo:warning=cordial-guest's arm64 test image was not built ({why}); the tests that run it are ignored");
+        println!(
+            "cargo:warning=cordial-guest's arm64 test image was not built ({why}); the tests that run it are ignored"
+        );
         println!("cargo:rustc-cfg=cordial_guest_no_image");
         std::fs::write(&bin, b"").unwrap();
         let mut names = std::collections::BTreeSet::new();
@@ -118,7 +119,7 @@ fn build_test_guest(manifest: &Path) {
             let text = std::fs::read_to_string(src.join(format!("{name}.c"))).unwrap();
             let mut rest = text.as_str();
             while let Some(i) = rest.find("guest_") {
-                let boundary = rest[..i].chars().next_back().map_or(true, |c| !(c.is_ascii_alphanumeric() || c == '_'));
+                let boundary = rest[..i].chars().next_back().is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
                 let tail = &rest[i..];
                 let end = tail.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(tail.len());
                 if boundary {
@@ -141,14 +142,25 @@ fn build_test_guest(manifest: &Path) {
     for name in ["m1", "code"] {
         let obj = out.join(format!("{name}.o"));
         let compiled = Command::new("clang")
-            .args(["--target=aarch64-linux-gnu", "-O2", "-ffreestanding", "-nostdlib",
-                   "-fPIC", "-fvisibility=hidden", "-fno-stack-protector",
-                   "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
-                   // Inline LDXR/STXR loops rather than calls to the outline
-                   // helpers, which would be unresolved in a flat image.
-                   "-march=armv8-a", "-mno-outline-atomics", "-c"])
+            .args([
+                "--target=aarch64-linux-gnu",
+                "-O2",
+                "-ffreestanding",
+                "-nostdlib",
+                "-fPIC",
+                "-fvisibility=hidden",
+                "-fno-stack-protector",
+                "-fno-asynchronous-unwind-tables",
+                "-fno-unwind-tables",
+                // Inline LDXR/STXR loops rather than calls to the outline
+                // helpers, which would be unresolved in a flat image.
+                "-march=armv8-a",
+                "-mno-outline-atomics",
+                "-c",
+            ])
             .arg(src.join(format!("{name}.c")))
-            .arg("-o").arg(&obj)
+            .arg("-o")
+            .arg(&obj)
             .status()
             .is_ok_and(|s| s.success());
         if !compiled {
@@ -157,8 +169,12 @@ fn build_test_guest(manifest: &Path) {
         objs.push(obj);
     }
     run(Command::new(tool("ld.lld"))
-        .arg("-T").arg(src.join("flat.ld")).args(["-e", "guest_add"])
-        .args(&objs).arg("-o").arg(&elf));
+        .arg("-T")
+        .arg(src.join("flat.ld"))
+        .args(["-e", "guest_add"])
+        .args(&objs)
+        .arg("-o")
+        .arg(&elf));
     run(Command::new(tool("llvm-objcopy")).args(["-O", "binary"]).arg(&elf).arg(&bin));
 
     // Entry points by name, from the linked image's own symbol table.
@@ -175,9 +191,7 @@ fn build_test_guest(manifest: &Path) {
 }
 
 fn which(name: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|p| {
-        std::env::split_paths(&p).map(|d| d.join(name)).find(|c| c.exists())
-    })
+    std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(name)).find(|c| c.exists()))
 }
 
 fn run(cmd: &mut Command) {

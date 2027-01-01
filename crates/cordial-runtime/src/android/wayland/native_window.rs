@@ -1,0 +1,138 @@
+//! The `ANativeWindow_*` and EGL entry points the engine is given.
+
+use std::ffi::c_void;
+use std::sync::atomic::Ordering;
+
+use super::{current, WaylandWindow, WINDOW};
+
+// ------------------------------------------------------------- ANativeWindow_*
+//
+// The same shape as `x11/native_window.rs`'s X11 versions; see its comments.
+
+fn handle_ptr() -> *mut c_void {
+    WINDOW.get().map_or(std::ptr::null_mut(), |w| w as *const WaylandWindow as *mut c_void)
+}
+
+fn as_window(p: *mut c_void) -> Option<&'static WaylandWindow> {
+    (!p.is_null()).then(|| WINDOW.get()).flatten()
+}
+
+extern "C" fn native_window_from_surface(_env: *mut c_void, _surface: *mut c_void) -> *mut c_void {
+    let w = handle_ptr();
+    super::trace(format_args!("wayland: ANativeWindow_fromSurface -> {w:?}"));
+    w
+}
+extern "C" fn native_window_acquire(_window: *mut c_void) {}
+extern "C" fn native_window_release(_window: *mut c_void) {}
+extern "C" fn native_window_get_width(window: *mut c_void) -> i32 {
+    as_window(window).map_or(0, |w| w.geometry().0)
+}
+extern "C" fn native_window_get_height(window: *mut c_void) -> i32 {
+    as_window(window).map_or(0, |w| w.geometry().1)
+}
+extern "C" fn native_window_get_format(window: *mut c_void) -> i32 {
+    as_window(window).map_or(0, |w| w.geometry().2)
+}
+extern "C" fn native_window_set_buffers_geometry(window: *mut c_void, width: i32, height: i32, format: i32) -> i32 {
+    let Some(w) = as_window(window) else { return -22 }; // -EINVAL
+    let mut g = w.buffers.lock().unwrap_or_else(|e| e.into_inner());
+    if width > 0 {
+        g.width = width;
+    }
+    if height > 0 {
+        g.height = height;
+    }
+    if format > 0 {
+        g.format = format;
+    }
+    0
+}
+extern "C" fn native_window_lock(_window: *mut c_void, _buffer: *mut c_void, _dirty: *mut c_void) -> i32 {
+    -38 // -ENOSYS — Roblox renders through GLES/Vulkan, never this path.
+}
+extern "C" fn native_window_unlock_and_post(_window: *mut c_void) -> i32 {
+    -38
+}
+
+/// `eglCreateWindowSurface` with the engine's native window replaced by our
+/// `wl_egl_window*`; there is only one window.
+extern "C" fn egl_create_window_surface(
+    dpy: *mut c_void,
+    config: *mut c_void,
+    _native_window: *mut c_void,
+    attribs: *mut c_void,
+) -> *mut c_void {
+    crate::android::glcount::CREATE_WINDOW_SURFACE.fetch_add(1, Ordering::Relaxed);
+    type Fn_ = extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+    // SAFETY: EGL's signature for this name. libEGL is in the global scope by the
+    // time the engine reaches this call.
+    let Some(f) = (unsafe { crate::bionic::host_fn::<Fn_>(c"eglCreateWindowSurface") }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(win) = current().and_then(|w| w.egl_window()) else {
+        super::trace(format_args!(
+            "wayland: eglCreateWindowSurface asked for a wl_egl_window that could not be created"
+        ));
+        return std::ptr::null_mut();
+    };
+    f(dpy, config, win, attribs)
+}
+
+/// `EGL_PLATFORM_WAYLAND_KHR`, from `EGL/eglext.h`.
+const EGL_PLATFORM_WAYLAND_KHR: u32 = 0x31D8;
+
+/// `eglGetDisplay`, redirected to `eglGetPlatformDisplay` with Cordial's
+/// `wl_display`. Left alone, Mesa would `wl_display_connect` a **second
+/// connection**, and buffers allocated on it could never be attached to our
+/// `wl_surface`.
+extern "C" fn egl_get_display(native_display: *mut c_void) -> *mut c_void {
+    let plain_get_display = || {
+        type Fn_ = extern "C" fn(*mut c_void) -> *mut c_void;
+        // SAFETY: EGL's signature for this name.
+        let f = unsafe { crate::bionic::host_fn::<Fn_>(c"eglGetDisplay") };
+        f.map_or(std::ptr::null_mut(), |f| f(native_display))
+    };
+
+    let Some(w) = current() else {
+        // No window yet to bind to — behave exactly as the unpatched call
+        // would have.
+        return plain_get_display();
+    };
+
+    for name in [c"eglGetPlatformDisplay", c"eglGetPlatformDisplayEXT"] {
+        type Fn_ = extern "C" fn(u32, *mut c_void, *const c_void) -> *mut c_void;
+        // SAFETY: EGL's signature, which the EXT name shares.
+        let Some(f) = (unsafe { crate::bionic::host_fn::<Fn_>(name) }) else { continue };
+        let d = f(EGL_PLATFORM_WAYLAND_KHR, w.wl_display(), std::ptr::null());
+        if !d.is_null() {
+            return d;
+        }
+    }
+    super::trace(format_args!(
+        "wayland: neither eglGetPlatformDisplay nor ...EXT resolved; falling back to eglGetDisplay, \
+         buffer attachment will likely fail on swap"
+    ));
+    plain_get_display()
+}
+
+pub fn overrides() -> Vec<(&'static str, *mut c_void)> {
+    macro_rules! f {
+        ($name:literal, $fn:expr) => {
+            ($name, $fn as *const () as *mut c_void)
+        };
+    }
+    vec![
+        f!("ANativeWindow_fromSurface", native_window_from_surface),
+        f!("ANativeWindow_acquire", native_window_acquire),
+        f!("ANativeWindow_release", native_window_release),
+        f!("ANativeWindow_getWidth", native_window_get_width),
+        f!("ANativeWindow_getHeight", native_window_get_height),
+        f!("ANativeWindow_getFormat", native_window_get_format),
+        f!("ANativeWindow_setBuffersGeometry", native_window_set_buffers_geometry),
+        f!("ANativeWindow_lock", native_window_lock),
+        f!("ANativeWindow_unlockAndPost", native_window_unlock_and_post),
+        f!("eglCreateWindowSurface", egl_create_window_surface),
+        f!("eglSwapInterval", crate::android::x11::egl_swap_interval),
+        f!("eglGetDisplay", egl_get_display),
+    ]
+}

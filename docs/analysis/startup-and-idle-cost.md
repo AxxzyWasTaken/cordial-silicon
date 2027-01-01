@@ -391,10 +391,12 @@ substitution exists to skip. Logged rather than assumed: the engine asks for
 after the first resize. `vk_create_swapchain_khr` now raises it anyway when a
 replacement mode is chosen and the engine asked for fewer, and says so; on
 today's build that branch is not taken.
+By 2026-08-25, on a current APK, every swapchain in the log asked for 4, first
+creation and recreation alike, so the engine's request is not a constant.
 
 ### The Choreographer is not it either
 
-`docs/NEXT.md` records "frame-callback starvation is not it — `AChoreographer_*`
+`docs/analysis/log-startup.md` records "frame-callback starvation is not it — `AChoreographer_*`
 is not imported at all", which is true of the NDK entry points and says nothing
 about `android.view.Choreographer` reached through JNI. Those are different
 paths and only the first had been checked. `Landroid/view/Choreographer;` and
@@ -818,3 +820,85 @@ which are corrected for:**
 So: Cordial is genuinely lighter at rest and much lighter in memory, its
 startup burst is no longer the worst of the three, and a like-for-like signed-in
 comparison has still never been run.
+
+## What the engine's zero-timeout poll loop cost, and what the backoff did
+
+Roblox calls `ALooper_pollOnce(0)` in a tight loop. On a live client in Brookhaven
+with a real `epoll_wait` per call, one thread sat at 99.5% of a core with every
+stack sample under `looper_poll_once`, while the GPU sat at 45% and did not clock
+past 967 MHz of 1.50 GHz. With the backoff on and off in one session
+(`CORDIAL_POLL_COALESCE_US=0` as the control), gated: 3,261 polls/s, 1.2% on that
+thread, 9.0% for the process, median 240 fps. Off: 9,670,516 polls/s, 99.7% and
+108.7%, median 237 fps.
+
+With the window focused and nobody touching it, the engine drops to a frame a
+second but keeps polling, so the backoff alone woke that thread about 3,900 times
+a second. It now waits 4 ms instead of 250 us while the engine idles like that
+(`frame_pacing::engine_idle`). Home page, signed out, 2.751.0.1608, three launches
+of each build at once, two 10 s samples each:
+
+| | 250 us | 4 ms while idle |
+|---|---|---|
+| Voluntary context switches a second, that thread | 3,897 to 3,928 | 249 to 250 |
+| The whole client, median | 4,617 | 935 |
+| CPU, % of one core, mean | 3.8 | 2.9 |
+| Mouse move to next frame, mean of 323 | 39.8 +- 1.6 ms | 40.5 +- 1.6 ms |
+
+A minimised window gains nothing: there the engine already waits with a timeout,
+41 polls a second. Neither does a game that keeps drawing.
+
+## Lowering Roblox's worker threads is a trade on two cores
+
+Measured in Phantom Forces' menu and free camera on two cores (four CPU
+threads), `RBX Worker` nice lowered by 5, six runs each way: frames over 100 ms
+fell from 4-8 a run to 0-3, hitches of 12 to 25 ms at the return to the menu rose
+from 5-12 to 19-43, and hitches while the camera flew did not change. Hence
+`CORDIAL_WORKER_NICE` is off unless asked for (`worker_nice.rs`).
+
+## A web page waited on the pump whenever it asked the window something
+
+GTK is only iterated from Cordial's looper pump, which slept up to 50 ms and did
+not watch the descriptor GLib signals when another thread or process queues work
+for GTK. A page that reads `window.outerWidth` stops until WebKit's UI side
+answers, so every read waited for the pump. The pump now watches that descriptor
+on Wayland (`watch_glib_wakeups`).
+
+200 reads in a row, signed out, build 2.749.0.1427, 2026-12-25, main and the fix
+taking turns:
+
+| | median read | 200 reads |
+|---|---|---|
+| WebKitGTK's own MiniBrowser | 0 ms | 6 to 36 ms |
+| Cordial before, window animating or idle | 16 to 17 ms, 50 ms | 2,143 to 9,444 ms |
+| Cordial after | 0 ms | 5 to 7 ms, up to 122 ms while a build ran |
+
+`window.innerWidth`, which the page answers itself, took 0 ms throughout.
+
+The cost, both builds running side by side for 60 s, two rounds each:
+
+| | CPU before | CPU after | pumps a second |
+|---|---|---|---|
+| No web window | 2.5, 2.2% | 2.4, 2.3% | 20, 20 |
+| Idle page | 3.4, 1.8% | 3.1, 1.9% | 20, 20 |
+| Animated page | 4.3, 4.1% | 4.3, 4.3% | 181, about 238 |
+
+Not measured in a game.
+
+## `mallinfo` is not worth caching
+
+mocktail measured 5 to 10 ms a call on a large heap and keeps the answer for a
+second (issue #531). Here, signed out on the landing page with build
+2.749.0.1427, 2026-12-27, about 80 s: the engine called it 1,158 times, about 14
+a second, median 6 µs, 95th percentile 90 µs, worst 341 µs, 36 ms in all, on a
+loaded machine. Cordial's glibc heap was 115 MB with 1,900 free chunks, since
+the engine allocates for itself. Not measured in a game.
+
+## The freeze on returning to a menu is not `vkFreeMemory`
+
+rosemary-stud frees video memory on a background thread, which was a guess at
+Phantom Forces' freeze of about 0.1 s on each return from its free camera to the
+menu (issue #531). Timed 2026-12-28 with build 2.749.0.1427 on an RX 6800 XT
+(RADV), six returns: the longest frame of each was 77 to 201 ms, within 0.7 s of
+the key, and the engine's `vkFreeMemory` calls took 0.11 ms of one of them and
+nothing of the rest. All 300 calls over those 95 s took 13 ms. A background thread
+would not help. What the freeze is has not been looked at. Not measured on NVIDIA.

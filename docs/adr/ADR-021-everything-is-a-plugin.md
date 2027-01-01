@@ -298,6 +298,8 @@ because the session was short. **Stale is a defect; unrequested is an
 observation**, and the report says so in those terms rather than presenting a
 count.
 
+`CORDIAL_COUNT_GL` lists unrequested files at the end of a run.
+
 Unrequested carries an honest caveat that is stated wherever it is shown: a
 60-second launch that never joins an experience will call almost everything
 unrequested. It is a strong signal after a real session and a misleading one
@@ -432,7 +434,7 @@ off. That is the third-prompt failure rule 1 exists to prevent, with a fourth
 prompt.
 
 The rule now: the question is put only (a) while the Plugins page is the one on
-screen and Use Plugins is on, (b) about built-ins that are switched on and
+screen and Use plugins is on, (b) about built-ins that are switched on and
 have something requested but not yet granted (`consent::builtin_due`), and
 (c) as a **single dialog** for however many are due. A built-in that ships off
 is asked when it is switched on, because that is when the answer starts to
@@ -478,14 +480,10 @@ which is a failure this project has already paid for once. The prefix check
 therefore fails *closed* to the original path: anything the resolver is not
 certain about is forwarded untouched.
 
-**Not yet wired, and stated rather than implied:** the filesystem route's
-resolver, its write rule and its C ABI entry point (`cordial_overlay_resolve`)
-are implemented and tested, and `native/system_paths.cpp` does not call them
-yet. Its table holds `stat`, `lstat`, `access`, `opendir`, `realpath`,
-`readlink`, `fopen`, `statvfs` and `open`, and all of them must be routed
-together — the invariant above is that they consult one resolver or none of
-them do. Until that change lands, only the `AAssetManager` route is live, which
-is what covers the textures, sounds, models and fonts people ask to override.
+**Wired:** every entry in `cordial_system_symbols` consults
+`cordial_overlay_resolve`, so both routes are live. `realpath` is the one that
+does not answer with the overlay's location; see
+[ADR-010](ADR-010-plugin-asset-overlays.md) for that and the other limits.
 
 **Rejected: overlayfs.** The assets are zip entries inside `base.apk`, so there
 is nothing on a filesystem to overlay without extracting the whole archive

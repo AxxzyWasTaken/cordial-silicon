@@ -1,23 +1,15 @@
-//! The X11 backend's text editor: the runtime half.
+//! The X11 backend's text editor, the runtime half: drives
+//! [`cordial_window::x11_editor::X11Editor`], as `wayland/textbox.rs` does on
+//! Wayland. The engine does not draw a focused TextBox's contents (ADR-024, #86);
+//! see [ADR-062](../../../../docs/adr/ADR-062-the-x11-editor-is-an-override-redirect-window.md).
 //!
-//! [`cordial_shell::x11_editor::X11Editor`] is the widget and the window; this
-//! is what drives it, the counterpart of `wayland.rs`'s `sync_text_overlay`,
-//! `update_text_overlay` and the two `connect_editor_*` closures. Before it,
-//! typed text on X11 reached the engine through the buffer path in `window.rs`
-//! and was never drawn, because the engine does not draw a focused TextBox's own
-//! contents (ADR-024 has the reasoning; #86 the report).
-//!
-//! The decision and what it rules out is
-//! [ADR-062](../../../../docs/adr/ADR-062-the-x11-editor-is-an-override-redirect-window.md).
-//!
-//! **Everything here runs on the pump thread**, which is the thread that
-//! initialised GTK, so the editor lives in a `thread_local` and a call from any
-//! other thread finds nothing and falls back to the buffer path. The GTK
-//! signals fire from inside [`pump`], with no borrow held.
+//! **Everything here runs on the pump thread**, which initialised GTK, so the
+//! editor is a `thread_local` and other threads fall back to the buffer path.
+//! GTK signals fire from inside [`pump`], with no borrow held.
 
 use super::text_geometry::{Placed, Resolver};
-use cordial_linker_sys::game_activity::RawTextBoxInfo;
-use cordial_shell::x11_editor::X11Editor;
+use cordial_native::game_activity::RawTextBoxInfo;
+use cordial_window::x11_editor::X11Editor;
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_int, c_ulong};
 use std::rc::Rc;
@@ -38,6 +30,21 @@ struct Driver {
 
 thread_local! {
     static DRIVER: RefCell<Option<Rc<Driver>>> = const { RefCell::new(None) };
+    static WEB_WINDOWS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Whether a web window is up. GTK draws it from a timer on X11, which no
+/// descriptor announces, so the looper must not sleep past one.
+pub fn web_window_open() -> bool {
+    WEB_WINDOWS.get() > 0
+}
+
+pub fn web_window_opened() {
+    WEB_WINDOWS.set(WEB_WINDOWS.get() + 1);
+}
+
+pub fn web_window_closed() {
+    WEB_WINDOWS.set(WEB_WINDOWS.get().saturating_sub(1));
 }
 
 fn driver() -> Option<Rc<Driver>> {
@@ -56,15 +63,16 @@ fn disabled() -> bool {
 /// is not a reason to refuse to run the game.
 pub fn init(engine: c_ulong) {
     if disabled() {
-        println!("[android] X11 text editor: off (CORDIAL_X11_EDITOR); typed text is sent and not drawn");
+        tracing::info!(target: "input::text", "X11 text editor: off (CORDIAL_X11_EDITOR); typed text is sent and not drawn");
         return;
     }
-    let built = cordial_shell::x11_editor::init().and_then(|()| X11Editor::new(engine));
+    let built = cordial_window::x11_editor::init().and_then(|()| X11Editor::new(engine));
     let editor = match built {
         Ok(e) => e,
         Err(e) => {
-            eprintln!(
-                "[android] X11 text editor unavailable ({e}); typed text is sent to the game but \
+            tracing::warn!(
+                target: "input::text",
+                "X11 text editor unavailable ({e}); typed text is sent to the game but \
                  will not be drawn until the box loses focus"
             );
             return;
@@ -76,11 +84,11 @@ pub fn init(engine: c_ulong) {
     // What the user typed, back to the engine. The widget owns the text, so this
     // is the only way a keystroke reaches Roblox while a box is focused.
     editor.connect_changed(|text, caret| {
-        let Some(which) = cordial_linker_sys::game_activity::focused_textbox() else { return };
+        let Some(which) = cordial_native::game_activity::focused_textbox() else { return };
         super::input::adopt_editor_text(text, caret);
         let handle = ACTIVE_HANDLE.load(Ordering::Relaxed);
         if handle != 0 {
-            let _ = cordial_linker_sys::game_activity::text_input(handle, text, caret, caret);
+            let _ = cordial_native::game_activity::text_input(handle, text, caret, caret);
         }
         send_current_text(which);
         if handle != 0 {
@@ -88,19 +96,16 @@ pub fn init(engine: c_ulong) {
         }
     });
     // Enter on a single-line box is an editor action: the final text, then the
-    // engine is told Enter was pressed, and what follows is the engine's. When
-    // the engine has no return native, the key forward below hands Enter to
-    // the engine as a key instead and this never runs for it.
+    // engine is told Enter was pressed, and what follows is the engine's.
     editor.connect_activate(|| {
-        let Some(which) = cordial_linker_sys::game_activity::focused_textbox() else { return };
+        let Some(which) = cordial_native::game_activity::focused_textbox() else { return };
         send_current_text(which);
         super::input::return_pressed(which);
     });
     // Keys the engine must hear although the editor has the keyboard: Escape
-    // (the engine decides whether a box blurs), F11, the recording hotkey, and
-    // Enter in the case above. `window::forward_editor_key` is the list.
+    // (the engine decides whether a box blurs), F11 and the recording hotkey.
     editor.connect_key_forward(Box::new(|keyval, keycode, state, down| {
-        super::window::current().is_some_and(|w| w.forward_editor_key(keyval, keycode, state, down))
+        super::x11::current().is_some_and(|w| w.forward_editor_key(keyval, keycode, state, down))
     }));
 
     DRIVER.with(|d| {
@@ -111,7 +116,7 @@ pub fn init(engine: c_ulong) {
             visible: Cell::new(false),
         }))
     });
-    println!("[android] X11 text editor: a GTK window over the focused box owns the typed text (ADR-062)");
+    tracing::info!(target: "input::text", "X11 text editor: a GTK window over the focused box owns the typed text (ADR-062)");
 }
 
 /// The GameActivity handle the last pump carried, for callers GTK reaches
@@ -129,14 +134,6 @@ pub fn connection_fd() -> Option<c_int> {
 /// path must not also edit the text.
 pub fn owns_keyboard() -> bool {
     driver().is_some_and(|d| d.visible.get() && d.editor.owns_keyboard())
-}
-
-/// The user pressed a mouse button on the engine window. Called from the
-/// engine connection's event drain, which is this thread.
-pub fn engine_clicked() {
-    if let Some(d) = driver() {
-        d.editor.user_clicked_engine();
-    }
 }
 
 /// Whether there is an editor at all on this thread.
@@ -170,11 +167,11 @@ pub fn pump(handle: i64) {
 }
 
 fn canvas() -> (i32, i32) {
-    super::window::current().map(|w| w.geometry()).map_or((0, 0), |(w, h, _)| (w, h))
+    super::x11::current().map(|w| w.geometry()).map_or((0, 0), |(w, h, _)| (w, h))
 }
 
 fn sync_text_overlay(d: &Driver) {
-    let Some(_which) = cordial_linker_sys::game_activity::focused_textbox() else {
+    let Some(_which) = cordial_native::game_activity::focused_textbox() else {
         if d.visible.replace(false) {
             *d.cache.borrow_mut() = None;
             *super::wayland::LAST_EDITOR_RECT.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -186,14 +183,11 @@ fn sync_text_overlay(d: &Driver) {
     // Before the revision is read: applying the engine's text is what moves it,
     // and an engine-side clear would otherwise show a tick late.
     super::input::apply_engine_text();
-    let generation = cordial_linker_sys::game_activity::textbox_generation();
+    let generation = cordial_native::game_activity::textbox_generation();
     let revision = super::input::text_buffer_revision();
     let (info, placed) = d.resolver.resolve(generation, canvas());
-    let unchanged = d
-        .cache
-        .borrow()
-        .as_ref()
-        .is_some_and(|(g, r, _, _, old)| *g == generation && *r == revision && *old == info);
+    let unchanged =
+        d.cache.borrow().as_ref().is_some_and(|(g, r, _, _, old)| *g == generation && *r == revision && *old == info);
     if unchanged {
         return;
     }
@@ -207,24 +201,27 @@ fn send_current_text(which: i64) {
     let Some(d) = driver() else { return };
     let (text, caret) = super::input::text_buffer_snapshot();
     super::input::pass_text(which, &text, caret);
-    let generation = cordial_linker_sys::game_activity::textbox_generation();
+    let generation = cordial_native::game_activity::textbox_generation();
     let (info, placed) = d.resolver.resolve(generation, canvas());
     update_overlay(&d, generation, super::input::text_buffer_revision(), &text, caret, info, placed);
 }
 
-fn update_overlay(d: &Driver, generation: u32, revision: u64, text: &str, caret: i32, info: RawTextBoxInfo, placed: Placed) {
+fn update_overlay(
+    d: &Driver,
+    generation: u32,
+    revision: u64,
+    text: &str,
+    caret: i32,
+    info: RawTextBoxInfo,
+    placed: Placed,
+) {
     {
         let mut cache = d.cache.borrow_mut();
-        let unchanged = cache
-            .as_ref()
-            .is_some_and(|(g, r, old, old_caret, old_info)| *g == generation && *r == revision && old == text && *old_caret == caret && *old_info == info);
+        let unchanged = cache.as_ref().is_some_and(|(g, r, old, old_caret, old_info)| {
+            *g == generation && *r == revision && old == text && *old_caret == caret && *old_info == info
+        });
         if unchanged {
             return;
-        }
-        // A focus the engine made since the user last clicked away is a box
-        // they are meant to type in, so the editor may take the keyboard again.
-        if cache.as_ref().map_or(true, |(g, ..)| *g != generation) {
-            d.editor.reclaim_keyboard();
         }
         *cache = Some((generation, revision, text.to_owned(), caret, info));
     }
@@ -246,8 +243,8 @@ fn update_overlay(d: &Driver, generation: u32, revision: u64, text: &str, caret:
         },
     };
     if super::input::trace_text() {
-        eprintln!(
-            "[cordial] text editor placed from {} x={} y={} w={} h={} xAlign={} yAlign={} \
+        tracing::trace!(target: "input::text",
+            "text editor placed from {} x={} y={} w={} h={} xAlign={} yAlign={} \
              multiline={} textInputType={} fontSize={} (x11)",
             placed.source(),
             info.x, info.y, info.width, info.height, info.x_alignment, info.y_alignment,
@@ -258,7 +255,7 @@ fn update_overlay(d: &Driver, generation: u32, revision: u64, text: &str, caret:
         Some((_, f)) => info.font_size * f.from_rbx_font_ratio,
         None => info.font_size,
     };
-    d.editor.set_text_overlay(Some(cordial_shell::host_window::TextOverlay {
+    d.editor.set_text_overlay(Some(cordial_window::host_window::TextOverlay {
         text,
         caret_chars: caret,
         x: info.x,

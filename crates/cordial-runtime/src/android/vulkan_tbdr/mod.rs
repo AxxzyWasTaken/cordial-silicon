@@ -110,7 +110,7 @@ const DISABLE_ALL_ELISION: u32 = DISABLE_GFX_PIPELINE
     | DISABLE_IB
     | DISABLE_DESC;
 
-extern "C" {
+unsafe extern "C" {
     fn atexit(cb: extern "C" fn()) -> c_int;
 }
 

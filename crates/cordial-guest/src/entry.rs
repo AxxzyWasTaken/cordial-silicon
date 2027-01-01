@@ -1,15 +1,9 @@
 //! Host-to-guest entry points: a host function pointer that runs a guest
-//! function (design §3.3).
-//!
-//! Needed wherever the host keeps a guest function to call later as though
-//! it were its own -- a JNI native the engine hands to `RegisterNatives` is
-//! the case at hand: libjnivm will call it with a SysV frame, and the address
-//! it was given is arm64 code. Each entry is one 16-byte slot in a page of
-//! x86-64 code built once, up front, and never written again: the slot loads
-//! its index and jumps to `cg_host_entry_common`, which saves the SysV
-//! argument registers, and `cg_host_entry_dispatch` below reads them by the
-//! entry's type list and makes the guest call. The page is Cordial's own; no
-//! guest byte is involved.
+//! function (design §3.3), for what the host keeps and later calls as its own,
+//! such as a JNI native given to `RegisterNatives`. Each is a 16-byte slot in a
+//! page of x86-64 code, built once and never rewritten, which loads its index
+//! and jumps to `cg_host_entry_common`; `cg_host_entry_dispatch` then makes the
+//! guest call by the entry's type list. No guest byte is involved.
 
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -24,7 +18,7 @@ use crate::mem::{Mapping, PROT_READ};
 const SLOTS: usize = 8192;
 const SLOT_BYTES: usize = 16;
 
-extern "C" {
+unsafe extern "C" {
     fn cg_host_entry_common();
 }
 
@@ -47,7 +41,7 @@ struct Page {
 
 static PAGE: OnceLock<Page> = OnceLock::new();
 
-extern "C" {
+unsafe extern "C" {
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
 }
 const PROT_EXEC: i32 = 4;
@@ -86,9 +80,14 @@ fn page() -> &'static Page {
 /// A host function pointer that calls the guest function at `pc`, whose
 /// arguments are typed by `args` in SysV terms on the host side and AAPCS64
 /// on the guest's. `map` rewrites an argument on the way in.
-pub fn host_entry(rt: &Arc<Runtime>, name: &str, pc: u64, args: Vec<Ty>, ret: Ret, map: Option<ArgMap>)
-    -> Result<*const c_void, String>
-{
+pub fn host_entry(
+    rt: &Arc<Runtime>,
+    name: &str,
+    pc: u64,
+    args: Vec<Ty>,
+    ret: Ret,
+    map: Option<ArgMap>,
+) -> Result<*const c_void, String> {
     let p = page();
     let mut e = p.entries.write().unwrap();
     if e.len() >= SLOTS {
@@ -113,7 +112,7 @@ struct EntryRegs {
     xmm0: [u64; 2],
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn cg_host_entry_dispatch(index: u64, regs: *mut EntryRegs) {
     // SAFETY: `regs` is cg_host_entry_common's frame, live for this call.
     let regs = unsafe { &mut *regs };
@@ -149,14 +148,17 @@ extern "C" fn cg_host_entry_dispatch(index: u64, regs: *mut EntryRegs) {
             Ret::F64 => regs.xmm0 = [r.v0[0], 0],
             Ret::F32 => regs.xmm0 = [r.v0[0] & 0xffff_ffff, 0],
         },
-        // The host caller has no way to receive a guest fault. On Android
-        // a native that faults takes the process with it; this does the
-        // same, and says where.
+        // The host caller cannot receive a guest fault. On Android a
+        // faulting native takes the process with it, and so does this.
         Err(f) => {
             eprintln!("cordial-guest: guest function {name} at {pc:#x}, called by the host, stopped: {f:?}");
             for c in last_fault_context() {
                 eprintln!("  guest pc {:#x} lr {:#x} sp {:#x} frames {:x?}", c.pc, c.lr, c.sp, c.frames);
             }
+            // Which stubs ran last: a wild PC is usually a pointer one of
+            // them handed back, a null from dlsym or a JNI lookup.
+            eprintln!("cordial-guest: last stub calls on this thread, oldest first:");
+            crate::jit::dump_svc_ring(&rt);
             std::process::abort();
         }
     }

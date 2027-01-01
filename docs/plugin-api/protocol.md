@@ -88,7 +88,7 @@ A plugin gets **no** Deno permissions. Cordial runs `deno run --no-prompt --quie
 | Layer | When it applies |
 |---|---|
 | Deno with no permissions | Always. |
-| `bwrap` | Host installs with `bwrap` present. `--unshare-all --die-with-parent --new-session`, read-only `/usr`, `/lib`, `/lib64`, `/bin` and `/etc/ssl`, a private empty `/tmp`, `HOME` and `DENO_DIR` inside that tmpfs, and your entry module only (not the plugin directory) bound read-only at `/plugin/entry.ts`. No network namespace to reach anything through. |
+| `bwrap` | Host installs with `bwrap` present. `--unshare-all --die-with-parent --new-session`, read-only `/usr`, `/lib`, `/lib64`, `/bin` and `/etc/ssl`, a private empty `/tmp`, `HOME` and `DENO_DIR` inside that tmpfs, and the folder holding your entry module, bound read-only at `/plugin`. No network namespace to reach anything through. |
 | Broker | Always. Every call is checked against the profile's grants. |
 
 Cordial prints which layers you actually got, at spawn, every time:
@@ -101,7 +101,9 @@ Cordial prints which layers you actually got, at spawn, every time:
 A Flatpak install deliberately gets no OS layer. Reaching `flatpak-spawn --sandbox` needs `--talk-name=org.freedesktop.Flatpak`, which also grants `--host`, arbitrary command execution outside the sandbox ([ADR-018](../adr/ADR-018-plugin-sub-sandboxing.md)). Without `bwrap` a plugin still has zero Deno permissions and still reaches nothing except through the broker.
 
 > [!NOTE]
-> Do not rely on the OS layer hiding your home. The sandbox binds `deno` and the prefix holding its libraries read-only: the parent of `Cellar` for Homebrew, otherwise the parent of the `bin` directory the binary sits in. For a distribution package that is `/usr`. For `~/.deno/bin/deno` it binds `~/.deno`, and for `~/.local/bin/deno` it binds `~/.local`, which contains `~/.local/share/cordial/profiles/`. Nothing caps the bind to outside `$HOME`. The Deno permission layer is what stops a plugin opening any of it.
+> The sandbox binds `deno` and, outside your home directory, the prefix holding its libraries, read-only: the parent of `Cellar` for Homebrew, otherwise the parent of the `bin` directory the binary sits in. Of your home directory (and `XDG_DATA_HOME`) it binds only the `deno` program itself, so a version manager shim or a Homebrew inside your home directory does not start and says so. Use your distribution's package or the binary from [deno.com](https://deno.com). Why: [ADR-018](../adr/ADR-018-plugin-sub-sandboxing.md).
+
+A plugin may be several files. On every install, and in Developer mode, it can import what is in the folder holding its entry module, and in folders below that. Name the file in the source (`import "./lib.ts"`): Deno asks for the read permission, which no plugin has, for an address computed as the plugin runs, for a `Worker` and for `Deno.readTextFile`, on the plugin's own files too. An import from anywhere else, through a symlink included, stops the plugin from starting: `it imports a file that is outside its own folder or cannot be loaded`.
 
 `deno` must be on `PATH` and Cordial packages none. A missing interpreter shows as `plugin hello: could not start (…)` and the client carries on without you.
 
@@ -123,4 +125,5 @@ After all plugins are considered the client prints `N plugin(s) running`, but on
 - **Ids.** Unique across the whole root. If two directories claim one, the first in sorted order wins and the second is reported and skipped, because grants, event namespaces and settings directories are all keyed by id.
 - **Threads.** Each running plugin gets a thread of its own, blocking on its own stdout.
 - **Grants file is the authority**, not your manifest. Settings only offers switches for capabilities you requested ([capabilities](capabilities.md#granting-and-revoking)).
+- **Exit with status 0 when you are done.** Cordial then leaves the plugin ended until its files or permissions change, it is switched off and on, or Cordial restarts. Any other exit counts as a crash: it is started again after two seconds, then four, doubling to about a minute.
 - **No restart needed.** A running client polls the profile's plugin roots, `plugin-enabled.json` and `plugin-grants.json`, and starts, stops or restarts exactly the plugin that changed ([ADR-038](../adr/ADR-038-plugin-hot-swap.md)). A restart after an update that changes your manifest's `capabilities` applies the intersection of what the profile granted and what the new manifest requests.

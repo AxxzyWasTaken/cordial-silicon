@@ -1,37 +1,26 @@
 //! What on this machine will stop Roblox working, and what to do about it.
+//! `diagnostics.rs` is the block for a bug report, free of judgement; this
+//! reads the same machine for things known to break a launch.
 //!
 //! Adapted from DamnShabu/stacked's `doctor.rs` (GPL-3.0-or-later), which
-//! supplied the structure -- a list of `Check { level, what, fix }`, an exit
-//! status from failures only, output safe to paste -- and most of the file,
-//! desktop, audio, keyring and GameMode checks. What was added here: the GPU
-//! and a Vulkan device probe, the display backend, Deno, every profile's lock,
-//! and the NVIDIA checks ([`nvidia_checks`]).
+//! supplied the structure and most of the file, desktop, audio, keyring and
+//! GameMode checks. Added here: the GPU and Vulkan device probe, the display
+//! backend, Deno, every profile's lock and the NVIDIA checks
+//! ([`nvidia_checks`]).
 //!
-//! `diagnostics.rs` is the block a bug report needs, deliberately free of
-//! judgement. This is the other half: the same machine read for the things
-//! that are known to break a launch, each with a verdict and what to do. A
-//! user who has to open an issue to learn that their session has no Wayland
-//! socket, or that Vulkan is running on the CPU, has been failed by the tool.
+//! No check guesses: where the answer depends on something this process cannot
+//! see, it says what it looked at and does not call the absence a fault.
 //!
-//! **Every check reads something; none of them guesses.** Where the answer
-//! depends on something this process cannot see, the check says what it looked
-//! at and does not call the absence a fault. A doctor that reports a healthy
-//! machine as broken teaches people to ignore it, which is the same failure as
-//! a stub that returns success.
+//! In the library because both the report screen and `cordial --doctor` show
+//! it, the latter before any `GApplication` exists. What needs the launcher's
+//! own state is handed in by the binary's `doctor_run.rs`.
 //!
-//! **Why this is in the library.** The launcher's report screen and the
-//! `cordial --doctor` argv path both show it, and the argv path has to run
-//! before any `GApplication` exists, so neither can own it. What needs the
-//! launcher's own state (the Roblox build, the shell configuration, where
-//! `cordial-run` is) stays in the binary's `doctor_run.rs` and is handed in.
-//!
-//! Cheap by design: file reads, a handful of D-Bus calls, and one child process
-//! for the Vulkan question, which a broken driver can hang and so is never
-//! asked in this process. Nothing here touches the network.
+//! Cheap: file reads, a few D-Bus calls, and one child process for the Vulkan
+//! question, because a broken driver can hang it. No network.
 
+use crate::gtk_renderer;
 use crate::nvidia::{self, FlatpakGl};
 use crate::profile;
-use crate::gtk_renderer;
 use crate::vulkan_probe::{self, Device, Failure, Kind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -136,15 +125,10 @@ impl Env {
     }
 }
 
-/// Whether the game opens on X11 for a session with these two facts.
-///
-/// **The loader's rule, not the launcher window's.**
-/// `cordial_runtime::android::backend()` picks Wayland when `WAYLAND_DISPLAY`
-/// is set and `CORDIAL_X11` is not, and X11 otherwise. A session exporting
-/// `GDK_BACKEND=x11` over a Wayland compositor runs the launcher through
-/// Xwayland and the game on Wayland, so it is not asked about here. The
-/// launcher's X11 banner (`x11_notice.rs`) calls this rather than repeating
-/// the rule, since the two changing apart is what ADR-045 warns about.
+/// Whether the game opens on X11. This is the loader's rule
+/// (`cordial_runtime::android::backend()`), not the launcher window's:
+/// `GDK_BACKEND=x11` over Wayland still runs the game on Wayland.
+/// `x11_notice.rs` calls this so the two cannot drift (ADR-045).
 pub fn uses_x11(cordial_x11_set: bool, wayland_display_set: bool) -> bool {
     cordial_x11_set || !wayland_display_set
 }
@@ -154,6 +138,11 @@ pub fn uses_x11(cordial_x11_set: bool, wayland_display_set: bool) -> bool {
 pub fn machine(inputs: &Inputs) -> Vec<Check> {
     let env = Env::from_process();
     let mut out = vec![build_origin(&crate::version::origin()), root(), session(&env)];
+    #[cfg(target_arch = "x86_64")]
+    out.push(processor(
+        is_x86_feature_detected!("sse4.1") && is_x86_feature_detected!("ssse3"),
+        is_x86_feature_detected!("sse4.2") && is_x86_feature_detected!("popcnt"),
+    ));
     out.extend(gpu(&env, inputs));
     out.push(audio(&env));
     let bus = session_bus();
@@ -161,7 +150,8 @@ pub fn machine(inputs: &Inputs) -> Vec<Check> {
     if inputs.gamemode {
         out.push(gamemode(bus.as_ref()));
     }
-    out.push(browser_handler());
+    out.push(browser_handler(env.in_flatpak));
+    out.push(web_windows(crate::web_sandbox::refused()));
     out.push(deno());
     out.extend(disk());
     out.push(profile_locks(&profile::list(), profile::is_held));
@@ -211,16 +201,9 @@ fn plural(n: usize) -> &'static str {
     }
 }
 
-/// `line` with the home directory shown as `~`.
-///
-/// The output is pasted into public issues, and a home directory is usually
-/// its owner's name -- the reason `diagnostics.rs` prints no path under
-/// `$HOME` at all. Paths are still worth showing here, because "which
-/// cordial-run" is a real answer; the name in them is not.
-///
-/// Only on a path-component boundary. The fork's version replaced the bare
-/// string, so with `HOME=/home/a` the path `/home/ab/x` came out as `~b/x`,
-/// which is neither private nor correct.
+/// `line` with the home directory shown as `~`, because output gets pasted into
+/// public issues and a home directory usually names its owner. Only on a
+/// path-component boundary, so `HOME=/home/a` leaves `/home/ab/x` alone.
 pub fn private(line: &str) -> String {
     match std::env::var("HOME") {
         Ok(home) => private_with(line, &home),
@@ -294,6 +277,26 @@ pub fn root() -> Check {
     }
 }
 
+/// Whether Roblox's instructions run here (#174). `starts` is SSE4.1 and SSSE3,
+/// without which `cordial-run`'s `old_cpu` refuses to start it, and `native`
+/// SSE4.2 and POPCNT, which it emulates.
+#[cfg(any(target_arch = "x86_64", test))]
+pub fn processor(starts: bool, native: bool) -> Check {
+    match (starts, native) {
+        (false, _) => check(
+            Level::Fail,
+            "this processor is too old for Roblox, which needs at least SSE4.1",
+            "No setting changes that. Roblox needs a newer computer.",
+        ),
+        (true, false) => check(
+            Level::Warn,
+            "this processor has no SSE4.2 or POPCNT, so Cordial emulates them",
+            "Roblox should start, and be slower than the processor alone would make it.",
+        ),
+        (true, true) => check(Level::Ok, "the processor has the instructions Roblox uses", ""),
+    }
+}
+
 /// Wayland or X11, and whether the display is there at all.
 pub fn session(env: &Env) -> Check {
     let runtime = env.runtime_dir.clone().unwrap_or_default();
@@ -332,16 +335,14 @@ pub fn session(env: &Env) -> Check {
             "X11 is the rougher backend, and Wayland gets the fixes first. Unset CORDIAL_X11 to use Wayland.",
         )
     } else if crate::gamescope::inside(env.gamescope.as_deref()) {
-        // Before the "Wayland session that lost its variable" case, because
-        // gamescope exports `XDG_SESSION_TYPE=wayland` with --expose-wayland
-        // and an empty `WAYLAND_DISPLAY` without it, and either would
-        // otherwise be given that advice (ADR-058).
+        // Before the "lost `WAYLAND_DISPLAY`" case: gamescope looks like that
+        // with or without --expose-wayland and must not get that advice
+        // (ADR-058).
         check(
             Level::Warn,
             "this is inside gamescope, so the game opens on X11 through the Xwayland it provides",
-            "gamescope's own Wayland server cannot host the game's surface, and X11 has no in-app \
-             web views, so sign each profile in once from a normal Cordial window and launch \
-             it here afterwards.",
+            "gamescope's own Wayland server cannot host the game's surface. Roblox's web windows take the \
+             whole screen here until they are closed.",
         )
     } else if env.session_type.as_deref() == Some("wayland") {
         check(
@@ -377,23 +378,19 @@ pub fn gpu(env: &Env, inputs: &Inputs) -> Vec<Check> {
     let kernel_gpus = kernel_gpu_vendors();
     let nvidia_host = NvidiaHost::read(env);
     out.extend(vulkan_devices(probed.as_ref(), &kernel_gpus, env.in_flatpak, &nvidia_host.flatpak_gl()));
-    // What Cordial will do about its own window on this machine, which is
-    // otherwise a line in a client log nobody reads: no hardware Vulkan means
-    // GTK's renderer is switched to cairo so a focused text box can be drawn.
-    // Not asked at all when the probe was not requested.
+    // Which renderer Cordial will pick for its own window, otherwise visible
+    // only in a client log. Not asked unless the probe was requested.
     if inputs.probe_vulkan {
         let answer = match &probed {
             Some(answer) => answer.clone(),
             None => Err(Failure::NoLoader),
         };
-        if let gtk_renderer::Decision::Cairo(why) =
-            gtk_renderer::decide(std::env::var(gtk_renderer::ENV).ok().as_deref(), None, || answer)
-        {
+        let decision = gtk_renderer::decide(gtk_renderer::user_choice().as_deref(), &answer);
+        if let Some((why, cost)) = decision.cairo() {
             out.push(check(
                 Level::Info,
                 format!("Cordial will draw its window with GTK's cairo renderer, because {why}"),
-                "GTK's GL renderer stops presenting beside the engine's OpenGL ES, which would leave a focused text \
-                 box with no editor. Set GSK_RENDERER yourself to choose another.",
+                format!("{cost} Set GSK_RENDERER yourself to choose another."),
             ));
         }
     }
@@ -403,13 +400,10 @@ pub fn gpu(env: &Env, inputs: &Inputs) -> Vec<Check> {
     out
 }
 
-/// Whether a Vulkan loader and at least one driver manifest are present.
-///
-/// The engine `dlopen`s `libvulkan.so.1` itself and, without one, falls
-/// through to OpenGL ES -- measured, see `cordial_runtime::graphics` -- so a
-/// missing driver is a warning and not a failure. **Presence only**: a
-/// manifest that names a library which will not load reads as healthy here,
-/// which is why [`vulkan_devices`] asks the loader for real.
+/// Whether a Vulkan loader and at least one driver manifest are present. A
+/// missing driver only warns, since the engine falls back to OpenGL ES
+/// (`cordial_runtime::graphics`). Presence only: a manifest naming a library
+/// that will not load reads as healthy, so [`vulkan_devices`] asks the loader.
 fn vulkan_files(loader: bool, drivers: &[String], in_flatpak: bool) -> Check {
     match (loader, drivers.len()) {
         (true, 0) if in_flatpak => check(
@@ -438,16 +432,12 @@ fn vulkan_files(loader: bool, drivers: &[String], in_flatpak: bool) -> Check {
     }
 }
 
-/// The GPU lines, from what a real Vulkan instance answered.
-///
-/// `probed` is `None` when nothing was asked (no loader, or a caller that does
-/// not want a child process). `kernel_gpus` are the PCI vendor ids of the
-/// display controllers the kernel sees, so a machine whose GPU is present and
-/// unused can say so instead of only showing the CPU renderer that took over.
-/// `nvidia_gl` is only read for that case, when the kernel sees an NVIDIA GPU
-/// and Vulkan found none: a Flatpak whose GL extension does not match the
-/// host's driver is the usual reason, and is worth saying here, where the
-/// symptom is, because [`nvidia_checks`] never sees a device to run on.
+/// The GPU lines, from what a real Vulkan instance answered. `probed` is `None`
+/// when nothing was asked. `kernel_gpus` are the PCI vendor ids the kernel
+/// sees, so an unused GPU can be reported. `nvidia_gl` is read only when the
+/// kernel sees an NVIDIA GPU that Vulkan did not find, usually a Flatpak GL
+/// extension not matching the host driver; [`nvidia_checks`] never sees that
+/// device.
 pub fn vulkan_devices(
     probed: Option<&Result<Vec<Device>, Failure>>,
     kernel_gpus: &[u32],
@@ -479,7 +469,9 @@ pub fn vulkan_devices(
                 );
                 let kernel = kernel_gpu_names(kernel_gpus);
                 if kernel.is_empty() {
-                    fix.push_str("No GPU was found in /sys/class/drm either; if this machine has one, its driver is not loaded.");
+                    fix.push_str(
+                        "No GPU was found in /sys/class/drm either; if this machine has one, its driver is not loaded.",
+                    );
                 } else {
                     fix.push_str(&format!(
                         "The kernel reports {kernel}, so the GPU is there and its Vulkan driver is not being used. {hint}"
@@ -515,16 +507,10 @@ pub fn vulkan_devices(
             "the Vulkan loader found no working driver (VK_ERROR_INCOMPATIBLE_DRIVER)",
             driver_fix,
         )],
-        Err(Failure::Instance(code)) => vec![check(
-            Level::Warn,
-            format!("Vulkan could not start (vkCreateInstance returned {code})"),
-            driver_fix,
-        )],
-        Err(Failure::NoDevices) => vec![check(
-            Level::Warn,
-            "Vulkan starts and lists no GPU",
-            driver_fix,
-        )],
+        Err(Failure::Instance(code)) => {
+            vec![check(Level::Warn, format!("Vulkan could not start (vkCreateInstance returned {code})"), driver_fix)]
+        }
+        Err(Failure::NoDevices) => vec![check(Level::Warn, "Vulkan starts and lists no GPU", driver_fix)],
         Err(Failure::TimedOut) => vec![check(
             Level::Warn,
             "asking Vulkan for its devices did not finish, so a driver is hanging",
@@ -540,10 +526,9 @@ pub fn vulkan_devices(
     }
 }
 
-/// What the NVIDIA checks read off this machine, taken once so a test can hand
-/// in a machine it made up. Each field is `None` or empty where the machine
-/// would not say, and the checks report that as "not visible from here" rather
-/// than as a fault.
+/// What the NVIDIA checks read off this machine, taken once so a test can make
+/// one up. `None` or empty is reported as "not visible from here", never as a
+/// fault.
 #[derive(Debug, Clone, Default)]
 pub struct NvidiaHost {
     pub in_flatpak: bool,
@@ -589,19 +574,14 @@ impl NvidiaHost {
 
 /// The checks that only mean something for an NVIDIA GPU, one line each.
 ///
-/// **Gated on the device the Vulkan probe listed, not on a kernel module being
-/// loaded** ([ADR-046](../../../docs/adr/ADR-046-nvidia-is-gated-on-the-vendor-id.md)):
-/// a hybrid laptop has the module loaded and may render on the other GPU, and a
-/// line about NVIDIA there would be about hardware the game is not using. A
-/// machine whose NVIDIA GPU Vulkan cannot see at all gets no line from here;
-/// [`vulkan_devices`] names that case, and adds the Flatpak extension finding to
-/// it, since a missing extension is the usual reason.
+/// Gated on the device the Vulkan probe listed, not on a loaded kernel module
+/// ([ADR-046](../../../docs/adr/ADR-046-nvidia-is-gated-on-the-vendor-id.md)):
+/// a hybrid laptop may render on the other GPU. A GPU Vulkan cannot see is
+/// named by [`vulkan_devices`].
 ///
-/// **Nothing here has run against a real NVIDIA driver.** What each line claims
-/// is what `docs/nvidia.md` and `docs/analysis/nvidia-support.md` already say,
-/// and each says plainly what it could not read. The driver-series line is a
-/// report from other people's machines (`INFERRED` that it applies to Cordial's
-/// own renderer).
+/// Nothing here has run against a real NVIDIA driver; the claims are those of
+/// `docs/nvidia.md` and `docs/analysis/nvidia-support.md`. That the
+/// driver-series reports apply to Cordial's own renderer is `INFERRED`.
 pub fn nvidia_checks(devices: &[Device], host: &NvidiaHost) -> Vec<Check> {
     let Some((device, gate)) = devices
         .iter()
@@ -611,18 +591,13 @@ pub fn nvidia_checks(devices: &[Device], host: &NvidiaHost) -> Vec<Check> {
     else {
         return Vec::new();
     };
-    let forced = if gate.overridden {
-        format!(" ({}, test only)", nvidia::FORCE_VENDOR_ENV)
-    } else {
-        String::new()
-    };
+    let forced = if gate.overridden { format!(" ({}, test only)", nvidia::FORCE_VENDOR_ENV) } else { String::new() };
     vec![driver_series(device, &gate, host, &forced), flatpak_extension(host), modeset(host)]
 }
 
-/// Whether the driver is one of the series reported to crash Roblox's Vulkan
-/// renderer. Keyed on the major alone, because NVIDIA packs the minor into
-/// eight bits and a version such as 535.309.01 wraps it
-/// ([`nvidia::DriverVersion`]).
+/// Whether the driver is in a series reported to crash Roblox's Vulkan
+/// renderer. Keyed on the major alone, because the minor is packed into eight
+/// bits and wraps ([`nvidia::DriverVersion`]).
 fn driver_series(device: &Device, gate: &nvidia::Gate, host: &NvidiaHost, forced: &str) -> Check {
     let major = gate.driver.major;
     let module = host.kernel_module.as_deref().map(|v| format!(", kernel module {v}")).unwrap_or_default();
@@ -683,10 +658,7 @@ fn flatpak_extension(host: &NvidiaHost) -> Check {
         ),
         FlatpakGl::Different { host, found } => check(
             Level::Warn,
-            format!(
-                "the host's NVIDIA driver is {host} and the Flatpak's GL extension is {}",
-                found.join(", ")
-            ),
+            format!("the host's NVIDIA driver is {host} and the Flatpak's GL extension is {}", found.join(", ")),
             gl.advice().unwrap_or_default(),
         ),
     }
@@ -698,10 +670,7 @@ fn modeset(host: &NvidiaHost) -> Check {
     let Some(text) = &host.modeset else {
         return check(
             Level::Info,
-            format!(
-                "nvidia-drm modeset is not visible from here ({} could not be read)",
-                nvidia::MODESET_PATH
-            ),
+            format!("nvidia-drm modeset is not visible from here ({} could not be read)", nvidia::MODESET_PATH),
             "That is usual inside a Flatpak, and is also what it looks like when nvidia_drm is not loaded. On the \
              machine itself, `cat /sys/module/nvidia_drm/parameters/modeset` should print Y if you use Wayland.",
         );
@@ -718,7 +687,7 @@ fn modeset(host: &NvidiaHost) -> Check {
             "nvidia-drm modeset is off, and the game opens on Wayland",
             "Add nvidia-drm.modeset=1 to the kernel command line and reboot; drivers before 595 need it for \
              Wayland, and 595 and later turn it on themselves. If the game window will not appear, CORDIAL_X11=1 \
-             opens it on X11 instead, at the cost of the embedded web windows. docs/nvidia.md has the detail.",
+             opens it on X11 instead. docs/nvidia.md has the detail.",
         ),
         None => check(
             Level::Info,
@@ -744,14 +713,9 @@ fn loadable(soname: &str) -> bool {
 }
 
 /// The directories the Vulkan loader reads ICD manifests from when no
-/// `VK_DRIVER_FILES` names them, in the order it reads them.
-///
-/// `/run/opengl-driver/share` is NixOS's: its drivers are not in
-/// `XDG_DATA_DIRS` or `/usr/share`, and the loader nixpkgs builds adds that
-/// directory itself (INFERRED from nixpkgs's packaging, not run on NixOS). A
-/// 0.23.0 diagnostics report from a NixOS machine said "a Vulkan loader but
-/// no Vulkan driver" in the same listing that named its RTX 3080 with Vulkan
-/// 1.4, because this list stopped at the FHS paths.
+/// `VK_DRIVER_FILES` names them, in order. `/run/opengl-driver/share` is
+/// NixOS's, which its loader adds itself (INFERRED from nixpkgs, not run on
+/// NixOS); without it a NixOS machine reads as having no driver.
 fn vulkan_icd_dirs(data_home: Option<PathBuf>, data_dirs: &str) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(home) = data_home {
@@ -759,8 +723,13 @@ fn vulkan_icd_dirs(data_home: Option<PathBuf>, data_dirs: &str) -> Vec<PathBuf> 
     }
     dirs.extend(data_dirs.split(':').filter(|d| !d.is_empty()).map(|d| Path::new(d).join("vulkan/icd.d")));
     dirs.extend(
-        ["/etc/vulkan/icd.d", "/etc/xdg/vulkan/icd.d", "/usr/share/vulkan/icd.d", "/run/opengl-driver/share/vulkan/icd.d"]
-            .map(PathBuf::from),
+        [
+            "/etc/vulkan/icd.d",
+            "/etc/xdg/vulkan/icd.d",
+            "/usr/share/vulkan/icd.d",
+            "/run/opengl-driver/share/vulkan/icd.d",
+        ]
+        .map(PathBuf::from),
     );
     dirs
 }
@@ -808,10 +777,10 @@ fn kernel_gpu_vendors() -> Vec<u32> {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(entry.path().join("device/vendor")) else { continue };
-        if let Some(id) = parse_hex(text.trim()) {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
+        if let Some(id) = parse_hex(text.trim())
+            && !ids.contains(&id)
+        {
+            ids.push(id);
         }
     }
     ids.sort_unstable();
@@ -860,32 +829,52 @@ pub fn audio(env: &Env) -> Check {
     }
 }
 
-fn session_bus() -> Option<zbus::blocking::Connection> {
-    zbus::blocking::Connection::session().ok()
+fn session_bus() -> Option<zbus::Connection> {
+    cordial_bus::session().ok()
 }
 
-/// Whether `name` is owned now or can be started on demand.
-fn bus_has(bus: &zbus::blocking::Connection, name: &str) -> bool {
-    let proxy = match zbus::blocking::fdo::DBusProxy::new(bus) {
-        Ok(p) => p,
-        Err(_) => return false,
-    };
-    let listed = |names: zbus::fdo::Result<Vec<zbus::names::OwnedBusName>>| {
-        names.map(|n| n.iter().any(|b| b.as_str() == name)).unwrap_or(false)
-    };
-    listed(proxy.list_names()) || listed(proxy.list_activatable_names())
+/// Whether `name` is owned now or can be started on demand. `None` when the bus
+/// did not answer for both, so absence is not established.
+fn bus_lookup(bus: &zbus::Connection, name: &str) -> Option<bool> {
+    const BUS: &str = "org.freedesktop.DBus";
+    let mut answered = true;
+    for list in ["ListNames", "ListActivatableNames"] {
+        match cordial_bus::call::<Vec<String>, _>(bus, BUS, "/org/freedesktop/DBus", BUS, list, &()) {
+            Ok(names) if names.iter().any(|n| n == name) => return Some(true),
+            Ok(_) => {}
+            Err(_) => answered = false,
+        }
+    }
+    answered.then_some(false)
 }
 
-pub fn keyring(bus: Option<&zbus::blocking::Connection>) -> Check {
+fn bus_has(bus: &zbus::Connection, name: &str) -> bool {
+    bus_lookup(bus, name) == Some(true)
+}
+
+const GAMEMODE_NAME: &str = "com.feralinteractive.GameMode";
+
+/// Whether there is a GameMode to ask, for the Settings row. `None` when it
+/// cannot be told. Blocks on the session bus.
+pub fn gamemode_installed() -> Option<bool> {
+    bus_lookup(&session_bus()?, GAMEMODE_NAME)
+}
+
+pub fn keyring(bus: Option<&zbus::Connection>) -> Check {
+    let requested = crate::secrets::requested();
     match bus {
         None => check(
             Level::Warn,
             "no D-Bus session bus",
-            "Your sign-in will be kept in a plain file, and notifications and GameMode will not work. \
-             Run Cordial from inside your desktop session.",
+            format!(
+                "Your sign-in will {}, and notifications and GameMode will not work. \
+                 Run Cordial from inside your desktop session.",
+                if requested == "keyring" { "not be saved" } else { "be kept in a plain file" }
+            ),
         ),
-        Some(bus) if bus_has(bus, "org.freedesktop.secrets") => {
-            check(Level::Ok, "a keyring (Secret Service) is available for your sign-in", "")
+        // Only Automatic falls back to a file when there is no keyring.
+        Some(bus) if requested != "auto" || bus_has(bus, "org.freedesktop.secrets") => {
+            keyring_check(&requested, crate::secrets::usable)
         }
         Some(_) => check(
             Level::Warn,
@@ -896,26 +885,54 @@ pub fn keyring(bus: Option<&zbus::blocking::Connection>) -> Check {
     }
 }
 
-pub fn gamemode(bus: Option<&zbus::blocking::Connection>) -> Check {
+/// A service on the bus is not a usable keyring: with automatic login the
+/// collection stays locked. `usable` reads `Locked` and never unlocks, so it
+/// cannot raise a prompt, and gives up after two seconds.
+fn keyring_check(requested: &str, usable: impl FnOnce() -> Result<(), String>) -> Check {
+    if !matches!(requested, "" | "auto" | "keyring") {
+        return check(
+            Level::Info,
+            "your sign-in is kept in a plain file, as chosen in Settings or with CORDIAL_SECRET_STORE",
+            "",
+        );
+    }
+    let Err(why) = usable() else {
+        return check(Level::Ok, "a keyring (Secret Service) is available for your sign-in", "");
+    };
+    let until = if requested == "keyring" {
+        "Keyring only is chosen (Settings or CORDIAL_SECRET_STORE), so your sign-in is not saved until \
+         the keyring can be used."
+    } else {
+        "Your sign-in is kept in a 0600 file in the profile until the keyring can be used."
+    };
+    check(
+        Level::Warn,
+        format!("the keyring cannot be used: {why}"),
+        format!(
+            "{until}\nIf it is locked, unlock it in your keyring manager (Seahorse, KWalletManager or \
+             KeePassXC). With automatic login it stays locked until you do."
+        ),
+    )
+}
+
+pub fn gamemode(bus: Option<&zbus::Connection>) -> Check {
     match bus {
         // Without a bus this cannot tell, and the keyring line has already
         // said GameMode will not work -- "not installed" would be a guess.
         None => check(Level::Info, "could not check for GameMode without a session bus", ""),
-        Some(bus) if bus_has(bus, "com.feralinteractive.GameMode") => check(Level::Ok, "GameMode is available", ""),
+        Some(bus) if bus_has(bus, GAMEMODE_NAME) => check(Level::Ok, "GameMode is available", ""),
         Some(_) => check(
             Level::Info,
             "GameMode is not installed",
-            "Optional. With it, the CPU governor is set to performance while you play: install gamemode, \
-             or turn the GameMode setting off to stop asking for it.",
+            "Optional. With it, the CPU governor is set to performance while you play: install gamemode.",
         ),
     }
 }
 
-/// Which desktop entry the browser's Play button opens.
-///
-/// `xdg-mime` when it is installed, since it knows each desktop's own lookup
-/// order; otherwise the user's `mimeapps.list`.
-fn browser_handler() -> Check {
+/// Which desktop entry the browser's Play button opens. `xdg-mime` when
+/// installed, since it knows each desktop's lookup order; otherwise
+/// `mimeapps.list`.
+pub fn browser_handler(in_flatpak: bool) -> Check {
     let answer = std::process::Command::new("xdg-mime")
         .args(["query", "default", "x-scheme-handler/roblox-player"])
         .output()
@@ -923,10 +940,21 @@ fn browser_handler() -> Check {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .or_else(|| user_default("x-scheme-handler/roblox-player"));
-    handler_check(answer.as_deref())
+    handler_check(in_flatpak, answer.as_deref())
 }
 
-fn handler_check(answer: Option<&str>) -> Check {
+fn handler_check(in_flatpak: bool, answer: Option<&str>) -> Check {
+    // The sandbox has its own config directory and no view of the host's
+    // mimeapps.list, so any answer from in here would be about the sandbox.
+    if in_flatpak {
+        return check(
+            Level::Info,
+            "the website's Play button cannot be checked from inside the Flatpak sandbox",
+            "On the host, `xdg-mime query default x-scheme-handler/roblox-player` shows what it opens, and \
+             `xdg-mime default io.github.AxxzyWasTaken.CordialSilicon.desktop x-scheme-handler/roblox-player \
+             x-scheme-handler/roblox` sets it to Cordial.",
+        );
+    }
     const FIX: &str = "Installing Cordial from a package registers it. From a source build, copy \
                        packaging/io.github.AxxzyWasTaken.CordialSilicon.desktop to ~/.local/share/applications/ and run \
                        `xdg-mime default io.github.AxxzyWasTaken.CordialSilicon.desktop x-scheme-handler/roblox-player x-scheme-handler/roblox`.";
@@ -955,16 +983,28 @@ fn default_in(text: &str, scheme: &str) -> Option<String> {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
             in_section = trimmed == "[Default Applications]";
-        } else if in_section {
-            if let Some((key, value)) = trimmed.split_once('=') {
-                if key.trim() == scheme {
-                    // A list is allowed; the first entry is the default.
-                    return value.split(';').map(str::trim).find(|v| !v.is_empty()).map(String::from);
-                }
-            }
+        } else if in_section
+            && let Some((key, value)) = trimmed.split_once('=')
+            && key.trim() == scheme
+        {
+            // A list is allowed; the first entry is the default.
+            return value.split(';').map(str::trim).find(|v| !v.is_empty()).map(String::from);
         }
     }
     None
+}
+
+/// The game opens Roblox's web pages, some sign-in checks among them, in WebKitGTK.
+pub fn web_windows(refused: bool) -> Check {
+    if !refused {
+        return check(Level::Ok, "nothing was found that stops Roblox's web windows opening", "");
+    }
+    check(
+        Level::Warn,
+        "Roblox's web windows cannot open, which some sign-in checks need",
+        "This system refuses the sandbox they run in, as Ubuntu 24.04 does by default. \
+         Use Cordial's Flatpak or .deb. To sign in without either, try Quick Sign-in.",
+    )
 }
 
 /// Plugins that run code are Deno programs. Info rather than a warning: most
@@ -1033,14 +1073,10 @@ fn free_bytes(path: &Path) -> Option<u64> {
     Some(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
-/// Which profiles are open in a running client, as a count.
-///
-/// **Not named**, and not one line per profile: a profile name is often the
-/// account's, and this output is pasted into public issues -- the same rule
-/// `diagnostics.rs` keeps. A count says what a bug report needs (several
-/// profiles open at once is its own risk, see `multi_instance_warning.rs`) and
-/// nothing about whose they are. `is_held` is the same non-blocking `flock`
-/// [`profile::acquire`] takes, so probing a live profile disturbs nothing.
+/// Which profiles are open in a running client, as a count only: a profile name
+/// is often the account's and this is pasted in public. `is_held` is the same
+/// non-blocking `flock` [`profile::acquire`] takes, so probing a live profile
+/// disturbs nothing.
 pub fn profile_locks(names: &[String], is_held: impl Fn(&str) -> bool) -> Check {
     let held = names.iter().filter(|n| is_held(n)).count();
     match (names.len(), held) {
@@ -1060,12 +1096,9 @@ pub fn profile_locks(names: &[String], is_held: impl Fn(&str) -> bool) -> Check 
     }
 }
 
-/// "Play in VR" (ADR-053). Optional, so nothing here is worse than `Info`
-/// unless the user chose a runtime that has since gone, which is `Warn`: the
-/// button they set up will not work and the doctor is where they look.
-///
-/// One line when VR was never set up, because a launcher whose doctor lists
-/// three missing VR pieces to somebody who has no headset reads as broken.
+/// "Play in VR" (ADR-053). Optional, so nothing is worse than `Info` unless the
+/// chosen runtime has gone, which is `Warn`. One line when VR was never set up,
+/// so people without a headset are not shown three missing pieces.
 pub fn vr(readiness: &crate::vr::Readiness, runtime_chosen: bool) -> Vec<Check> {
     use crate::vr::Chosen;
     if readiness.quest_build.is_none() && !runtime_chosen {
@@ -1077,20 +1110,14 @@ pub fn vr(readiness: &crate::vr::Readiness, runtime_chosen: bool) -> Vec<Check> 
     }
     let mut out = vec![match &readiness.quest_build {
         Some(e) => check(Level::Ok, format!("VR: Quest build {} is imported", e.version), ""),
-        None => check(
-            Level::Info,
-            "VR: no Quest build imported",
-            "Import it from your headset in Settings → VR.",
-        ),
+        None => check(Level::Info, "VR: no Quest build imported", "Import it from your headset in Settings → VR."),
     }];
     out.push(match &readiness.runtime {
         Chosen::System(r) => check(Level::Ok, format!("VR: OpenXR runtime {} (the system's active one)", r.name), ""),
         Chosen::Manifest(r) => check(Level::Ok, format!("VR: OpenXR runtime {} (chosen in Settings)", r.name), ""),
-        Chosen::Missing(why) => check(
-            if runtime_chosen { Level::Warn } else { Level::Info },
-            "VR: no usable OpenXR runtime",
-            why.clone(),
-        ),
+        Chosen::Missing(why) => {
+            check(if runtime_chosen { Level::Warn } else { Level::Info }, "VR: no usable OpenXR runtime", why.clone())
+        }
     });
     match readiness.wivrn_server {
         Some(true) => out.push(check(Level::Ok, "VR: the WiVRn server is running", "")),
@@ -1106,544 +1133,4 @@ pub fn vr(readiness: &crate::vr::Readiness, runtime_chosen: bool) -> Vec<Check> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn wayland_env() -> Env {
-        Env {
-            wayland_display: Some("wayland-1".into()),
-            runtime_dir: Some(PathBuf::from("/nonexistent-runtime")),
-            ..Env::default()
-        }
-    }
-
-    #[test]
-    fn a_failure_outranks_a_warning_and_the_exit_code_follows_failures_only() {
-        assert!(Level::Fail > Level::Warn && Level::Warn > Level::Info && Level::Info > Level::Ok);
-        let warn_only = [check(Level::Warn, "w", "fix")];
-        assert_eq!(exit_status(&warn_only), 0);
-        assert_eq!(exit_status(&[check(Level::Fail, "f", "fix")]), 1);
-    }
-
-    #[test]
-    fn the_home_directory_is_never_printed() {
-        assert_eq!(
-            private_with("cordial-run is at /home/a/.local/bin/cordial-run", "/home/a"),
-            "cordial-run is at ~/.local/bin/cordial-run"
-        );
-        assert_eq!(private_with("/home/a is home", "/home/a/"), "~ is home");
-    }
-
-    /// The fork replaced the bare string, so `/home/ab/x` became `~b/x` for a
-    /// user called `a`: wrong for both of them.
-    #[test]
-    fn a_neighbouring_path_that_only_starts_the_same_is_left_alone() {
-        assert_eq!(private_with("/home/ab/x and /home/a/y", "/home/a"), "/home/ab/x and ~/y");
-        assert_eq!(private_with("/srv/home/a/x", "/home/a"), "/srv/home/a/x");
-        assert_eq!(private_with("nothing here", "/home/a"), "nothing here");
-        assert_eq!(private_with("anything", "/"), "anything", "a root home has no name to hide");
-    }
-
-    #[test]
-    fn a_missing_library_is_not_loadable_and_libc_is() {
-        assert!(!loadable("libcordial-there-is-no-such-library.so.9"));
-        assert!(loadable("libc.so.6"));
-    }
-
-    #[test]
-    fn driver_files_named_by_the_environment_win() {
-        let dir = tempfile::tempdir().unwrap();
-        let icd = dir.path().join("test_icd.json");
-        std::fs::write(&icd, "{}").unwrap();
-        std::env::set_var("VK_DRIVER_FILES", &icd);
-        let found = vulkan_drivers();
-        std::env::remove_var("VK_DRIVER_FILES");
-        assert_eq!(found, vec!["test_icd.json".to_string()]);
-    }
-
-    #[test]
-    fn nixos_driver_directory_is_searched() {
-        let dirs = vulkan_icd_dirs(Some(PathBuf::from("/home/a/.local/share")), "/usr/local/share:/usr/share");
-        assert!(dirs.contains(&PathBuf::from("/run/opengl-driver/share/vulkan/icd.d")));
-        assert_eq!(dirs[0], PathBuf::from("/home/a/.local/share/vulkan/icd.d"), "the user's own directory is read first");
-    }
-
-    #[test]
-    fn the_loader_and_gtk_backends_are_told_apart() {
-        assert!(!uses_x11(false, true), "a Wayland session with nothing forced");
-        assert!(uses_x11(true, true), "CORDIAL_X11 forces X11 over a compositor");
-        assert!(uses_x11(false, false), "no compositor leaves X11");
-    }
-
-    #[test]
-    fn the_build_origin_is_a_note_and_never_a_warning() {
-        use crate::version::Origin;
-        let official = build_origin(&Origin::Official);
-        assert_eq!((official.level, official.what.as_str()), (Level::Ok, "Official build"));
-        let fork = build_origin(&Origin::Unofficial { remote: Some("https://github.com/a/b".into()) });
-        assert_eq!(fork.level, Level::Info);
-        assert_eq!(fork.what, "Unofficial build from https://github.com/a/b");
-        assert!(fork.fix.contains("Say so"));
-    }
-
-    #[test]
-    fn a_session_with_no_display_fails() {
-        let c = session(&Env::default());
-        assert_eq!(c.level, Level::Fail);
-        assert!(!c.fix.is_empty());
-    }
-
-    #[test]
-    fn a_wayland_display_whose_socket_is_missing_fails_and_names_it() {
-        let c = session(&wayland_env());
-        assert_eq!(c.level, Level::Fail);
-        assert!(c.what.contains("wayland-1"), "{}", c.what);
-    }
-
-    #[test]
-    fn wayland_is_ok_and_x11_is_a_warning_with_a_reason() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("wayland-1"), "").unwrap();
-        let wayland = Env { runtime_dir: Some(dir.path().to_path_buf()), ..wayland_env() };
-        assert_eq!(session(&wayland).level, Level::Ok);
-
-        // Forced on a Wayland session: the fix is to unset the variable.
-        let forced = Env { cordial_x11: true, ..wayland.clone() };
-        let c = session(&forced);
-        assert_eq!(c.level, Level::Warn);
-        assert!(c.what.contains("CORDIAL_X11") && c.fix.contains("Unset CORDIAL_X11"), "{c:?}");
-
-        // A plain X11 session.
-        let x11 = Env { display: Some(":0".into()), ..Env::default() };
-        let c = session(&x11);
-        assert_eq!(c.level, Level::Warn);
-        assert!(c.fix.contains("Wayland"), "{c:?}");
-
-        // A Wayland session that lost its socket variable is a different fix.
-        let dropped = Env { display: Some(":0".into()), session_type: Some("wayland".into()), ..Env::default() };
-        assert!(session(&dropped).what.contains("WAYLAND_DISPLAY is not set"));
-    }
-
-    #[test]
-    fn inside_gamescope_the_game_is_x11_whichever_way_wayland_display_is_set() {
-        // Without --expose-wayland: set, and empty. Measured 2026-10-15.
-        let blank = Env {
-            wayland_display: None,
-            display: Some(":2".into()),
-            session_type: Some("x11".into()),
-            gamescope: Some("gamescope-0".into()),
-            ..Env::default()
-        };
-        let c = session(&blank);
-        assert_eq!(c.level, Level::Warn);
-        assert!(c.what.contains("gamescope"), "{c:?}");
-
-        // With it: a real socket that cannot host the subsurface.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("gamescope-0"), "").unwrap();
-        let exposed = Env {
-            wayland_display: Some("gamescope-0".into()),
-            runtime_dir: Some(dir.path().to_path_buf()),
-            session_type: Some("wayland".into()),
-            ..blank.clone()
-        };
-        let c = session(&exposed);
-        assert_eq!(c.level, Level::Warn);
-        assert!(c.what.contains("gamescope") && !c.what.contains("lost"), "{c:?}");
-        assert!(NvidiaHost::read_with(&exposed, Path::new("/nonexistent"), Path::new("/nonexistent")).uses_x11);
-    }
-
-    #[test]
-    fn a_launcher_on_xwayland_does_not_make_the_game_x11() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("wayland-1"), "").unwrap();
-        let env = Env {
-            runtime_dir: Some(dir.path().to_path_buf()),
-            gdk_backend: Some("x11".into()),
-            ..wayland_env()
-        };
-        let c = session(&env);
-        assert_eq!(c.level, Level::Ok, "{c:?}");
-        assert!(c.what.contains("GDK_BACKEND=x11"), "{c:?}");
-    }
-
-    fn device(kind: Kind, vendor: u32, name: &str) -> Device {
-        Device {
-            vendor_id: vendor,
-            device_id: 1,
-            kind,
-            name: name.into(),
-            driver_name: Some("driver".into()),
-            driver_info: None,
-            driver_version: 1 << 22,
-            api_version: (1 << 22) | (3 << 12),
-        }
-    }
-
-    #[test]
-    fn a_working_gpu_is_named_with_its_vendor_and_driver() {
-        let devices = Ok(vec![device(Kind::Discrete, 0x10de, "RTX")]);
-        let checks = vulkan_devices(Some(&devices), &[0x10de], false, &FlatpakGl::NotFlatpak);
-        assert_eq!(checks.len(), 1);
-        assert_eq!(checks[0].level, Level::Ok);
-        assert!(checks[0].what.contains("RTX") && checks[0].what.contains("NVIDIA"), "{:?}", checks[0]);
-    }
-
-    /// The point of the probe: Vulkan "works" and it is the CPU.
-    #[test]
-    fn a_cpu_only_vulkan_is_a_warning_that_says_the_gpu_is_unused() {
-        let devices = Ok(vec![device(Kind::Cpu, 0x10005, "llvmpipe (LLVM 19.1, 256 bits)")]);
-        let with_gpu = vulkan_devices(Some(&devices), &[0x10de], false, &FlatpakGl::NotFlatpak);
-        assert_eq!(with_gpu.len(), 1);
-        assert_eq!(with_gpu[0].level, Level::Warn);
-        assert!(with_gpu[0].what.contains("llvmpipe"), "{:?}", with_gpu[0]);
-        assert!(with_gpu[0].fix.contains("NVIDIA GPU") && with_gpu[0].fix.contains("not being used"), "{:?}", with_gpu[0]);
-        // Roblox does not render on the CPU Vulkan device (it logs "is emulated,
-        // skipping" and takes OpenGL ES), so the line must not say it does.
-        assert!(with_gpu[0].fix.contains("OpenGL ES") && !with_gpu[0].fix.contains("render in software"), "{:?}", with_gpu[0]);
-
-        // With no GPU seen by the kernel, it does not claim one.
-        let without = vulkan_devices(Some(&devices), &[], false, &FlatpakGl::NotFlatpak);
-        assert!(!without[0].fix.contains("kernel reports"), "{:?}", without[0]);
-    }
-
-    #[test]
-    fn a_cpu_renderer_beside_a_real_gpu_is_only_a_note() {
-        let devices = Ok(vec![
-            device(Kind::Integrated, 0x8086, "Intel(R) Graphics"),
-            device(Kind::Cpu, 0x10005, "llvmpipe"),
-        ]);
-        let checks = vulkan_devices(Some(&devices), &[0x8086], false, &FlatpakGl::NotFlatpak);
-        assert!(checks.iter().all(|c| c.level != Level::Warn), "{checks:?}");
-        assert!(checks.iter().any(|c| c.what.contains("Intel")));
-    }
-
-    #[test]
-    fn every_way_the_probe_can_fail_is_a_warning_with_a_fix() {
-        for failure in [
-            Failure::Instance(-9),
-            Failure::Instance(-3),
-            Failure::NoDevices,
-            Failure::TimedOut,
-            Failure::Crashed("the probe ended with signal: 11 (SIGSEGV)".into()),
-        ] {
-            let checks = vulkan_devices(Some(&Err(failure.clone())), &[], false, &FlatpakGl::NotFlatpak);
-            assert_eq!(checks.len(), 1);
-            assert_eq!(checks[0].level, Level::Warn, "{failure:?}");
-            assert!(!checks[0].fix.trim().is_empty(), "{failure:?} has no fix");
-        }
-        // No loader was already reported by the file check; here it is a note.
-        let none = vulkan_devices(Some(&Err(Failure::NoLoader)), &[], false, &FlatpakGl::NotFlatpak);
-        assert_eq!(none[0].level, Level::Info);
-    }
-
-    #[test]
-    fn a_flatpak_is_told_about_the_gl_extension_and_not_a_distro_package() {
-        let checks = vulkan_devices(Some(&Err(Failure::Instance(-9))), &[], true, &FlatpakGl::NotFlatpak);
-        assert!(checks[0].fix.contains("org.freedesktop.Platform.GL"), "{:?}", checks[0]);
-        assert!(!checks[0].fix.contains("apt"), "{:?}", checks[0]);
-    }
-
-    fn nvidia_device(major: u32, minor: u32) -> Device {
-        Device { driver_version: (major << 22) | (minor << 14), ..device(Kind::Discrete, 0x10de, "RTX") }
-    }
-
-    /// A Wayland session on a machine whose module is 580.82.09, in a Flatpak
-    /// that carries the matching extension and has modeset on: everything
-    /// passes. Each test spoils one thing.
-    fn good_host() -> NvidiaHost {
-        NvidiaHost {
-            in_flatpak: true,
-            uses_x11: false,
-            kernel_module: Some("580.82.09".into()),
-            sandbox_extensions: vec!["580.82.09".into()],
-            modeset: Some("Y\n".into()),
-            forced: None,
-        }
-    }
-
-    fn run(host: &NvidiaHost) -> Vec<Check> {
-        nvidia_checks(&[nvidia_device(580, 82)], host)
-    }
-
-    #[test]
-    fn a_healthy_nvidia_machine_passes_every_line() {
-        let checks = run(&good_host());
-        assert_eq!(checks.len(), 3, "{checks:?}");
-        assert!(checks.iter().all(|c| c.level == Level::Ok && c.fix.is_empty()), "{checks:?}");
-    }
-
-    #[test]
-    fn nothing_is_said_unless_a_device_is_nvidia() {
-        let mut host = good_host();
-        host.modeset = Some("N".into());
-        host.sandbox_extensions.clear();
-        assert!(nvidia_checks(&[device(Kind::Discrete, 0x1002, "Radeon")], &host).is_empty());
-        assert!(nvidia_checks(&[device(Kind::Integrated, 0x8086, "Intel")], &host).is_empty());
-        assert!(nvidia_checks(&[], &host).is_empty());
-        // A CPU renderer carrying NVIDIA's vendor id is not an NVIDIA GPU.
-        assert!(nvidia_checks(&[device(Kind::Cpu, 0x10de, "llvmpipe")], &host).is_empty());
-        // The module being loaded is not the gate: a hybrid laptop on Intel.
-        assert!(host.kernel_module.is_some());
-        assert!(nvidia_checks(&[device(Kind::Integrated, 0x8086, "Intel")], &host).is_empty());
-    }
-
-    #[test]
-    fn the_reported_driver_series_warn_and_the_others_do_not() {
-        for major in [535, 550] {
-            let checks = nvidia_checks(&[nvidia_device(major, 1)], &good_host());
-            assert_eq!(checks[0].level, Level::Warn, "{major}");
-            assert!(checks[0].what.contains(&format!("series {major}")), "{:?}", checks[0]);
-            assert!(checks[0].fix.contains("580") && checks[0].fix.contains("OpenGL ES"), "{:?}", checks[0]);
-            assert!(checks[0].fix.contains("not been tried"), "must say it is untested: {:?}", checks[0]);
-        }
-        for major in [470, 545, 555, 570, 580, 595] {
-            let checks = nvidia_checks(&[nvidia_device(major, 1)], &good_host());
-            assert_eq!(checks[0].level, Level::Ok, "{major}: {:?}", checks[0]);
-        }
-        // A driver that reports no version is not read as a series.
-        let none = nvidia_checks(&[nvidia_device(0, 0)], &good_host());
-        assert_eq!(none[0].level, Level::Info, "{:?}", none[0]);
-    }
-
-    /// The minor wraps at 256 (535.309.01), so the line keys on the major and
-    /// never prints a packed minor it cannot trust.
-    #[test]
-    fn the_series_line_does_not_print_the_untrustworthy_packed_minor() {
-        let checks = nvidia_checks(&[nvidia_device(535, 309 & 0xff)], &good_host());
-        assert!(!checks[0].what.contains(&format!("535.{}", 309 & 0xff)), "{:?}", checks[0]);
-    }
-
-    #[test]
-    fn the_test_override_gates_any_gpu_as_nvidia_and_says_so() {
-        let mut host = good_host();
-        host.forced = nvidia::parse_override("0x10de@550.163.01");
-        let intel = [Device { driver_version: 0, ..device(Kind::Integrated, 0x8086, "Intel") }];
-        let checks = nvidia_checks(&intel, &host);
-        assert_eq!(checks.len(), 3, "{checks:?}");
-        assert_eq!(checks[0].level, Level::Warn, "{:?}", checks[0]);
-        assert!(checks[0].what.contains("series 550") && checks[0].what.contains("test only"), "{:?}", checks[0]);
-        // A CPU renderer is still not an NVIDIA GPU, forced or not.
-        assert!(nvidia_checks(&[device(Kind::Cpu, 0x10005, "llvmpipe")], &host).is_empty());
-    }
-
-    #[test]
-    fn the_flatpak_extension_is_compared_with_the_host_and_says_what_it_could_not_see() {
-        let line = |host: &NvidiaHost| run(host).remove(1);
-
-        let mut host = good_host();
-        host.sandbox_extensions = vec![];
-        let c = line(&host);
-        assert_eq!(c.level, Level::Warn);
-        assert!(c.what.contains("580.82.09") && c.what.contains("no NVIDIA GL extension"), "{c:?}");
-        assert!(c.fix.contains("flatpak update") && c.fix.contains("GL.nvidia-580-82-09"), "{c:?}");
-
-        host.sandbox_extensions = vec!["550.163.01".into(), "535.183.01".into()];
-        let c = line(&host);
-        assert_eq!(c.level, Level::Warn);
-        assert!(c.what.contains("550.163.01, 535.183.01"), "{c:?}");
-        assert!(c.fix.contains("flatpak update"), "{c:?}");
-
-        // Dashes or dots, it is the same version.
-        host.sandbox_extensions = vec!["580.82.09".into()];
-        assert_eq!(line(&host).level, Level::Ok);
-
-        // In a sandbox that cannot see the module: unknown, not a mismatch.
-        host.kernel_module = None;
-        host.sandbox_extensions = vec![];
-        let c = line(&host);
-        assert_eq!(c.level, Level::Info);
-        assert!(c.what.contains("not visible"), "{c:?}");
-
-        // Outside a Flatpak there is no second copy to disagree.
-        host.in_flatpak = false;
-        let c = line(&host);
-        assert_eq!(c.level, Level::Info);
-        assert!(c.what.contains("not a Flatpak"), "{c:?}");
-    }
-
-    #[test]
-    fn modeset_warns_only_when_it_is_off_on_wayland_and_says_when_it_cannot_see() {
-        let line = |host: &NvidiaHost| run(host).remove(2);
-        let mut host = good_host();
-
-        for off in ["N\n", "0"] {
-            host.modeset = Some(off.into());
-            let c = line(&host);
-            assert_eq!(c.level, Level::Warn, "{off:?}");
-            assert!(c.fix.contains("nvidia-drm.modeset=1") && c.fix.contains("595"), "{c:?}");
-        }
-
-        // On X11 it does not matter, so it is a note.
-        host.uses_x11 = true;
-        let c = line(&host);
-        assert_eq!(c.level, Level::Info);
-        assert!(c.fix.is_empty(), "{c:?}");
-        host.uses_x11 = false;
-
-        for on in ["Y\n", "1"] {
-            host.modeset = Some(on.into());
-            assert_eq!(line(&host).level, Level::Ok, "{on:?}");
-        }
-
-        // Unreadable (a Flatpak sandbox, or no nvidia_drm): not guessed at.
-        host.modeset = None;
-        let c = line(&host);
-        assert_eq!(c.level, Level::Info);
-        assert!(c.what.contains("not visible from here"), "{c:?}");
-
-        host.modeset = Some("maybe".into());
-        assert_eq!(line(&host).level, Level::Info);
-    }
-
-    /// The sysfs and sandbox reads, against directories a test made.
-    #[test]
-    fn the_host_is_read_from_the_paths_it_is_given() {
-        let dir = tempfile::tempdir().unwrap();
-        let gl = dir.path().join("GL");
-        for name in ["default", "nvidia-580-82-09"] {
-            std::fs::create_dir_all(gl.join(name)).unwrap();
-        }
-        let modeset = dir.path().join("modeset");
-        std::fs::write(&modeset, "N\n").unwrap();
-        let env = Env { in_flatpak: true, wayland_display: Some("wayland-0".into()), ..Env::default() };
-        let host = NvidiaHost::read_with(&env, &gl, &modeset);
-        assert_eq!(host.sandbox_extensions, vec!["580.82.09".to_string()]);
-        assert_eq!(host.modeset.as_deref(), Some("N\n"));
-        assert!(host.in_flatpak && !host.uses_x11);
-
-        let gone = NvidiaHost::read_with(&env, &dir.path().join("none"), &dir.path().join("nope"));
-        assert!(gone.sandbox_extensions.is_empty() && gone.modeset.is_none());
-    }
-
-    /// An NVIDIA GPU the kernel sees and Vulkan does not is where a Flatpak's
-    /// missing extension shows up, and no NVIDIA device exists to run the
-    /// NVIDIA checks on, so the CPU-only line carries the finding.
-    #[test]
-    fn a_cpu_only_vulkan_beside_an_nvidia_gpu_carries_the_extension_finding() {
-        let devices = Ok(vec![device(Kind::Cpu, 0x10005, "llvmpipe")]);
-        let mismatch = FlatpakGl::Missing { host: "580.82.09".into() };
-        let c = vulkan_devices(Some(&devices), &[0x10de], true, &mismatch);
-        assert!(c[0].fix.contains("flatpak update") && c[0].fix.contains("580.82.09"), "{:?}", c[0]);
-
-        // A matching extension is not a cause, so it is not offered as one.
-        let c = vulkan_devices(Some(&devices), &[0x10de], true, &FlatpakGl::Matches("580.82.09".into()));
-        assert!(!c[0].fix.contains("flatpak update"), "{:?}", c[0]);
-        assert!(c[0].fix.contains("docs/nvidia.md"), "{:?}", c[0]);
-
-        // And nothing NVIDIA-shaped for a machine whose kernel GPU is not.
-        let c = vulkan_devices(Some(&devices), &[0x8086], true, &mismatch);
-        assert!(!c[0].fix.contains("flatpak update") && !c[0].fix.contains("nvidia.md"), "{:?}", c[0]);
-    }
-
-    #[test]
-    fn the_kernel_gpu_ids_are_read_as_hex() {
-        assert_eq!(parse_hex("0x10de"), Some(0x10de));
-        assert_eq!(parse_hex("8086"), Some(0x8086));
-        assert_eq!(parse_hex("nonsense"), None);
-    }
-
-    #[test]
-    fn profile_locks_count_and_never_name() {
-        let names: Vec<String> = ["alice", "bob", "carol"].map(String::from).to_vec();
-        let none = profile_locks(&names, |_| false);
-        assert_eq!(none.level, Level::Ok);
-        let one = profile_locks(&names, |n| n == "bob");
-        assert_eq!(one.level, Level::Info);
-        assert!(one.what.starts_with("1 of 3"), "{}", one.what);
-        let two = profile_locks(&names, |n| n != "carol");
-        assert!(two.what.starts_with("2 of 3"), "{}", two.what);
-        for c in [&none, &one, &two] {
-            assert!(
-                !["alice", "bob", "carol"].iter().any(|n| c.what.contains(n) || c.fix.contains(n)),
-                "a profile name reached the output: {c:?}"
-            );
-        }
-        assert_eq!(profile_locks(&[], |_| true).level, Level::Info);
-    }
-
-    #[test]
-    fn the_play_button_handler_is_read_from_the_default_section_only() {
-        let text = "[Added Associations]\nx-scheme-handler/roblox-player=a.desktop\n\
-                    [Default Applications]\nx-scheme-handler/roblox-player=b.desktop;c.desktop;\n";
-        assert_eq!(default_in(text, "x-scheme-handler/roblox-player").as_deref(), Some("b.desktop"));
-        assert_eq!(default_in(text, "x-scheme-handler/roblox"), None);
-
-        assert_eq!(handler_check(Some(DESKTOP_ID)).level, Level::Ok);
-        let other = handler_check(Some("org.vinegarhq.Sober.desktop"));
-        assert_eq!(other.level, Level::Warn);
-        assert!(other.what.contains("Sober"), "{other:?}");
-        assert_eq!(handler_check(None).level, Level::Warn);
-        assert_eq!(handler_check(Some("")).level, Level::Warn);
-    }
-
-    #[test]
-    fn a_shared_filesystem_gets_one_disk_line() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(device_of(dir.path()).is_some());
-        assert_eq!(device_of(&dir.path().join("a/b")), device_of(dir.path()));
-        assert!(free_bytes(dir.path()).is_some());
-    }
-
-    #[test]
-    fn deno_is_never_worse_than_a_note() {
-        // Whichever way this machine answers.
-        assert!(matches!(deno().level, Level::Ok | Level::Info));
-    }
-
-    #[test]
-    fn the_verdict_counts_and_the_render_indents_the_fix() {
-        let checks = [
-            check(Level::Ok, "fine", ""),
-            check(Level::Warn, "odd", "do this\nthen that"),
-        ];
-        let text = render(&checks);
-        assert!(text.contains("ok    fine\n"), "{text}");
-        assert!(text.contains("      do this\n      then that\n"), "{text}");
-        assert!(text.trim_end().ends_with("1 warning; Roblox should still start."), "{text}");
-        assert!(verdict(&[check(Level::Fail, "f", "x")]).contains("1 problem will stop"));
-        assert!(verdict(&[]).starts_with("Nothing found"));
-    }
-
-    /// The whole list, on whatever machine runs the tests, with the child
-    /// process left out. Every warning and failure must say what to do.
-    #[test]
-    fn every_check_that_warns_or_fails_says_what_to_do() {
-        let inputs = Inputs { gamemode: true, probe_vulkan: false };
-        for c in machine(&inputs) {
-            if matches!(c.level, Level::Warn | Level::Fail) {
-                assert!(!c.fix.trim().is_empty(), "{:?} has no fix", c.what);
-            }
-        }
-    }
-
-    #[test]
-    fn vr_is_one_info_line_until_somebody_sets_it_up() {
-        use crate::vr::{Chosen, Readiness, Runtime};
-        let never = Readiness { quest_build: None, runtime: Chosen::Missing("none".into()), wivrn_server: None, sandboxed: false };
-        let lines = vr(&never, false);
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].level, Level::Info);
-
-        let wivrn = Runtime { id: "io.github.wivrn.wivrn".into(), name: "WiVRn".into(), manifest: "/x.json".into() };
-        let entry = cordial_update::store::Entry {
-            version: "2.740.0.927".into(),
-            dir: "/b".into(),
-            loaded_by: None,
-            bytes: 0,
-            complete: true,
-            content_hash: None,
-            signer: None,
-            provenance: None,
-            version_code: None,
-        };
-        let set_up = Readiness { quest_build: Some(entry), runtime: Chosen::Manifest(wivrn), wivrn_server: Some(false), sandboxed: false };
-        let lines = vr(&set_up, true);
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        assert!(lines.iter().all(|c| c.level <= Level::Info), "VR is optional and must not fail the doctor");
-
-        let gone = Readiness { quest_build: None, runtime: Chosen::Missing("gone".into()), wivrn_server: None, sandboxed: false };
-        assert!(vr(&gone, true).iter().any(|c| c.level == Level::Warn));
-    }
-
-}
+mod tests;

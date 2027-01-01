@@ -1,7 +1,7 @@
 # ADR-012: A profile is storage; an instance is a window
 
 **Status:** accepted
-**Extended by:** [ADR-013](ADR-013-per-profile-configuration.md)
+**Extended by:** [ADR-013](ADR-013-per-profile-configuration.md), [ADR-099](ADR-099-a-flatpak-keeps-sign-ins-in-an-encrypted-file.md) (a Flatpak keeps the sign-in in an encrypted file)
 **Related:** [ADR-002](ADR-002-core-shell-and-ui-handoff.md), [ADR-005](ADR-005-flag-service.md), [ADR-006](ADR-006-plugin-events-and-first-party.md)
 
 ## Decision
@@ -86,7 +86,7 @@ is what made the separate data root read as belt-and-braces when it was in fact
 the only thing standing between two agents and each other's Roblox storage.
 
 **Fixed by giving the client the other end of the same lock, not a second
-lock.** `cordial_shell::profile::claim_for_instance` is what `cordial-run` calls
+lock.** `cordial_host_core::profile::claim_for_instance` is what `cordial-run` calls
 now, before anything reads or writes the profile:
 
 - handed a descriptor by a launcher, it **adopts** it — verifying against
@@ -115,6 +115,14 @@ real `deno` sandbox outlives a client long enough to matter is **`INFERRED`** �
 what is measured is that *any* process the client execs inherits the lock, and
 the sandbox is the client's one exec. Fixed here as a consequence of adopting
 the descriptor properly rather than by design.
+
+**`cordial-session` does the same for what it starts.** It stands between the
+launcher and the Rosemary runtime, so the locks it was handed, on the profile and
+on the build, go to the runtime and not to the plugins it runs
+(`profile::Handed`). `cordial-rosemary`, Rosemary and what Rosemary starts still
+inherit them. That is meant for the Rosemary server and game, which write into
+the profile. That a program the game opens, such as a browser, keeps the profile
+busy too is **`INFERRED`**: it depends on what Rosemary closes before starting it.
 
 **Rejected: an escape hatch for running two clients on one profile.** It was
 considered, because the case is real — somebody testing wants two windows on one
@@ -291,7 +299,7 @@ runs on one computer. The API reached is identical; only the client differs.
 constraint, and it is the owner's: *users cannot play Roblox if they have not
 unlocked their keyring*. Losing the stored session must degrade to "sign in
 again" and never to "the client will not start", and never to a dialog standing
-between somebody and the game. So `crates/cordial-shell/src/secrets.rs`, shared
+between somebody and the game. So `crates/cordial-host-core/src/secrets.rs`, shared
 with the runtime through its existing `secrets` module:
 
 - reads the default collection's `Locked` property and **never calls `Unlock`**.
@@ -300,8 +308,8 @@ with the runtime through its existing `secrets` module:
   would unlock it was never typed, so locked is the ordinary state on those
   machines rather than an edge case;
 - runs every D-Bus call on its own thread behind a two-second probe timeout and
-  a five-second call timeout, because `zbus`'s blocking API has no per-call
-  timeout and a save runs on the looper thread — an unbounded call there would
+  a five-second call timeout, because a D-Bus call here has no time limit of
+  its own and a save runs on the looper thread — an unbounded call there would
   present as the client freezing mid-game, not as a slow keyring;
 - treats missing, locked, dismissed, absent and unusable identically: nothing
   saved, one line in the log, a client on the landing page.
@@ -314,11 +322,43 @@ the file, says that anything which can read their files can take the account,
 and says how to refuse it, on every launch. `CORDIAL_SECRET_STORE` is the
 setting — `auto` (default), `keyring` (refuse the fallback and accept no saved
 session), `file` (skip the service) — in the same spirit as Sober's
-`use_libsecret`, and the shell should surface it and pass it in the
-environment `launch.rs` builds for the client. (This cited `CORDIAL_WAYLAND`
-as the example until that variable was removed: `android::backend()` now
-prefers Wayland whenever a compositor is there, per ADR-011, so there is
-nothing for a launcher to opt into.)
+`use_libsecret`.
+
+**The same three are a row in Settings** (#253), saved to
+`$XDG_CONFIG_HOME/cordial/secret-store` and read by the module itself, so the
+launcher and a `cordial-run` started by hand agree. The variable still wins.
+Changing the row moves every profile's cookies, identity and engine secure
+values between the keyring and the files: copy and read back, save the choice,
+then delete the old copies, so a failure leaves what worked in place. It is
+refused while any profile has a client, which has already decided where it
+writes. A keyring that is locked or absent is neither read nor emptied.
+
+**A sign-out the keyring misses leaves an empty file** under the same name. It
+means signed out: nothing falls back past it, and the next launch that reaches
+the keyring removes the item and then the file.
+
+**A signed-out jar does not replace a login.** The engine's jar holds cookies
+while signed out too, so a launch with the keyring locked writes a `cookies`
+file, and adopting it used to overwrite the signed-in item. A file without
+`.ROBLOSECURITY` is now discarded when the item has one. A sign-out still wins:
+a save that would take the session out of the file writes the empty marker
+instead, and later signed-out saves keep it. No sign-out notification is needed,
+and none has been seen to fire. When one does arrive, the marker is left if
+somebody was signed in, with or without a file, and not for a signed-out jar
+alone. A save into the keyring has no such guard,
+because without a notification that write is all that records the sign-out.
+
+**Deleting a profile with the keyring unreachable**, or one that stops answering
+part-way, still deletes it and leaves a
+`.<name>.signed-out-<kind>` file beside the profiles. A new profile of that name
+turns it into the marker above. A directory removed by hand leaves none, and its
+items are picked up again. With the keyring open, deletion also removes the
+engine's secure values for the profile. A locked deletion leaves them, and
+nothing is owed for them.
+
+**A file a failed adoption left** would be adopted over a later save, so a save
+into the keyring removes it once the item reads back, and otherwise writes the
+newer body into it. A file holding a session is left alone by a signed-out save.
 
 **Keyed by the profile's full path, not its name.** Every agent and every test
 in this repository is told to run under its own `XDG_DATA_HOME`, and every one
@@ -481,7 +521,8 @@ menu button at the start of the header bar. It is labelled with the profile the
 next launch will use; its menu lists the profiles as radio items, then "New
 Profile…" and "Delete Profile…". The window body is the Roblox button alone, with
 a caption beneath it that is empty and hidden unless the profile is uncreated,
-held by another window, or pinned (ADR-033).
+held by another window, or pinned (ADR-033). *(Since 2026-12-22 the body is Play
+and Join, and the caption is above them: [ADR-081](ADR-081-the-launcher-is-play-and-join.md).)*
 
 This reverses the reasoning two sections up for placing it beside the button.
 The avatar's fault was its shape and its corner, not the header bar: a titled
@@ -494,3 +535,32 @@ the lock as the menu opens, a busy profile stays choosable (the dialog behind
 Roblox offers to close its holder), an unusable one does not, deletion still
 asks first and is still refused for a held profile, and "Choose a Profile" in the
 busy dialog opens the menu. Code: `profile_switcher.rs`.
+
+## Added 2026-12-25: what web windows remember
+
+Web windows share one cookie jar for a run, and part of it is kept for the next
+run, so that a page meets the same visitor again, as in a browser.
+
+**WebKit does not keep it.** Its persistent jar is a file that would hold
+`.ROBLOSECURITY` in plain text, which this document rules out, and it cannot be
+told to leave one cookie out. So WebKit's jar stays in memory, and Cordial saves
+a copy as a third secret beside the login and the identity (`web-cookies`), in
+whichever store the user has chosen. Deleting a profile and changing the store
+cover it like the other two.
+
+Kept: cookies for roblox.com with an expiry date, which is stored as the page set
+it and never extended. Not kept: cookies that a browser drops when it closes;
+other sites' cookies; and the four that the engine owns, the login among them,
+because the engine hands those to every window and an old copy could win.
+Local storage is not kept.
+
+**One account's cookies never serve another.** The saved copy names its account,
+or nobody. Signing in on the same jar puts the account's name on it. A second
+account, a sign-out, or a page that signs in by itself drops the jar and the
+saved copy, the security check's own cookies included. Carrying those over would
+tell the page that two accounts belong to one person, and that is the user's to
+disclose.
+A sign-out is noticed at the next web window or sign-in, since no notification of
+one has been seen to fire. Until then the saved copy stays.
+
+Cookies set in the last three seconds before the client quits may be lost.

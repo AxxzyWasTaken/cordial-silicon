@@ -85,7 +85,9 @@ own file watcher restarts the process on a change. `cordial_plugins::reconcile::
 never returns an unpacked plugin, and the reconciler's own bookkeeping
 (`Shared::running`, populated only by `spawn_one`) is seeded only from what
 `start_all` actually started outside that path — so an unpacked plugin never
-appears on either side of the diff. Two supervisors independently deciding to
+appears on either side of the diff. (Until 2026-12-25 `spawn_one` recorded
+unpacked plugins there too, and the first tick stopped each one as no longer
+wanted.) Two supervisors independently deciding to
 restart the same process is not a sharper edge than one; it is a race, and
 the existing one (Deno's) is the one already proven for this case.
 
@@ -165,11 +167,16 @@ not run, the old version is not run in its place, and no later tick starts it.
   the plugin's fingerprint and grant. It is not retried by time or by Deno
   appearing; it lifts only when the plugin's files change again or the
   profile's grant for it changes, which is the user approving in Settings.
-- `Shared::updating` remembers that a plugin's files changed while it ran, and
-  every start of it until one succeeds, including the retry after a spawn
-  failure, goes through `intersect_for_restart`. A grant that changes but
-  still intersects to nothing (the user switched on something the new
-  manifest does not ask for) is recorded again rather than started.
+- `Shared::updating` remembers that a plugin's files changed during this run,
+  and every later start of it goes through `intersect_for_restart`, including
+  the retry after a spawn failure or a crash. It used to be forgotten at the
+  first start that succeeded, so an update could crash on purpose and come back
+  with the old grant. Until 2026-12-25 it also missed an update to a plugin
+  that had already ended, which could exit just before its update to the same
+  end; the files recorded in `Shared::blocked` when it ended now give that
+  away. A grant that changes but still intersects to nothing (the user switched
+  on something the new manifest does not ask for) is recorded again rather than
+  started.
 - The plugin's health entry reads `Update needs approval: <permissions>`,
   naming what the manifest requests that the profile has not granted. Settings
   shows it as a warning icon on the plugin's row, not as a failure, and the
@@ -209,6 +216,18 @@ directory, `interpreter_present` said yes, the spawn said ENOENT, and that was
 reported as "Deno is not installed". The unconfined command now runs the path
 that was found.
 
+## A plugin that ends by itself is not started again every tick
+
+"Started" only means that the process exists. A plugin that ended was wanted and
+not running, so the next tick started it again, once a second for the whole
+session, with whatever it does first each time: a notification, a browser tab.
+
+What it ended with decides (`note_ended`). Exit status 0 means that it did what
+it was for, and it stays ended until its files or grant change, it is switched
+off and on, or the client restarts. Anything else is a crash and gets the
+doubling wait of a failed start, counting on from the crash before unless it ran
+for a minute in between. Settings shows a crash as the plugin's fault line.
+
 ## What is deliberately out of scope
 
 **Asset overlays and a plugin's own `flags.json` do not hot-swap.**
@@ -222,7 +241,9 @@ neither is process-lifecycle work: an overlay changing the *files* the asset
 resolver reaches for while a game is running is a different risk profile
 (ADR-010 already says an overlay is not vetted for gameplay effect) from a
 Deno process starting or stopping, and folding both into one ADR would have
-made the safety argument above harder to follow, not easier.
+made the safety argument above harder to follow, not easier. A plugin's process
+ending does not take its shipped `overlay/` away either, since that needs only
+the plugin to be switched on. Only a directory it registered itself goes.
 
 **`FFlag`/`FInt`/`FString` remain launch-only**, unaffected by any of this.
 `flags.write` already only takes effect at the next launch (ADR-005); nothing
@@ -281,6 +302,13 @@ directly" comment about needing the group signal is, in hindsight, probably
 describing the same confound: a test that exercises both signals together
 cannot tell which one is doing the work.
 
+**Corrected 2026-12-24: the pid signal was not enough either.** `--die-with-parent`
+is armed by bwrap's inner process some milliseconds after the start, so a kill
+before that left the inner bwrap and Deno running: 148 of 400 kills at 0 to 8 ms
+on bwrap 0.13.1. `kill_process_group` now stops the outer bwrap, kills its
+children by pid, then kills it. It waits for the stop to take effect before
+listing them: without the wait, 3 of 400 still got away.
+
 With that fixed, the same sequence — disable while running, confirm the stop,
 re-enable immediately (not after waiting; the point was to stress the case
 where a second change lands before the first has finished tearing down) —
@@ -314,6 +342,12 @@ not committed anywhere; it was a shell one-liner run to isolate the cause
 before touching the source, and is recorded here rather than as a test
 because it exercises bwrap's own process model, not anything this
 repository owns.
+
+A related leak: `std::process::Child` is not killed on drop. A plugin that reads
+its stdin exits on EOF anyway, but one that never reads does not. On 2026-08-28
+ten or more such sandboxed Deno processes were found still running, reparented
+to init, left by tests that panicked before their explicit `kill()`. `Plugin`
+now kills in `Drop`.
 
 ## What would change this
 

@@ -53,9 +53,9 @@ without one still loads, so nothing written before this existed stopped working
 — but a plugin cannot be published or depended upon without it.
 
 `dependencies` names **other Cordial plugins**, by id. It is not npm's field
-under another roof: if you also need a JavaScript package, that is your
-`deno.json`'s business and Cordial neither reads nor validates it. One key
-cannot honestly mean both, and you may well need both.
+under another roof. A JavaScript package has to be bundled into your module:
+Cordial starts Deno without `deno.json`, npm or remote imports, and refuses a
+plugin that imports a file from outside its own folder.
 
 A requirement is written in one of exactly two forms, and a bare version is
 refused:
@@ -75,6 +75,9 @@ A dependency is installed before the plugin that needs it, and **started**
 before it too. That matters: `events.subscribe` only matches types somebody has
 already declared, so a plugin that subscribes to another's events needs that
 other one running first. It is the same order, from the same graph, on purpose.
+
+You get the newest versions that fit together. If the newest version of a
+dependency does not fit, an older one that does is installed instead.
 
 Cordial refuses, by name, on a missing dependency, a requirement nothing
 satisfies, a cycle, and two dependents needing incompatible versions of one
@@ -241,9 +244,14 @@ you get a page, so the button can never appear with nothing behind it.
 | `type` | the row you get | its own keys |
 |---|---|---|
 | `bool` | a switch | `default` |
-| `int` | a spin box | `default`, `minimum`, `maximum`, `step` |
+| `int` | a spin box, or a slider with `"slider": true` | `default`, `minimum`, `maximum`, `step`, `slider` |
 | `choice` | a drop-down | `default`, `options` of `{value,label}` |
 | `text` | an entry | `default` |
+| `list` | lines the user adds and removes | `default`, an array of strings |
+
+A row can wait for another one's answer (`show-when`), and the page can carry a
+picture that follows the answers (`preview`):
+[the reference](../docs/plugin-api/surface.md#preferences-the-users-answers).
 
 Every field takes `key`, `title`, and optionally `description` and `group`.
 Fields sharing a `group` become one group on the page, in the order the groups
@@ -273,13 +281,11 @@ chosen it. Your own state goes in `settings.json`, which is yours to replace.
 names and option labels are shown literally; a control character anywhere in
 them refuses the whole plugin at install rather than being stripped quietly.
 
-**Why you cannot draw the page yourself.** GNOME Shell extensions can, because
-they run inside the shell's own process. Your plugin does not: it is a separate
-sandboxed process with no display and no toolkit, and a plugin able to draw in
-Cordial's window could draw something indistinguishable from Cordial's own
-sign-in dialog. See
-[ADR-020](../docs/adr/ADR-020-declarative-plugin-preferences.md), which also
-lists what the declarative form gives up and what is planned to be added to it.
+**Your code cannot draw on the page.** GNOME Shell extensions can, because they
+run inside the shell's own process. Your plugin is a separate sandboxed process
+with no display, so you lay the page out and Cordial builds it, under a line
+that says whose page it is
+([ADR-096](../docs/adr/ADR-096-plugin-pages.md)).
 
 ## Plugins may declare their own events
 

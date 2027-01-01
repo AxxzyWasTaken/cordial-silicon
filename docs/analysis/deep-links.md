@@ -285,6 +285,18 @@ naming one server. Nothing is lost there the way it would be here, so
 full reasoning. This section's own refusal is unchanged and still correct for
 the input it guards.
 
+**The ticket question is unverified, not settled.** `libroblox.so` contains
+`AuthTicket`, `redeem`, `ticket=`, `/v1/authentication-ticket`,
+`/v1/authentication-ticket/redeem` and `WebLoginProtocolHandleAuthTicket`, so it
+cannot be said that the Android client has no such thing. The strings prove the names exist and nothing about whether a
+desktop link's ticket would be redeemed (the endpoint also issues tickets, which
+mobile Quick Sign-in needs). Sober runs the same client and offers only a
+password, Quick Sign-in by device code and a browser-login window (their issues
+#1243, #1434, #1619), with no ticket redemption anywhere in its tracker. The
+experiment: set `CORDIAL_DEEPLINK_CARRY_TICKET=1`, click a play button on
+roblox.com while signed out in Cordial, and see whether the client ends up
+signed in. It needs an account and a real browser click.
+
 ### 6.3 `describe` printed the ticket, and now does not
 
 **A correction to what this document and the code both implied.** `JoinUrl::describe`
@@ -316,6 +328,123 @@ first two dozen characters of a real ticket would reach that banner. Not a whole
 credential, and not verified against a real link, but it is the same mistake in
 the other crate.
 
+### 6.4 A restored sign-in drops a cold-start link, and what joins instead (#151)
+
+**§5's cold-start publish does not join on a profile whose sign-in is restored.**
+The shell evaluates the link at `APP_READY PlatformAccountRouter`, and the
+restored session's `DID_LOG_IN` arrives 300-450 ms after that, so the link is
+judged as a signed-out one and dropped. Measured on 2.745.0.1142, 2026-12-05,
+`--place-id 132239307080610` on a signed-in profile:
+
+```text
+[deeplink] (cold start) published Linking.detectURL
+[roblox] app ready: PlatformAccountRouter
+[deeplink] the app shell is up and nothing asked to launch an experience ...
+[roblox] datamodel notification: DID_LOG_IN <identity elided, 167 bytes>
+```
+
+**Publishing `Linking.detectURL` again once signed in does not help either.**
+Held until `DID_LOG_IN`, and on a second run until three seconds after
+`HOME_PAGE_INTERACTIVE`, the engine's own log showed no launch request after
+either publish. The one run where a late `detectURL` did reach
+`(messageBus callback): ... experience-launch request` was a #92 startup freeze,
+with the Lua home never drawn, so it says nothing about a healthy shell.
+
+**What joins is `Game.launch` itself, published after `DID_LOG_IN`.** The
+engine's launch listener answers it the way it answers a Play press
+(`experience-launch request`, then `launchUGCGame`), which is app-bridge.md
+§9's 8/8 by another route. `deliver` now holds the link and `tick` publishes
+`{"placeId":…,"referralPage":"DeepLink","joinAttemptId":<uuid v4>}` once the
+sign-in lands. Four runs on the same place joined, each about 0.8 s after the
+publish:
+
+```text
+[deeplink] held until the app shell has signed in; it is published then (#151)
+[deeplink] signed in; published Game.launch for the place (#151)
+[cordial] game: joined place 132239307080610 (universe 10526853622) as …
+```
+
+`CORDIAL_DEEPLINK_COLD_PUBLISH=1` restores §5's cold-start publish and is the
+control: in the same session it ended on Home with the line above. A signed-out
+profile now waits for a sign-in on the landing page rather than having its link
+dropped. A link carrying a sign-in `ticket` is not held and keeps §5's
+cold-start publish, because the ticket exists to sign in. A link that is not
+`experiences/start`, or carries a key `Game.launch` has no field for, is held
+and then published as `Linking.detectURL`, which on a signed-in profile is the
+path shown above not to join a place. It does open the app shell's own pages (§6.6).
+A place link with such a key and a desktop `roblox-player:` link carrying server codes
+through this path are **INFERRED**; only `--place-id` on a signed-in profile was
+run.
+
+### 6.5 The app starts twice, and only the second one keeps a link
+
+A launch through GameActivity starts the Lua app twice: Cordial's
+`nativeAppBridgeStartLuaAppDM`, then the engine's own `initEngine_` →
+`startLuaApp_`, which tears the first app down. Each start loads place 0
+(`game loaded: place 0`). All 83 launch logs on one machine had both.
+
+Usually the first app is replaced before it signs in. On a slow start it reaches
+Home and reports `DID_LOG_IN` first, and until 2026-12-23 the held link was
+published to it. The failed launch, Roblox 2.749.0.1427:
+
+```text
+19.999 [roblox] game loaded: place 0
+20.263 [roblox] app ready: Home
+20.463 [deeplink] signed in; published Game.launch for the place (#151)
+22.144 [roblox] game loaded: place 0
+22.246 [roblox] app ready: Home
+```
+
+The other outcome is a hang: the client stops at two presents, and the engine's
+log ends with the first app's join being torn down:
+
+```text
+2.905 (messageBus callback): ... experience-launch request.
+3.152 setStage: (stage:UGCGame)
+3.276 initEngine_:
+3.282 Forcing finalize experience coordinator with state 1
+3.282 UgcExperienceController: stop: begin (blocking=true dataModel=0x7f87e7f00498)
+```
+
+In the 50 earlier logs that published a link, the 44 published after the second
+load all joined, and of the 6 published between the two, 4 did not. The other 2
+survived the restart, so publishing again would have joined twice.
+
+The link now goes out once, at the first `DID_LOG_IN` after the second load. An
+engine that starts its app once gets it 20 s after signing in, seen only with the
+late post switched off (`CORDIAL_LATE_POST_MS=off`).
+Leaving a game loads place 0 too, so that load is no sign that a link
+was lost. Signed-in launches with `--place-id 1818`, 12 pairs of them interleaved:
+
+| flag cache | first app signed in before it was replaced | before | after |
+|---|---|---|---|
+| none | yes | 0 of 4 joined (2 on Home, 2 hung) | 9 of 9 |
+| none | no | 21 of 21 | 16 of 16 |
+| valid | no | 11 of 11 | 6 of 6 |
+
+Under `--app-bridge` there is no `initEngine_`, and the first sign-in
+is enough.
+
+### 6.6 Share links go through the app shell, and work after sign-in
+
+A share link is `roblox://navigation/share_links?code=…&type=…`, which is what
+`www.roblox.com/share` redirects to. The Lua app registers `roblox.*://navigation/…`
+patterns of its own, so `Linking.detectURL` reaches it although the same message
+launches no place (§6.4). Roblox 2.751.0.1608, 2027-01-01, a signed-in test account:
+
+| Link | Published | The app shell then showed | Runs |
+|---|---|---|---|
+| A made-up code, `type=Server` | into a running client | `ShareLinkInvalidModal`: "Invalid Link. This link doesn't exist." | 1 of 1 |
+| A game's public link, `type=ExperienceDetails` | into a running client | `GameDetail`, that game's page | 1 of 1 |
+| The made-up code | at start, after `DID_LOG_IN` | `ShareLinkInvalidModal` | 4 of 4 |
+| The game's link | at start, after `DID_LOG_IN` | `GameDetail` | 4 of 4 |
+| Each of them, with `CORDIAL_DEEPLINK_NO_PUBLISH=1` (control) | nothing | Home | 1 of 1 each |
+
+**INFERRED:** that a real `type=Server` link joins its server. Nobody had one to try.
+
+The engine prints the whole link, code included, in its own log as a
+`DLIC seedless detect` warning. The log export cuts it with every other URL's query.
+
 ## 7. Verified, inferred, and not established
 
 **Verified by running, this session:**
@@ -346,6 +475,10 @@ the other crate.
   this document had; the gaps below that a signed-in account would close are
   closed by it specifically for this path, not for `--join-url`,
   `roblox-player://` or the `gameinfo` ticket question, which remain open.
+- **A cold start with `--join-url` lands on the server the link names**, signed
+  in, 9 of 9 across two public games by the engine's own join log (2026-12-28).
+  The key has to be `gameInstanceId`: with `gameId` the engine logged
+  `Unexpected key in JSON for LAUNCH_GAME` and joined nothing (one attempt).
 
 **Inferred, not verified:**
 

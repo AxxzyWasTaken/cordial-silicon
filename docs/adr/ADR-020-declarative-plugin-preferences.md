@@ -1,6 +1,6 @@
 # ADR-020: A plugin declares its preferences; Cordial draws them
 
-**Status:** proposed
+**Status:** superseded by [ADR-096](ADR-096-plugin-pages.md), which gives plugins fuller pages and guards what they can send instead. Storage, delivery and "the declaration is the only signal" still stand.
 **Related:** [ADR-003](ADR-003-plugin-isolation.md), [ADR-007](ADR-007-host-resources-are-brokered.md), [ADR-011](ADR-011-wayland-and-libadwaita.md), [ADR-013](ADR-013-per-profile-configuration.md), [ADR-018](ADR-018-plugin-sub-sandboxing.md)
 
 ## Decision
@@ -70,7 +70,7 @@ narrow version of "build any interface you like" to broker.
 
 **A plugin that can draw in Cordial's window can draw Cordial's sign-in
 dialog.** This is not hypothetical and it is not a new class of risk here:
-`crates/cordial-shell/src/webview_policy.rs` exists specifically to keep
+`crates/cordial-window/src/webview_policy.rs` exists specifically to keep
 `https://www.roblox.com@evil.example/` from rendering, because "a reader
 skimming the address sees Roblox." That module refuses a *URL* on the grounds
 that it might be misread. It would be incoherent to spend that care on the

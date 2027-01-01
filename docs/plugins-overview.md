@@ -50,7 +50,7 @@ Cordial describes each one in plain words before you do.
 
 | Plugin | What it does | On by default |
 |---|---|---|
-| **Discord presence** | Shows "Using Cordial", or the game's own status if the game provides one, in Discord | Yes, after you allow it |
+| **Discord presence** | Shows "Playing Cordial" and a timer in Discord, or [the game you are in](rich-presence.md#what-your-status-shows) | Yes, after you allow it |
 | **Flag inspector** | Logs every FastFlag in effect and which file set it. Mostly an example to learn from | Yes, after you allow it |
 | **FPS Flex** | Picks how frames are presented and caps the frame rate (60 to 240). Applies at the next launch | No: an uncapped frame rate costs heat and battery |
 | **Hide the interface** | Unlocks Roblox's shortcuts for hiding the game's interface, for screenshots and videos | Yes, after you allow it |
@@ -75,7 +75,7 @@ There is no plugin store yet. A plugin reaches you as a file someone shares, or 
 
 ### Turn plugins on
 
-Open **Settings → Plugins** and switch on **Use Plugins**. If Deno is not installed, the page offers a **Download** button (about 39 MB). A `deno` already on your system is used instead. See [Deno](plugins.md#deno).
+Open **Settings → Plugins** and switch on **Use plugins**. If Deno is not installed, the page offers a **Download** button (about 39 MB). A `deno` already on your system is used instead. See [Deno](plugins.md#deno).
 
 ### Install the archive
 
@@ -121,4 +121,5 @@ event.
   declared but nothing publishes them yet, so a plugin waiting for them waits
   forever.
 - **Plugins cannot draw anything** over the game or add buttons to Cordial's
-  window.
+  window. A plugin's own settings page is the one place it can lay out, and a
+  line at the top always says whose page it is. No plugin needs your password.

@@ -18,7 +18,10 @@ the callback model is the same shape as PipeWire's own `process()`, so there is
 no cross-thread mutex to get wrong, and the class of bug `c7215eb` fixed
 becomes structurally impossible rather than avoided by discipline.
 
-## The 25 symbols, and what is *not* there
+## The 26 symbols, and what is *not* there
+
+`AAudioStream_waitForStateChange` is the 26th, not in the 2.734.0.917 table:
+2.749.0.1427 has the name and `FFlagFmodAAudioWaitForStateChange` set to True.
 
     AAudio_createStreamBuilder
     AAudioStreamBuilder_delete            AAudioStreamBuilder_openStream
@@ -34,6 +37,7 @@ becomes structurally impossible rather than avoided by discipline.
     AAudioStream_getXRunCount             AAudioStream_read
     AAudioStream_requestPause             AAudioStream_requestStart
     AAudioStream_requestStop              AAudioStream_setBufferSizeInFrames
+    AAudioStream_waitForStateChange
 
 **The absences carry more design information than the presences.**
 
@@ -50,9 +54,10 @@ becomes structurally impossible rather than avoided by discipline.
 * **No device selection.** `AAudioStreamBuilder_setDeviceId` is absent, so the
   engine will never ask for a particular output on this path. Roblox's own
   device picker (`FmodAudioDevice::setOutputDevice deviceIndex`,
-  `GetOutputDevices`) is populated by FMOD's backend rather than by AAudio, so
-  exposing PipeWire sinks in Roblox's own settings is a separate job from this
-  one and does not block it.
+  `GetOutputDevices`) is populated by FMOD's backend rather than by AAudio, which
+  reports one fixed device, so PipeWire sinks cannot be listed there
+  ([ADR-072](../adr/ADR-072-no-audio-picker-and-no-recorder.md)). Unchanged in
+  2.749.0.1427.
 * **`getXRunCount` is present**, which is the measurement this work should be
   scored with. It is the engine's own count of underruns, so a before/after is
   available without inventing an instrument — and this project's history says
@@ -195,7 +200,7 @@ here:
 #3  pthread_cond_wait@@GLIBC_2.3.2 () from /lib64/libc.so.6
 #4  0x00007f47ceee2b9b in ?? ()                       <- inside libroblox.so
 #12 cordial_game_activity_lifecycle ()
-#13 cordial_linker_sys::game_activity::lifecycle (...) at lib.rs:1860
+#13 cordial_native::game_activity::lifecycle (...) at lib.rs:1860
 #14 cordial_runtime::android::looper::teardown (...) at looper.rs:957
 ```
 
@@ -384,3 +389,18 @@ announces which one it chose during startup, on the line beginning
 conversation as the intended design and then tried on a live run before
 anything read it, which is indistinguishable from a feature that did nothing;
 the startup line exists so that cannot happen again.
+
+## Measured: when FMOD actually records, and the OpenSL recorder
+
+A signed-in session of 1 hour 44 minutes on 2026-08-22 (`CORDIAL_AUDIO=aaudio`)
+opened an input stream twice and never called `requestStart`: no microphone open,
+no `cordial-audiorecord` node, and `AudioDevice.init` never ran. A later
+voice-enabled run did call `requestStart` with a data callback, and a tester then
+confirmed audible transmission in a live game.
+
+The OpenSL recorder was checked against PipeWire's registry on 2026-08-02 and
+again on 2026-08-28: no capture node while merely realised, one within half a
+second of `RECORDING`, gone on `PAUSED`, `STOPPED` and `Destroy`, including a stop
+from inside the buffer callback; 590 buffers of real samples over two cycles.
+A 25 s run at the Landing screen showed no `cordial-` node at all.
+`WebRtcAudioRecord` driven by a live voice call has not been observed.

@@ -1,25 +1,17 @@
-//! Shared conformance cases: line vectors, and a harness either side can run
-//! against a peer over any `Read`/`Write` pair. Behind the `conformance`
-//! feature.
+//! Conformance cases, behind the `conformance` feature. A launcher author runs
+//! [`run_against_runtime`], a runtime author [`run_against_launcher`], and both run
+//! [`run_vectors`] on their decoder. The vectors are plain files
+//! (`vectors/accept.jsonl`, `vectors/reject.jsonl`) so other languages can read them.
 //!
-//! **One set of cases, both directions.** A launcher author runs
-//! [`run_against_runtime`] against a runtime under test; a runtime author runs
-//! [`run_against_launcher`] against a launcher. Both sides run [`run_vectors`]
-//! on their own decoder. The vectors are plain files (`vectors/accept.jsonl`
-//! and `vectors/reject.jsonl`, one JSON object per line) so an implementation in
-//! another language can read them without this crate.
-//!
-//! The harness talks through a [`Link`], a boxed reader and writer, so the same
-//! cases cover the codec in-process ([`duplex`]) and the transport over a Unix
-//! socket ([`Link::unix`]). **Give the link a read timeout.** The harness has
-//! no clock of its own: a read that times out is how "no reply" is observed, and
-//! without one a silent peer hangs the run.
+//! The harness talks through a [`Link`], in-process ([`duplex`]) or over a Unix socket
+//! ([`Link::unix`]). **Give the link a read timeout**: that is how "no reply" is
+//! observed, and without one a silent peer hangs the run.
 
 use crate::error::Code;
 use crate::frame::{decode_line, encode_line, DecodeError, Event, Frame, Reply, Request};
 use crate::lines::{LineReader, Next, MAX_LINE};
 use crate::msg::{self, names, Hello, HelloReply, Kind};
-use crate::version::{negotiate, Capabilities, Negotiated, Protocol};
+use crate::version::{intersect, negotiate, Capabilities, Negotiated, Protocol};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fmt;
@@ -74,20 +66,22 @@ fn text(row: &Value, key: &str) -> String {
 /// The accept vectors.
 pub fn accept_vectors() -> Vec<Accept> {
     rows(ACCEPT)
-        .map(|r| Accept { name: text(&r, "name"), line: text(&r, "line"), kind: text(&r, "kind"), verb: r["verb"].as_str().map(str::to_string) })
+        .map(|r| Accept {
+            name: text(&r, "name"),
+            line: text(&r, "line"),
+            kind: text(&r, "kind"),
+            verb: r["verb"].as_str().map(str::to_string),
+        })
         .collect()
 }
 
 /// The reject vectors in the files, plus the ones too large to keep in a file:
 /// an over-length line, and a string one byte over the bound.
 pub fn reject_vectors() -> Vec<Reject> {
-    let mut v: Vec<Reject> =
-        rows(REJECT).map(|r| Reject { name: text(&r, "name"), line: text(&r, "line"), error: text(&r, "error") }).collect();
-    v.push(Reject {
-        name: "a line one byte over 64 KiB".into(),
-        line: oversize_line(),
-        error: "too_long".into(),
-    });
+    let mut v: Vec<Reject> = rows(REJECT)
+        .map(|r| Reject { name: text(&r, "name"), line: text(&r, "line"), error: text(&r, "error") })
+        .collect();
+    v.push(Reject { name: "a line one byte over 64 KiB".into(), line: oversize_line(), error: "too_long".into() });
     v.push(Reject {
         name: "a string of 513 bytes in a payload".into(),
         line: format!(r#"{{"ev":"engine.version","n":1,"p":{{"version":"{}"}}}}"#, "x".repeat(513)),
@@ -151,10 +145,6 @@ impl Report {
 
     pub fn passed(&self) -> usize {
         self.cases.iter().filter(|c| c.outcome == Outcome::Pass).count()
-    }
-
-    fn extend(&mut self, other: Report) {
-        self.cases.extend(other.cases);
     }
 }
 
@@ -370,7 +360,10 @@ impl Conn {
     }
 
     fn send_line(&mut self, line: &str) -> Result<(), String> {
-        self.writer.write_all(line.as_bytes()).and_then(|()| self.writer.flush()).map_err(|e| format!("write failed: {e}"))
+        self.writer
+            .write_all(line.as_bytes())
+            .and_then(|()| self.writer.flush())
+            .map_err(|e| format!("write failed: {e}"))
     }
 
     fn send(&mut self, frame: &Frame) -> Result<(), String> {
@@ -418,7 +411,9 @@ impl Conn {
                 Got::Frame(Frame::Reply(r)) if r.id == id => return Ok(r),
                 Got::Frame(Frame::Reply(r)) => return Err(format!("a reply for id {}, which was never asked", r.id)),
                 Got::Frame(Frame::Event(_)) => continue,
-                Got::Frame(Frame::Request(r)) => return Err(format!("the peer sent a request ({}), and version 1 defines none", r.m)),
+                Got::Frame(Frame::Request(r)) => {
+                    return Err(format!("the peer sent a request ({}), and version 1 defines none", r.m))
+                }
                 Got::Closed => return Err("the connection closed".into()),
                 Got::Silent => return Err(format!("no reply to {name} within the link's read timeout")),
                 Got::Bad(why) => return Err(format!("the peer sent a bad line: {why}")),
@@ -435,10 +430,18 @@ impl Conn {
         }
     }
 
-    /// Wait for the peer to close, ignoring events on the way. It gets three
-    /// read timeouts to do it: closing is asynchronous, and a peer that has
-    /// decided to close may still be inside a read of its own. A connection that
-    /// is still open after that was never going to close.
+    /// Send a line the peer must close on. It may close on an over-length one
+    /// before all of it is written, so there the read decides. Failing to write
+    /// a shorter line means the peer had already gone.
+    fn expect_closed_by(&mut self, line: &str) -> Result<(), String> {
+        match self.send_line(line) {
+            Err(e) if line.len() <= MAX_LINE => Err(e),
+            _ => self.expect_closed(),
+        }
+    }
+
+    /// Wait for the peer to close, ignoring events. It gets three read timeouts,
+    /// since closing is asynchronous.
     fn expect_closed(&mut self) -> Result<(), String> {
         let mut silent = 0;
         for _ in 0..64 {
@@ -561,7 +564,9 @@ pub fn run_against_runtime(connect: &mut dyn FnMut() -> io::Result<Link>, opts: 
             report.record("the handshake", Ok(()));
             report.record(
                 "the runtime offers lifecycle and speaks this major",
-                if answer.protocol.major == Protocol::CURRENT.major && live.caps.contains_key(crate::msg::caps::REQUIRED) {
+                if answer.protocol.major == Protocol::CURRENT.major
+                    && live.caps.contains_key(crate::msg::caps::REQUIRED)
+                {
                     Ok(())
                 } else {
                     Err(format!("protocol {} caps {:?}", answer.protocol, live.caps))
@@ -575,10 +580,16 @@ pub fn run_against_runtime(connect: &mut dyn FnMut() -> io::Result<Link>, opts: 
         }
     };
 
-    report.record("an unknown request gets unsupported", main.expect_error("x-conformance.unknown", json!({}), Code::Unsupported));
+    report.record(
+        "an unknown request gets unsupported",
+        main.expect_error("x-conformance.unknown", json!({}), Code::Unsupported),
+    );
     // A read-only verb whose capability is not live, if there is one.
     let case = "a verb this spec defines but the handshake did not enable gets unsupported";
-    match [names::DIAGNOSTICS_GET, names::STATE_GET, names::SETTINGS_GET].into_iter().find(|v| !msg::offered(v, &live.caps)) {
+    match [names::DIAGNOSTICS_GET, names::STATE_GET, names::SETTINGS_GET]
+        .into_iter()
+        .find(|v| !msg::offered(v, &live.caps))
+    {
         Some(verb) => report.record(case, main.expect_error(verb, Value::Null, Code::Unsupported)),
         None => report.skip(case, "every probe verb is live"),
     }
@@ -638,7 +649,8 @@ pub fn run_against_runtime(connect: &mut dyn FnMut() -> io::Result<Link>, opts: 
     }
     if live.caps.contains_key(crate::msg::caps::STATE) {
         report.record("state.get returns a snapshot", {
-            main.call(names::STATE_GET, Value::Null).and_then(|r| r.payload::<msg::StateSnapshot>().map(|_| ()).map_err(|e| e.to_string()))
+            main.call(names::STATE_GET, Value::Null)
+                .and_then(|r| r.payload::<msg::StateSnapshot>().map(|_| ()).map_err(|e| e.to_string()))
         });
     } else {
         report.skip("state.get", "the runtime does not offer state");
@@ -666,7 +678,11 @@ pub fn run_against_runtime(connect: &mut dyn FnMut() -> io::Result<Link>, opts: 
                 for _ in 0..16 {
                     match again.read() {
                         Got::Frame(Frame::Event(Event { ev, p, .. })) if ev == names::BYE => {
-                            return if p["reason"] == "superseded" { Ok(()) } else { Err(format!("bye with reason {}", p["reason"])) };
+                            return if p["reason"] == "superseded" {
+                                Ok(())
+                            } else {
+                                Err(format!("bye with reason {}", p["reason"]))
+                            };
                         }
                         Got::Frame(_) => continue,
                         Got::Closed => return Err("closed without saying bye superseded".into()),
@@ -693,10 +709,7 @@ pub fn run_against_runtime(connect: &mut dyn FnMut() -> io::Result<Link>, opts: 
         ("a line over 64 KiB closes the connection and the runtime survives", format!("{}\n", oversize_line())),
     ] {
         let Some(mut c) = dial(&mut report, name) else { continue };
-        let r = handshake(&mut c, opts, true)
-            .map(|_| ())
-            .and_then(|()| c.send_line(&line))
-            .and_then(|()| c.expect_closed());
+        let r = handshake(&mut c, opts, true).map(|_| ()).and_then(|()| c.expect_closed_by(&line));
         drop(c);
         let survived = match r {
             Ok(()) => dial(&mut report, name).map(|mut again| handshake(&mut again, opts, true).map(|_| ())),
@@ -799,9 +812,11 @@ pub fn run_against_launcher(launch: &mut dyn FnMut() -> io::Result<Link>, opts: 
     let case = "after a handshake the launcher sends only requests the handshake enabled, and keeps the connection";
     if let Some(mut c) = session(&mut report, case) {
         let r = read_hello(&mut c)
-            .and_then(|(id, _)| answer(&mut c, opts, id, Protocol::CURRENT.major, &opts.runtime_id))
-            .and_then(|()| {
-                let live = opts.offer.clone();
+            .and_then(|(id, hello)| {
+                answer(&mut c, opts, id, Protocol::CURRENT.major, &opts.runtime_id)?;
+                Ok(intersect(&hello.caps, &opts.offer))
+            })
+            .and_then(|live| {
                 for _ in 0..32 {
                     match c.read() {
                         Got::Frame(Frame::Request(r)) => {
@@ -816,7 +831,14 @@ pub fn run_against_launcher(launch: &mut dyn FnMut() -> io::Result<Link>, opts: 
                                 names::SETTINGS_SET => {
                                     let set = msg::SettingsSet::from_payload(&r.p).map_err(|e| e.to_string())?;
                                     let applied = set.updates.iter().map(|u| u.key().to_string()).collect();
-                                    msg::reply_ok(r.id, &msg::SettingsReply { applied, ignored: set.ignored, notes: Default::default() })
+                                    msg::reply_ok(
+                                        r.id,
+                                        &msg::SettingsReply {
+                                            applied,
+                                            ignored: set.ignored,
+                                            notes: Default::default(),
+                                        },
+                                    )
                                 }
                                 names::LIFECYCLE_STOP => Reply::ok(r.id, msg::empty()),
                                 _ => Reply::err(r.id, Code::Unsupported, "conformance"),
@@ -861,10 +883,8 @@ pub fn run_against_launcher(launch: &mut dyn FnMut() -> io::Result<Link>, opts: 
     // Hostile lines after a good handshake. Not a frame: the connection closes.
     // A frame that is well-formed but out of range: dropped, connection kept.
     for r in reject_vectors() {
-        // Version 1 defines no runtime-to-launcher request, so what a launcher
-        // does with a well-formed one is not specified; only events are tried
-        // on the "dropped and counted" side. Anything that is not a frame at
-        // all closes the connection whatever it looked like.
+        // Version 1 defines no runtime-to-launcher request, so only events are
+        // tried as "dropped and counted". A non-frame must close the connection.
         let is_event = matches!(decode_line(&r.line), Ok(Frame::Event(_)) | Err(DecodeError::Limit(_)))
             && r.line.contains("\"ev\"");
         if !r.closes_connection() && !is_event {
@@ -875,8 +895,14 @@ pub fn run_against_launcher(launch: &mut dyn FnMut() -> io::Result<Link>, opts: 
         let Some(mut c) = session(&mut report, &case) else { continue };
         let res = read_hello(&mut c)
             .and_then(|(id, _)| answer(&mut c, opts, id, Protocol::CURRENT.major, &opts.runtime_id))
-            .and_then(|()| c.send_line(&format!("{}\n", r.line)))
-            .and_then(|()| if r.closes_connection() { c.expect_closed() } else { c.expect_open() });
+            .and_then(|()| {
+                let line = format!("{}\n", r.line);
+                if r.closes_connection() {
+                    c.expect_closed_by(&line)
+                } else {
+                    c.send_line(&line).and_then(|()| c.expect_open())
+                }
+            });
         report.record(case, res);
     }
 
@@ -897,14 +923,6 @@ pub fn run_against_launcher(launch: &mut dyn FnMut() -> io::Result<Link>, opts: 
     report
 }
 
-/// Both sides' vectors plus whichever harness run produced `extra`, for a
-/// one-call summary in a peer's own test suite.
-pub fn with_vectors(extra: Report) -> Report {
-    let mut all = run_vectors();
-    all.extend(extra);
-    all
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -919,7 +937,8 @@ mod tests {
     #[test]
     fn the_spec_closes_exactly_the_lines_that_are_not_frames() {
         for r in reject_vectors() {
-            let expect_close = matches!(r.error.as_str(), "too_long" | "not_json" | "not_object" | "ambiguous" | "field");
+            let expect_close =
+                matches!(r.error.as_str(), "too_long" | "not_json" | "not_object" | "ambiguous" | "field");
             assert_eq!(r.closes_connection(), expect_close, "{}", r.name);
         }
         // And the codec agrees with the vectors about which errors are which.

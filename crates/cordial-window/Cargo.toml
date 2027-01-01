@@ -1,0 +1,58 @@
+[package]
+name = "cordial-window"
+description = "What the launcher and the runtime both need that has GTK: the window, the text editors and the web view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+# The in-experience web window. Off by default because it needs
+# `webkitgtk6.0-devel`, which an immutable host lacks without layering a package
+# and rebooting. `just build toolbox` builds with it, and the binary runs on the
+# host, which already has the runtime library; `just build host` leaves it out.
+#
+# `cordial-shell/webview` and `cordial-runtime/webview` both forward here.
+[features]
+default = []
+webview = ["dep:webkit6"]
+
+# `webauthn_probe` asks a live page whether this WebKitGTK does WebAuthn, and
+# `frame_scope_probe` whether a user script and its message handler reach a nested
+# frame. Both need a real WebKitGTK and a display, so they are examples, which
+# `required-features` makes `cargo test --workspace` skip.
+[[example]]
+name = "frame_scope_probe"
+required-features = ["webview"]
+
+[[example]]
+name = "webauthn_probe"
+required-features = ["webview"]
+
+[dependencies]
+# What the launcher and the runtime both need that has no GTK.
+cordial-host-core = { path = "../cordial-host-core" }
+cordial-webview-core = { path = "../cordial-webview-core" }
+cordial-window-policy = { path = "../cordial-window-policy" }
+tracing = "0.1"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The same versions and features the launcher and the runtime pin, because two
+# versions of gtk4-rs in one process would be two sets of GObject type
+# registrations for the same C types. The launcher's manifest says where the
+# `v4_12` and `v1_5` floors come from.
+gtk4 = { version = "0.11", features = ["v4_12"] }
+libadwaita = { version = "0.9", features = ["v1_5"] }
+# Optional: see [features] above.
+# `v2_42` for reading the whole cookie jar.
+webkit6 = { version = "0.6", features = ["v2_42"], optional = true }
+# `gdk_wayland_surface_get_wl_surface`/`gdk_wayland_display_get_wl_display`,
+# which is all `host_window` wants from it — the raw pointers the runtime's
+# hand-marshalled Wayland code needs to parent the engine's surface to this
+# window. Deliberately without the `wayland_crate` feature: that would pull in
+# a second, typed Wayland binding alongside the one `cordial-runtime` already
+# hand-rolls, and the two would then disagree about who owns a proxy.
+gdk4-wayland = "0.11"

@@ -61,11 +61,28 @@ precise about. With `bwrap` absent, a plugin still has zero Deno permissions and
 still reaches nothing except through the broker. The security model does not
 rest on the new layer; the new layer catches a *failure* of the old one.
 
+**Correction, 2026-12-25: that was not true of imports.** Deno loads every
+module it can find by reading a plugin's source without a permission check,
+`--deny-read` included, so a plugin that imported a file outside its folder as
+text was handed that file. Measured on Deno 2.9.10 with a made-up login;
+`Deno.readTextFile` on the same path was refused. Under `bwrap` the file is not
+there to import. `sandbox::check_imports` now refuses to start a
+plugin whose imports leave its own folder, on every install, and Deno runs with
+`--no-remote --no-npm --no-config`. An address computed while the plugin runs is
+permission-checked by Deno, `data:` and `blob:` modules and workers included.
+
 The alternative — refusing to run plugins without `bwrap` — would turn a
 packaging detail into a permission. A machine without the binary would either
 lose plugins entirely or, worse, run them and imply confinement it did not have.
 The second is this project's stub-that-lies failure wearing different clothes,
 which is why the layers in force are printed rather than assumed.
+
+**An installed `bwrap` is not a working one.** Choosing it on the strength of
+`bwrap --help` failed in the `archlinux:base-devel` container the Arch package
+is built in: the help text printed and every sandboxed plugin died on start,
+after `Command::spawn` had returned success. `bubblewrap_works` therefore builds
+a real sandbox over the same namespaces and mounts, and falls back to
+`Sandbox::None`.
 
 ## Why a Flatpak install gets nothing here
 
@@ -107,8 +124,31 @@ downgrade-not-a-hole case, and it is why that principle had to be settled first.
   version bound only those and every sandboxed plugin failed to start. The
   interpreter's real path and its install prefix are resolved and bound
   read-only; `interpreter()` carries the failure that motivated it.
+- **Of `$HOME` and `XDG_DATA_HOME`, only the executable is bound.** The prefix
+  of `~/.local/bin/deno` is `~/.local`, which holds the profiles and the Roblox
+  login, and until this changed a plugin's sandbox contained it. An interpreter
+  that needs more than itself from there (a `mise` or `asdf` shim, a Homebrew in
+  `~/.linuxbrew`, an npm wrapper) is run with `--version` in the same sandbox
+  before a plugin is spawned, and refused with a message (tested with stand-in
+  scripts; which real layouts fail is INFERRED). Widening the bind for
+  one of those layouts was rejected: the error is recoverable, a read login is
+  not.
+- **The plugin's own folder is shown, not the entry module alone.** Until
+  2026-12-29 an installed plugin got its entry as `/plugin/entry.ts` and nothing
+  beside it, so a second module was `Module not found` under `bwrap` while the
+  same plugin ran in a Flatpak and in Developer mode. The broker cannot express
+  "load my other module", so this is a widening of the bind list, argued here:
+  what is added is the plugin's own files, read-only, which `check_imports`
+  already allowed. The folder is the one holding the entry, the same one
+  `check_imports` measures from, in every mode. A symlink in it is resolved
+  inside the sandbox, so one naming a host file finds nothing (tested: absolute,
+  relative, to a folder, and through `/proc/self/root`). An entry of
+  `link/main.ts` could still have moved the folder itself, so
+  `Plugin::entry_path` refuses one whose folder is not inside the plugin. The
+  installer already refuses symlinks and hard links in an archive. A hard link
+  or a mount somebody puts in the folder by hand is shown like any other file.
 - A cold Deno cache per launch, because `DENO_DIR` points into the sandbox's own
-  tmpfs rather than the user's. For a single local module this is not
+  tmpfs rather than the user's. For a few local modules this is not
   measurable, and it keeps a plugin's cache off the host.
 
 ## What would change this

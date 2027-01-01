@@ -1,15 +1,7 @@
-//! The closed set of settings a runtime can change in a running game.
-//!
-//! **A fixed vocabulary, not a command channel.** Each [`Update`] is one
-//! setting that a client reads on a hot path, or can act on in place, and can
-//! therefore change without a restart (ADR-044 has the classification and the
-//! reasons). There is no verb that runs anything, reads a file, or reaches the
-//! engine, and an unknown key is reported back rather than acted on.
-//!
-//! Values travel as the same words the launch environment already uses
-//! (`CORDIAL_POINTER_ACCEL=unlocked`, `CORDIAL_THROTTLE=off`), so a setting has
-//! one spelling whether it arrives at spawn or afterwards. The verb that carries
-//! them is `settings.set`, whose payload is the key-to-value object itself.
+//! The closed set of settings a runtime can change in a running game (ADR-044), sent
+//! by `settings.set`: a fixed vocabulary, not a command channel, and an unknown key is
+//! reported back. Values are the words the launch environment uses
+//! (`CORDIAL_THROTTLE=off`), so a setting has one spelling.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -64,12 +56,9 @@ impl Throttle {
     }
 }
 
-// `TitleBar` and `FrameRateLimit` came from `cordial-shell`, where they are also
-// the types behind two Settings rows, so they live here with the methods those
-// rows use (`index`, `from_index`, `LABELS`, `row_label`): pure data, no GTK.
-// The wire type and the row type are deliberately one type. An inherent method
-// cannot be added to a type re-exported from another crate, and a second copy
-// with a `From` between them is how two spellings of one setting drift.
+// `TitleBar` is both the wire type and the type behind a Settings row
+// (`index`, `from_index`, `LABELS`, `row_label`): an inherent method cannot be
+// added to a re-exported type, and two copies would drift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TitleBar {
@@ -123,124 +112,13 @@ impl TitleBar {
     }
 }
 
-/// The Frame rate limit row: what `DFIntTaskSchedulerTargetFps` is held at.
+/// The Graphics quality row: what `CORDIAL_QUALITY` and the live
+/// `graphics_quality` setting carry.
 ///
-/// Display refresh sets nothing, which is the engine's own behaviour. A number
-/// sets the flag to it, and `cordial_runtime::flag_reapply` puts it back after
-/// each of the engine's own settings refreshes, which would otherwise revert it
-/// to Roblox's value a couple of minutes in (ADR-051). The row is live: the
-/// choice reaches a running client as a `settings.set` and is applied at
-/// once (ADR-044).
-///
-/// **Separate from `PresentMode`, not a replacement for it.** `fastflags.md`
-/// documents these as two levers -- Frame pacing is
-/// `VkSwapchainCreateInfoKHR::presentMode`, this is the engine's own
-/// scheduler target -- and `PresentMode::default()` has been `Mailbox`
-/// since before this row existed. What was missing was a way to raise the
-/// *engine's* own cap and have it stay raised.
-///
-/// **There is no "Unlimited".** An earlier draft sent 9999, a number nothing
-/// had been measured near. Rows stop at 480 because a number has to be written
-/// down to be offered, not because 480 is where the engine stops.
-///
-/// **The old ceiling of 240 was hearsay, and a user asked for it to go.** A
-/// contributor reported that raising the engine's frame-rate settings to 1000
-/// on a 144 Hz monitor still held at 240 (FPS Flex pull request; never
-/// reproduced here, this project has no monitor that fast). 360 and 480 are
-/// offered so that someone with a display that fast can find out; whether the
-/// engine honours them is `INFERRED` until one of them reports. A number
-/// outside the rows still works through `flags.json` or `CORDIAL_FRAME_RATE_LIMIT`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FrameRateLimit {
-    /// Sets nothing. The engine's own default, and what every Cordial before
-    /// this row shipped.
-    Display,
-    Cap90,
-    /// Cordial Silicon: just under a 120 Hz ProMotion panel's top, so variable
-    /// refresh paces every frame instead of FIFO judder at the ceiling.
-    #[default]
-    Cap117,
-    Cap120,
-    Cap144,
-    Cap165,
-    /// `unlimited` is what a pre-release build wrote here, when the row had one;
-    /// a config that names it still has to load, and 240 is where the engine
-    /// stops anyway.
-    #[serde(alias = "unlimited")]
-    Cap240,
-    Cap360,
-    Cap480,
-}
-
-impl FrameRateLimit {
-    pub const ALL: [FrameRateLimit; 9] = [
-        FrameRateLimit::Display,
-        FrameRateLimit::Cap90,
-        FrameRateLimit::Cap117,
-        FrameRateLimit::Cap120,
-        FrameRateLimit::Cap144,
-        FrameRateLimit::Cap165,
-        FrameRateLimit::Cap240,
-        FrameRateLimit::Cap360,
-        FrameRateLimit::Cap480,
-    ];
-
-    /// Order matches the `AdwComboRow` model in `settings.rs`, as
-    /// `PresentMode::index` does.
-    pub fn index(self) -> u32 {
-        Self::ALL.iter().position(|c| *c == self).unwrap_or(0) as u32
-    }
-
-    pub fn from_index(index: u32) -> Self {
-        Self::ALL.get(index as usize).copied().unwrap_or_default()
-    }
-
-    /// The word `cordial_runtime::flags::FrameRateLimit::parse` takes, out of
-    /// `CORDIAL_FRAME_RATE_LIMIT` at launch and as `settings.set` afterwards,
-    /// so a choice has one spelling either way.
-    pub fn as_env(self) -> &'static str {
-        match self {
-            FrameRateLimit::Display => "display",
-            FrameRateLimit::Cap90 => "90",
-            FrameRateLimit::Cap117 => "117",
-            FrameRateLimit::Cap120 => "120",
-            FrameRateLimit::Cap144 => "144",
-            FrameRateLimit::Cap165 => "165",
-            FrameRateLimit::Cap240 => "240",
-            FrameRateLimit::Cap360 => "360",
-            FrameRateLimit::Cap480 => "480",
-        }
-    }
-
-    pub fn parse(word: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|c| c.as_env() == word)
-    }
-
-    pub fn row_label(self) -> &'static str {
-        match self {
-            FrameRateLimit::Display => "Display refresh",
-            FrameRateLimit::Cap90 => "90 fps",
-            FrameRateLimit::Cap117 => "117 fps (smooth on 120 Hz VRR)",
-            FrameRateLimit::Cap120 => "120 fps",
-            FrameRateLimit::Cap144 => "144 fps",
-            FrameRateLimit::Cap165 => "165 fps",
-            FrameRateLimit::Cap240 => "240 fps",
-            FrameRateLimit::Cap360 => "360 fps",
-            FrameRateLimit::Cap480 => "480 fps",
-        }
-    }
-}
-
-/// The Graphics quality row: a FastFlag preset for the engine's render quality.
-///
-/// High sets nothing, which is the engine's own behaviour and the default. Low,
-/// Medium and Max pin `DFIntDebugFRMQualityLevelOverride`, so Roblox's frame-rate
-/// manager stops lowering the quality level when a game misses its frame-rate
-/// target; Max also asks for 4x MSAA, full textures and no dynamic resolution.
-/// The tables and what is measured about them are in
-/// `cordial_runtime::graphics_quality`. The row is live (ADR-044), with the
-/// caveats that module's `change_note` reports.
+/// Low, Medium and Max pin `DFIntDebugFRMQualityLevelOverride` (1, 8, 21) so
+/// Roblox stops dropping quality when it misses its frame-rate target; Max also
+/// asks for 4x MSAA, full texture quality and no DRS. High sets nothing and is
+/// the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GraphicsQuality {
@@ -252,39 +130,56 @@ pub enum GraphicsQuality {
 }
 
 impl GraphicsQuality {
-    pub const ALL: [GraphicsQuality; 4] =
-        [GraphicsQuality::Low, GraphicsQuality::Medium, GraphicsQuality::High, GraphicsQuality::Max];
+    pub const ALL: [GraphicsQuality; 4] = [
+        GraphicsQuality::Low,
+        GraphicsQuality::Medium,
+        GraphicsQuality::High,
+        GraphicsQuality::Max,
+    ];
 
-    /// Order matches the `AdwComboRow` model in `settings.rs`.
-    pub fn index(self) -> u32 {
-        Self::ALL.iter().position(|c| *c == self).unwrap_or(0) as u32
-    }
+    pub const LABELS: &'static [&'static str] = &["Low", "Medium", "High", "Max"];
 
-    pub fn from_index(index: u32) -> Self {
-        Self::ALL.get(index as usize).copied().unwrap_or_default()
-    }
-
-    /// The word `cordial_runtime::graphics_quality::Quality::parse` takes, out
-    /// of `CORDIAL_QUALITY` at launch and as `settings.set` afterwards.
-    pub fn as_env(self) -> &'static str {
+    pub const fn index(self) -> u32 {
         match self {
-            GraphicsQuality::Low => "low",
-            GraphicsQuality::Medium => "medium",
-            GraphicsQuality::High => "high",
-            GraphicsQuality::Max => "max",
+            Self::Low => 0,
+            Self::Medium => 1,
+            Self::High => 2,
+            Self::Max => 3,
+        }
+    }
+
+    pub const fn from_index(index: u32) -> Self {
+        match index {
+            0 => Self::Low,
+            1 => Self::Medium,
+            3 => Self::Max,
+            _ => Self::High,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+
+    pub const fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::High => None,
+            other => Some(other.as_str()),
         }
     }
 
     pub fn parse(word: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|c| c.as_env() == word)
-    }
-
-    pub fn row_label(self) -> &'static str {
-        match self {
-            GraphicsQuality::Low => "Low",
-            GraphicsQuality::Medium => "Medium",
-            GraphicsQuality::High => "High (Roblox decides)",
-            GraphicsQuality::Max => "Max",
+        match word {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "max" => Some(Self::Max),
+            _ => None,
         }
     }
 }
@@ -297,29 +192,13 @@ pub enum Update {
     PointerAcceleration(Accel),
     Throttle(Throttle),
     CloseOnLeave(bool),
-    CarryLaunchTicket(bool),
-    /// The PipeWire sink's `node.name`, or empty for the system default. The
-    /// same string `CORDIAL_AUDIO_SINK` carries at launch, so a choice has one
-    /// spelling whether it arrives at spawn or afterwards.
-    AudioOutput(String),
-    /// The PipeWire source's `node.name` Roblox records from, or empty for the
-    /// system default; the string `CORDIAL_AUDIO_SOURCE` carries at launch. A
-    /// microphone that is recording is re-linked in place, and one that is not
-    /// is left alone: applying this never opens a capture stream.
-    AudioInput(String),
     /// Whether the client is registered with Feral GameMode's daemon.
     Gamemode(bool),
     /// Whether the client reads `/dev/input/js*` and feeds the engine pads.
     Gamepad(bool),
     /// The game window's header bar.
     TitleBar(TitleBar),
-    /// What `DFIntTaskSchedulerTargetFps` is held at, in the words
-    /// `CORDIAL_FRAME_RATE_LIMIT` uses. The client stores it and tells the
-    /// engine, through the same re-apply that keeps a flag in force after the
-    /// engine's own settings refresh (ADR-051).
-    FrameRateLimit(FrameRateLimit),
-    /// The graphics-quality preset, in the words `CORDIAL_QUALITY` uses. Stored
-    /// and handed to the engine through the same re-apply as the frame rate.
+    /// Render quality preset (Low, Medium, High, Max).
     GraphicsQuality(GraphicsQuality),
 }
 
@@ -344,30 +223,15 @@ pub fn parse_title_bar(word: &str) -> Option<TitleBar> {
 }
 
 /// The keys [`Update`] can carry, which are also the `shell.json` field names.
-pub const KEYS: [&str; 11] = [
+pub const KEYS: [&str; 7] = [
     "pointer_acceleration",
     "throttle",
     "close_on_leave",
-    "carry_launch_ticket",
-    "audio_output",
-    "audio_input",
     "gamemode",
     "gamepad",
     "title_bar",
-    "frame_rate_limit",
     "graphics_quality",
 ];
-
-/// Longest sink name accepted. PipeWire node names are short; the bound is
-/// there so a value cannot approach [`MAX_LINE`] and so the client never hands
-/// a hostile length to the native side.
-pub const MAX_SINK_NAME: usize = 256;
-
-/// Whether `name` is a sink name the client will pass on: no control
-/// characters, bounded. Empty is valid and means the system default.
-pub fn valid_sink_name(name: &str) -> bool {
-    name.len() <= MAX_SINK_NAME && !name.chars().any(char::is_control)
-}
 
 impl Update {
     pub fn key(&self) -> &'static str {
@@ -375,13 +239,9 @@ impl Update {
             Update::PointerAcceleration(_) => "pointer_acceleration",
             Update::Throttle(_) => "throttle",
             Update::CloseOnLeave(_) => "close_on_leave",
-            Update::CarryLaunchTicket(_) => "carry_launch_ticket",
-            Update::AudioOutput(_) => "audio_output",
-            Update::AudioInput(_) => "audio_input",
             Update::Gamemode(_) => "gamemode",
             Update::Gamepad(_) => "gamepad",
             Update::TitleBar(_) => "title_bar",
-            Update::FrameRateLimit(_) => "frame_rate_limit",
             Update::GraphicsQuality(_) => "graphics_quality",
         }
     }
@@ -390,13 +250,9 @@ impl Update {
         match self {
             Update::PointerAcceleration(a) => Value::from(a.as_str()),
             Update::Throttle(t) => Value::from(t.as_str()),
-            Update::CloseOnLeave(b) | Update::CarryLaunchTicket(b) | Update::Gamemode(b) | Update::Gamepad(b) => {
-                Value::from(*b)
-            }
-            Update::AudioOutput(name) | Update::AudioInput(name) => Value::from(name.as_str()),
+            Update::CloseOnLeave(b) | Update::Gamemode(b) | Update::Gamepad(b) => Value::from(*b),
             Update::TitleBar(t) => Value::from(title_bar_word(*t)),
-            Update::FrameRateLimit(l) => Value::from(l.as_env()),
-            Update::GraphicsQuality(q) => Value::from(q.as_env()),
+            Update::GraphicsQuality(q) => Value::from(q.as_str()),
         }
     }
 
@@ -405,43 +261,15 @@ impl Update {
     pub(crate) fn from_pair(key: &str, value: &Value) -> Result<Self, String> {
         let bad = || format!("{key}: {value} is not a value this setting takes");
         match key {
-            "pointer_acceleration" => value
-                .as_str()
-                .and_then(Accel::parse)
-                .map(Update::PointerAcceleration)
-                .ok_or_else(bad),
-            "throttle" => {
-                value.as_str().and_then(Throttle::parse).map(Update::Throttle).ok_or_else(bad)
+            "pointer_acceleration" => {
+                value.as_str().and_then(Accel::parse).map(Update::PointerAcceleration).ok_or_else(bad)
             }
+            "throttle" => value.as_str().and_then(Throttle::parse).map(Update::Throttle).ok_or_else(bad),
             "close_on_leave" => value.as_bool().map(Update::CloseOnLeave).ok_or_else(bad),
-            "carry_launch_ticket" => value.as_bool().map(Update::CarryLaunchTicket).ok_or_else(bad),
             "gamemode" => value.as_bool().map(Update::Gamemode).ok_or_else(bad),
             "gamepad" => value.as_bool().map(Update::Gamepad).ok_or_else(bad),
-            "title_bar" => {
-                value.as_str().and_then(parse_title_bar).map(Update::TitleBar).ok_or_else(bad)
-            }
-            "frame_rate_limit" => value
-                .as_str()
-                .and_then(FrameRateLimit::parse)
-                .map(Update::FrameRateLimit)
-                .ok_or_else(bad),
-            "graphics_quality" => value
-                .as_str()
-                .and_then(GraphicsQuality::parse)
-                .map(Update::GraphicsQuality)
-                .ok_or_else(bad),
-            "audio_output" => value
-                .as_str()
-                .filter(|n| valid_sink_name(n))
-                .map(|n| Update::AudioOutput(n.to_string()))
-                .ok_or_else(bad),
-            // A source is a `node.name` like a sink is, so the same bound and
-            // the same refusal of control characters apply.
-            "audio_input" => value
-                .as_str()
-                .filter(|n| valid_sink_name(n))
-                .map(|n| Update::AudioInput(n.to_string()))
-                .ok_or_else(bad),
+            "title_bar" => value.as_str().and_then(parse_title_bar).map(Update::TitleBar).ok_or_else(bad),
+            "graphics_quality" => value.as_str().and_then(GraphicsQuality::parse).map(Update::GraphicsQuality).ok_or_else(bad),
             _ => Err(format!("{key}: not a live setting")),
         }
     }
@@ -503,13 +331,9 @@ mod tests {
             Update::PointerAcceleration(Accel::Unlocked),
             Update::Throttle(Throttle::Off),
             Update::CloseOnLeave(true),
-            Update::CarryLaunchTicket(false),
-            Update::AudioOutput("alsa_output.pci-0000_00_1f.3.analog-stereo".to_string()),
-            Update::AudioInput("alsa_input.usb-Headset-00.mono-fallback".to_string()),
             Update::Gamemode(false),
             Update::Gamepad(false),
             Update::TitleBar(TitleBar::Hidden),
-            Update::FrameRateLimit(FrameRateLimit::Cap144),
             Update::GraphicsQuality(GraphicsQuality::Max),
         ]
     }
@@ -527,21 +351,10 @@ mod tests {
     }
 
     #[test]
-    fn graphics_quality_has_one_spelling_and_high_is_the_default() {
-        for q in GraphicsQuality::ALL {
-            assert_eq!(GraphicsQuality::parse(q.as_env()), Some(q));
-            assert_eq!(GraphicsQuality::from_index(q.index()), q);
-            assert_eq!(serde_json::to_value(q).unwrap(), Value::from(q.as_env()));
-        }
-        assert_eq!(GraphicsQuality::default(), GraphicsQuality::High);
-        assert_eq!(GraphicsQuality::from_index(99), GraphicsQuality::High, "out of range is the default");
-        assert_eq!(GraphicsQuality::parse("ultra"), None);
-        assert_eq!(GraphicsQuality::parse(""), None);
-    }
-
-    #[test]
     fn applies_uses_the_spec_words() {
-        for (a, word) in [(Applies::Live, "live"), (Applies::NextLaunch, "next-launch"), (Applies::Unsupported, "unsupported")] {
+        for (a, word) in
+            [(Applies::Live, "live"), (Applies::NextLaunch, "next-launch"), (Applies::Unsupported, "unsupported")]
+        {
             assert_eq!(serde_json::to_value(a).unwrap(), Value::from(word));
         }
     }
@@ -567,11 +380,7 @@ mod title_bar_tests {
     #[test]
     fn each_mode_controls_windowed_chrome() {
         // Given each named preference.
-        for (choice, expected) in [
-            (TitleBar::Default, true),
-            (TitleBar::Compact, true),
-            (TitleBar::Hidden, false),
-        ] {
+        for (choice, expected) in [(TitleBar::Default, true), (TitleBar::Compact, true), (TitleBar::Hidden, false)] {
             // When requesting its windowed presentation, then only Hidden removes chrome.
             assert_eq!(choice.revealed(false), expected);
         }
@@ -589,11 +398,7 @@ mod title_bar_tests {
     #[test]
     fn existing_preferences_keep_their_values_and_default() {
         // Given old configurations and out-of-range settings indices.
-        for (index, expected) in [
-            (0, TitleBar::Default),
-            (1, TitleBar::Compact),
-            (99, TitleBar::Default),
-        ] {
+        for (index, expected) in [(0, TitleBar::Default), (1, TitleBar::Compact), (99, TitleBar::Default)] {
             // When reading the preference, then old choices retain their meaning.
             assert_eq!(TitleBar::from_index(index), expected);
         }

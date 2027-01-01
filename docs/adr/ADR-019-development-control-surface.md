@@ -14,14 +14,15 @@ only when `CORDIAL_DEV_CONTROL` is set, which can
   `input::pass_*` entry points, and
 - fill a focused Roblox TextBox in one edit rather than one synthetic
   keystroke per character (`paste`/`settext`), for a harness payload too large
-  to type.
+  to type, and
+- turn a named switch in Cordial's own code off or on (see below).
 
 `tools/cordial-mcp.py` speaks MCP over stdio against that socket and adds
 debugger tools on top of it.
 
 **`paste`/`settext` are the one pair of verbs that do not go through
 `input::pass_*`.** Since `fd0f0c6` a real `gtk::Text` owns a focused box's text
-on Wayland (see the text-entry sections of `docs/NEXT.md`), so the two verbs
+on Wayland (see the text-entry sections of `docs/analysis/log-text-entry.md`), so the two verbs
 write that widget directly through ordinary `GtkEditable` calls
 (`insert_text`/`set_text`) and let its own `changed` signal do what a keystroke
 already does -- mirror the write, push it to the engine, redraw. Writing
@@ -111,6 +112,21 @@ No plugin can reach it. [ADR-007](ADR-007-host-resources-are-brokered.md) gives
 plugins effects rather than channels, and a socket that drives input is exactly
 the channel [ADR-003](ADR-003-plugin-isolation.md) exists to prevent. This is a
 development aid for whoever is running the client, not a capability.
+
+## Named switches
+
+`switch <name> <on|off>` changes one of Cordial's own behaviours in a running
+client, and `switch <name>` reads it back, so that both halves of a comparison
+can come from one launch, one server and one map. Only the switches listed in
+`devctl.rs` can be set. It takes no environment variable names and nothing that
+runs in or reads Roblox, so ADR-001 is untouched.
+
+There is one: `framespacing` (ADR-086), and in a client started with
+`CORDIAL_FRAME_SPACING=0`, which the Settings switch also sends, the verb answers `err`.
+
+A choice made once at startup cannot be a switch. Among them are the
+`CORDIAL_RENDER_SCALE`, `CORDIAL_POLL_COALESCE_US` and
+`CORDIAL_NO_ETC_EMULATION` overrides. Comparing those takes two launches.
 
 ## Consequences
 

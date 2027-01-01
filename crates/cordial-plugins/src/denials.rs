@@ -1,35 +1,12 @@
-//! A record of capabilities a plugin actually tried to use and was refused,
-//! kept where a process outside the one that refused them can read it.
-//!
-//! [`crate::broker::Broker`] already tracks this — its own doc comment says
-//! why: *"A plugin quietly failing because it lacks a capability is otherwise
-//! indistinguishable from a plugin that is broken, and that distinction is the
-//! difference between a two-minute fix and an afternoon."* But a `Broker` is
-//! built fresh every launch, lives inside one plugin's serving thread in
-//! `cordial-runtime`, and is gone the moment that process exits — so
-//! `denials()` answered a question nobody outside that thread could ask.
-//! Settings, where a person could actually read the answer, runs in
-//! `cordial-shell`, a different process entirely. This file is the join: the
-//! runtime records a denial here when it happens, and Settings reads the same
-//! file later, the same division `grants` and `enablement` already draw
-//! between "decided at runtime" and "shown in a window that is not running".
+//! Capabilities a plugin tried to use and was refused, kept where another process can read them:
+//! the broker tracks this in the runtime and dies with it, and Settings runs in `cordial-shell`.
 //!
 //! ```json
 //! { "discord-presence": ["presence.set"] }
 //! ```
 //!
-//! **Cleared by granting, not by time.** A capability that was refused last
-//! week and has since been granted is no longer telling the user anything true
-//! — the plugin will succeed the next time it asks — so `grants::set` clears
-//! the matching entry here when it turns a capability on. Nothing else clears
-//! an entry: a denial that is still accurate should keep being shown, and
-//! guessing at an expiry would trade one silent state for another.
-//!
-//! **Cumulative rather than timestamped.** The question this answers is
-//! binary — has this plugin ever asked for something it does not have — and a
-//! plugin that is denied the same capability on every launch would otherwise
-//! grow an entry per launch for no reader's benefit. The one thing that does
-//! reset the record is being granted, above.
+//! **Cleared by granting, not by time:** `grants::set` clears the entry when it turns the
+//! capability on. Entries are not timestamped, so repeated launches do not grow the file.
 
 use crate::capability::Capability;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,13 +17,10 @@ pub fn path_in(profile_dir: &Path) -> PathBuf {
     profile_dir.join("plugin-denials.json")
 }
 
-/// Parse a denial document. An unknown capability name is dropped rather than
-/// refused outright — unlike `grants::parse`, a stale name here cannot widen
-/// what a plugin may do, so the safer failure is to lose one historical entry
-/// rather than the whole file's worth of otherwise-legible ones.
+/// Parse a denial document. Unlike `grants::parse`, an unknown capability name is dropped: a stale
+/// one cannot widen anything, and the rest of the file stays readable.
 fn parse(text: &str) -> Result<BTreeMap<String, BTreeSet<Capability>>, String> {
-    let raw: BTreeMap<String, Vec<String>> =
-        serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let raw: BTreeMap<String, Vec<String>> = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let mut out = BTreeMap::new();
     for (plugin, names) in raw {
         let caps: BTreeSet<Capability> = names.iter().filter_map(|n| Capability::parse(n)).collect();
@@ -57,10 +31,8 @@ fn parse(text: &str) -> Result<BTreeMap<String, BTreeSet<Capability>>, String> {
     Ok(out)
 }
 
-/// Load the record, or nothing at all. A missing or malformed file reads as
-/// "nothing recorded yet" — the same posture `grants::load` takes, and for the
-/// same reason: this file exists purely to be informative, and a read failure
-/// must never look like a plugin misbehaving.
+/// Load the record. A missing or malformed file reads as nothing recorded: the file is only
+/// informative, and a read failure must not look like a plugin misbehaving.
 pub fn load(path: &Path) -> BTreeMap<String, BTreeSet<Capability>> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return BTreeMap::new();
@@ -69,10 +41,8 @@ pub fn load(path: &Path) -> BTreeMap<String, BTreeSet<Capability>> {
 }
 
 fn render(record: &BTreeMap<String, BTreeSet<Capability>>) -> String {
-    let raw: BTreeMap<&str, Vec<&str>> = record
-        .iter()
-        .map(|(id, caps)| (id.as_str(), caps.iter().map(|c| c.name()).collect()))
-        .collect();
+    let raw: BTreeMap<&str, Vec<&str>> =
+        record.iter().map(|(id, caps)| (id.as_str(), caps.iter().map(|c| c.name()).collect())).collect();
     serde_json::to_string_pretty(&raw).expect("a set of capability names always serialises")
 }
 
@@ -85,24 +55,31 @@ fn save(path: &Path, record: &BTreeMap<String, BTreeSet<Capability>>) -> std::io
     std::fs::rename(&tmp, path)
 }
 
-/// Record that `plugin` was refused `cap`. Idempotent — recording the same
-/// denial twice leaves the file exactly as it was after the first time, so a
-/// plugin retrying a call it does not have does not turn into repeated disk
-/// writes for no new information; callers still ought to call this only once
-/// per newly-observed denial rather than on every refusal, which is why
-/// `cordial-runtime`'s serving loop tracks what it has already recorded for
-/// its own plugin before calling this at all.
+/// Held while the record is read, changed and written, on the folder it is in: plugins are refused
+/// on threads of their own, and Settings clears in another process.
+pub(crate) fn lock(path: &Path) -> std::io::Result<std::fs::File> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let dir = std::fs::File::open(dir)?;
+    dir.lock()?;
+    Ok(dir)
+}
+
+/// Record that `plugin` was refused `cap`. Idempotent; the serving loop also remembers what it has
+/// recorded, so a retrying plugin does not cause repeated disk writes.
 pub fn record(path: &Path, plugin: &str, cap: Capability) -> std::io::Result<()> {
+    let _lock = lock(path)?;
     let mut rec = load(path);
     rec.entry(plugin.to_string()).or_default().insert(cap);
     save(path, &rec)
 }
 
-/// Clear one recorded denial, because `cap` has just been granted to `plugin`
-/// and the record would otherwise keep claiming a refusal that is no longer
-/// true. A no-op if nothing was recorded, so `grants::set` can call this
-/// unconditionally on every grant rather than checking first.
+/// Clear one recorded denial because `cap` has just been granted. A no-op if nothing was recorded.
 pub fn clear(path: &Path, plugin: &str, cap: Capability) -> std::io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let _lock = lock(path)?;
     let mut rec = load(path);
     if let Some(caps) = rec.get_mut(plugin) {
         caps.remove(&cap);
@@ -117,13 +94,7 @@ pub fn clear(path: &Path, plugin: &str, cap: Capability) -> std::io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cordial-denials-test-{tag}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::scratch;
 
     #[test]
     fn a_missing_file_records_nothing() {
@@ -154,6 +125,18 @@ mod tests {
         record(&path, "p", Capability::Log).unwrap();
         record(&path, "p", Capability::Log).unwrap();
         assert_eq!(load(&path)["p"].len(), 1);
+    }
+
+    #[test]
+    fn plugins_refused_at_the_same_moment_are_all_recorded() {
+        let path = path_in(&scratch("together"));
+        std::thread::scope(|scope| {
+            for plugin in 0..8 {
+                let path = &path;
+                scope.spawn(move || record(path, &format!("p{plugin}"), Capability::Log).unwrap());
+            }
+        });
+        assert_eq!(load(&path).len(), 8);
     }
 
     #[test]
